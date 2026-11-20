@@ -24,3 +24,24 @@ dependencies = [
 
 [tool.setuptools]
 packages = ["core", "core.rules", "core.repair", "services", "backend", "backend.api", "backend.jobs"]
+
+[dependency-groups]
+dev = [
+    "mypy>=1.13",
+]
+
+#: 类型检查**只查 HTTP 边界**：`backend/api` 与 `backend/schemas.py`。
+#: 这是全仓唯一注解真的会被执行的地方（FastAPI 按它校验请求体、`response_model`
+#: 按它收缩响应）；`core/` 里大量是来自 App 调试流与侧车的 dict，静态类型在那类
+#: 流转里证明不了形状——真要防错靠运行期闸门（`core.app_debug.engine_pages` 那种
+#: 「形状不对整块丢弃并说一声」，AGENTS #22②）。
+#: **非阻塞**：手动 `uv run mypy`，不挂进测试——先看噪音再决定要不要收紧。
+[tool.mypy]
+python_version = "3.10"
+files = ["backend/api", "backend/schemas.py"]
+follow_imports = "skip"
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_unused_configs = true
+

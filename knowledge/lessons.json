@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "lessons": [
+    {
+      "id": "baozimh-content-comic-contain",
+      "steps": ["content"],
+      "markers": ["comic-contain"],
+      "scope": "cms",
+      "tip": "包子漫画正文图集中在 div.comic-contain 下，正文规则用 class.comic-contain@html。",
+      "why": "不给这条时，模型会去猜正文容器或用 body 选择器，取到导航/广告而不是图片；按 class.comic-contain@html 引擎 content pass。",
+      "status": "active"
+    },
+    {
+      "id": "baozimh-toc-comics-chapters",
+      "steps": ["toc"],
+      "markers": ["comics-chapters"],
+      "scope": "cms",
+      "tip": "包子漫画书页的章节条目是 a.comics-chapters__item：名称取 tag.a.comics-chapters__item@tag.span@text，链接取 tag.a.comics-chapters__item@href；「最新：」那一行只是最新章节，整表在同级 .comics-chapters 容器里。",
+      "why": "不给这条时，模型容易把「最新：」那一行或旁边的「猜你喜欢」推荐列表当章节列表，toc 段取到 0 章或取到别的书；改前 toc 段 0 候选，按此规则落源后引擎 verdict=pass、structured.total=4。",
+      "status": "active"
+    },
+    {
+      "id": "cms-params-runtime-images",
+      "steps": ["content"],
+      "markers": ["CMS.chapter.init"],
+      "scope": "cms",
+      "tip": "正文图在加密的 params 里、由页面 CMS 脚本解密后才填进 #chapter-images：content 段用 webJs 在页面环境里把运行时数组（如 params.chapter_images）**直接产最终 `<img>` HTML**（`result = a.map(u => '<img src=\"'+u+'\">').join('\\n')`），content 用 `@js:result` 恒等透传。webJs 是页面脚本正文，**不要加 `@js:`/`<js>` 前缀**（会 js_empty），必须**同步返回字符串**（别返回对象/Promise）；不要再让 content 二次包装地址行，也别把 `result` 当 `{html,images}` 对象或 `JSON.parse`；URL 规则要带 `{\"webView\":true}`。",
+      "why": "不给这条时，模型会对空的 #chapter-images 占位写 DOM 选择器（取不到图），或写出带 `@js:` 前缀/返回 Promise 的 webJs——前者取不到、后者渲染直接 js_empty；静态页 #chapter-images 是空占位，页面 CMS 解密 params 后才有 chapter_images。",
+      "status": "active"
+    }
+  ]
+}

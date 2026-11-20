@@ -23,96 +23,36 @@
 
 ## 1 · 排队
 
-### 条目：local-verify-l2-l4 · 本机材料快验：L2–L4 不依赖 App 验收
+### 条目：next-content-webview · 正文分页要渲染时还没有落点
 状态：todo
 依赖：无
-优先级：P1
-背景：AGENTS #3 写的是「验证由本机引擎（App 真源码）完成」，但今天只有 L1 真成立：`rule_try`
-  的入参是一份现成 HTML，只回答「选不选得中」，L2–L4 的验收只能回真机。目标是把验收权威从
-  真机下移到常驻 daemon + CDP 桥，让 L2–L4 也有秒级试取。架构一句话：**快验 = 取材料 +
-  规则求值**，而求值那一半不用改——`RuleTry.run` 走 `AnalyzeRule`，CSS / `@js:` / `$.` JSON
-  规则本来就都认，缺的只是「对味的 body」。三处现状说明**不必新造取数原语**：
-  ① 「取渲染后的材料」产品里已经有一个动作——「重调本步验证」那条单步调试（`--URL` 正文起步），
-  源声明了 webView 时它带回来的页面就是引擎手上的渲染后 DOM，而 `fetch_debug_pages` 对这份材料
-  **一个请求都不发**（`pages[].origin == "engine"`）；② 材料出身的账**已经在结果里**：
-  `pages[].origin` / `fetched_at` / `len` / `truncated` 加运行级的 `result.cookie_len` /
-  `cookie_note` / `webview_unsupported` / `hint`——缺的是界面把它当判据用；③ 另外两层的材料也已
-  具备：`ruleContent.webJs` 走 `getStrResponseAwait(jsStr=…)`、`isRule=false`，本机 CDP 路径
-  **已经能跑页面环境 JS**（只有 `isRule=true` 的 `getWebJsResult` 报 `unsupported_is_rule`），
-  L4 的抓包材料 `BrowserBridge.networkRequests` → `result.network` 已经带回。
-  **真实数据（2026-10-21 只读统计：3139 条在用源 + 26 个已跑任务共 95 步）**：层分布 **L1 71 ·
-  L3 24 · 判不出 2**，**L2 / L4 各 0 例**；那 24 个 L3 步**全是同一条源**（口袋漫画，content 步，
-  `verdict=unknown`、detail 是「正文规则为空…补上规则再重新调试本步」、`origin=fetch`、
-  `shadow_rendered=0`）；声明 `webJs` 的源 6 条、任一处声明 `webView` 的 96 条（3%）；保留的 26 个
-  运行目录 **26/26 未渲染**。→ 真实出现的痛点是「**规则为空 + 没走渲染**」，不是「材料是另抓的」；
-  用力点按 **L3 ≫ L2/L4** 排。
-  分期（每期一个可独立回退的提交）：
-  - 期 A（先做，前端 + 1 行后端）：**材料出处 + 「这次渲染过没有」两件事摆出来**。出身行写
-    `材料：引擎那份（0 请求）· 这次没走渲染` / `另抓的一份（抓取于 …）`，加 `带登录态 N 字符` /
-    `没带登录态`（`cookie_note` 现在被 `jvm_debug` 丢掉，顺手带出来——「没带」要说得出为什么）。
-    **判据是「层 × `rendered`」，不是 `origin`**：`origin == "engine"` 只说明那份 HTML 是引擎取回来的，
-    源没声明 webView 时它同样是静态页——2026-10-21 本地样张实测：未开 webView 时 `origin=engine`、
-    `shadow_rendered=0`、层 L2、正文取不到；章节点 URL 带上 `{"webView":true}` 后 `shadow_rendered=1`、
-    层 L1、正文取到。`rendered` 从 sidecar 的 `shadow_rendered` 带出来（Python 侧一直没带）。
-    那句话按层说、不推假动作：L2 → 「给那条 URL 规则加 `,{"webView":true}` 再重调本步」；
-    L3 → 「加 webView 后重调，再看运行时形状」；`rendered === null`（连 App 通道没这份事实）→ 半句
-    都不写（读不到 ≠ 没渲染）。**按钮措辞保持「重调本步验证」**：`rendered === false` 时再调一次
-    结果一样（源没声明），叫「取渲染材料」是假承诺。**`assume_webview` 不做**。这次的本地
-    样张（静态页 + `setTimeout` 填充 + 章节点 URL 带不带 `{"webView":true}` 两步对照）**尚未
-    固化成脚本**；要落盘时按「手动跑，不挂 unittest」写（它要 JVM 与浏览器），并在注释里记下
-    两个坑：`http.server` 默认服务**进程 cwd**、样张要留一个空壳容器才会被判成 L2。
-  - 期 A′（**先量后处理，不是先写 op**）：已量到暖机单步调试 **27.9s = 引擎 10.1s + 我们自己的
-    后处理 ~18s**（`fetch_debug_pages` 的补抓 + `classify_with_scripts` 判层取外部脚本）。而**材料
-    不随规则变**（本条目约束第一条）：一次取材料之后，同页所有规则迭代都只花 `rule_try` 的 0.06s。
-    所以先做「**只要材料**」模式：为取材料跑单步调试时跳过补抓 / 判层取脚本 /（必要时）matched 与
-    structured 采集，直接用引擎交回来的 `engine_html`——目标 ≤12s，**零 Kotlin**。开工第一步是把
-    那 18s 拆开量一次（引擎链 vs 采集 vs 补抓/判层），量完再决定要不要动引擎侧；**只有实测证明还不够
-    快**，才谈新 op（那时按下面那条纪律做：走 `AnalyzeUrl`、留着 `,{...}`、被占用如实拒绝）。
-    开工前先把 sidecar 里那三项事实带出来（`shadow_webview_calls` / `shadow_rendered` /
-    `shadow_last_reason`）——它们是「这次走没走渲染、为什么没走」的现成账，与期 A 的判据同一份事实。
-  - 期 B0/B0′（草稿生成，**已收掉**）：重启前先满足三条——同类形状的源够多 + 判据落在事实层
-    + 不与 `core/agent_plan` 争判据位；理由见 `git log`（2026-10-21 收掉那次提交），渲染那半条约束本条目已有。
-  - 期 B0″（便宜且真实，与上面无关）：`ruleContent.webJs` 非空但整条源没有任何 `webView` 声明 =
-    那段 JS 是死的（库里今天 2 条：西瓜看书、轻小说文库2.0——后者把 `{'webView': true}` 塞进了
-    `webJs` 字段）。校验里给一句提示即可。
-  - 期 B1（等真要做草稿生成时再谈）：候选 `webJs` 写进草稿源再重调本步（引擎真跑、事件流里有结论，正是
-    AGENTS #3 的分工）；只有「一轮多条候选必须共享同一份材料」被实测证明是瓶颈，才引入材料机 +
-    三条 JS 闸（只读 / ES5 / 返回值可序列化）。
-  - 期 C（L4）：同样先用现成循环试（把 `sourceRegex` / 接口规则写进草稿重跑）。**真实数据里 0 例**，
-    排在最后：只有「同一份接口响应上连试多条 JSONPath」成为瓶颈时才做接口材料机。
-  - 期 D（L5）：本机会话（`scripts/jvm_login.py` 预热 + `SourceCookies` 注入）接进同一台材料机。
-  - 期 E（收口）：AI 自查改成按层试取、撤掉「未验证草稿」标记；AGENTS #3 与 README 措辞同步。
-约束：材料是 `(层, url, 会话, 时间窗)` 的函数、**不随规则变**——AI 一轮 N 条候选共享同一份材料，
-  规则改了绝不重取；材料必须带 `fetched_at` 并显示出来。**不新增取数原语**（除非期 A′ 的数字够得上）：
-  自己驱动 CDP 取 `outerHTML` 等于在 Python 里重实现 App 的取数语义（UA / cookie / URL 选项 /
-  页面 `js` 选项 / 嗅探）——`xhr_mode` 那类源会得到空页并判成「源取不到」；而
-  `BrowserSession.get()` 在固定 profile 被占用时会**静默换临时 profile**（登录态就没了），
-  试取要是排队等调试跑完又会废掉秒级承诺。真要做定向 op 时的纪律：一律走 `AnalyzeUrl`
-  （继承 headers / cookie / 代理 / `concurrentRateLimiter` 限速）；URL 里那串 `,{...}` **必须留着**
-  交给 `AnalyzeUrl` 解析（与 AGENTS #20 剥选项的方向相反，理由要写在代码注释里，否则下一个人剥掉它，
-  渲染永远不生效）；被占用就如实拒绝并给一个动作，**不静默换 profile 当成功**；材料种类 / 地址 /
-  字节 / 耗时 / 是否命中缓存要能看出来。候选 `webJs` 三条闸：只读、ES5、返回值可序列化（静态拒收
-  `fetch(` / `XMLHttpRequest` / 写 DOM）——这是「别让一条错规则搅了页面」，**不是安全边界**，别在
-  文档里说成安全边界。试取如实反映源当前声明：`webJs` 只在某条
-  URL 规则开了 `webView` 时生效，**不偷偷替它开**，把 `source_declares.webview=false` 带出来。
-  **本机覆盖不了的那几类现在先不做**（`isRule=true` 的页面环境 JS 桥、真机环境差异、登录态）：
-  碰到时前端只出一条告警（说清是哪一类 + 给「连 App 调试」这一个动作），不产生假结论，也不在本机
-  重实现 `WebJsExtensions` / `$JSBridgeResult`。不把「本机试取」说成真机验收：结果里必须标材料
-  种类与新鲜度——本机与真机差在登录态、网络出口、UA。
-验收：期 A——出身行同时读出「材料出处」与「这次渲染过没有」，并按层给出那句可执行的话（L2 → 加
-  `{"webView":true}`；L3 → 加 webView 后看运行时形状），`rendered === null` 时不出现「没走渲染」；
-  快验全程零请求（材料来自任务行）。**验收靠本地样张**（手工跑，脚本未落盘）：章节点 URL
-  不带 webView → `L2 / origin=engine / rendered=0 / 正文取不到`；带上 → `L1 / rendered=1 / 正文取到`
-  （2026-10-21 手工实测通过）。期 A′——先给出那 ~18s 后处理的拆分量与「只要材料」模式的实测
-  秒数（目标 ≤12s）；只有量完证明还不够快，才谈引擎侧与新 op。
-  期 B1/C/D——候选 `webJs`（写进草稿重跑）与 L4 接口材料各一条真实源在本机材料上取到值，全程不
-  连真机；AI 一轮 N 条候选只取一次材料（材料行数 = 1）；材料账本能看出种类 / 地址 / 字节 / 耗时 /
-  是否命中缓存；撞到必须连 App 的场景时界面只有一条告警、没有结论、主动作是「连 App 调试」。
-  不联网的钉子：Kotlin 侧照 `RuleTryTest` / `BrowserSniffTest` / `BrowserBridgeNetworkTest` 的形态，
-  Python 侧 `tests/test_rule_try_contract.py` 守住 op 与应答形状；材料出处那条另有
-  `frontend/src/utils/debugMaterial.test.js` 与本地样张脚本。
-指针：core/rule_try.py，core/app_debug.py，frontend/src/utils/debugMaterial.js，
-tests/test_rule_try_contract.py
+优先级：P2
+背景：落 `webView` 的六条落点里，`ruleContent.nextContentUrl` 是唯一**故意没启用**的：
+  落点表已有它（`core.autofill.STEP_URL_RULE`），但复核要「跑**产出那个地址**的那一步、
+  解析产出里有 webView」，而引擎现在**不产出下一页地址**——`StructuredResult` 的正文段
+  只有 `content` 这一项，分页地址没有观察位。没闸的改动不进源，所以先不落并如实说
+  （`verify_webview` 会报「引擎现在不产出这一步的地址」）。
+约束：启用它要先给引擎加观察位（正文段多输出 `getStringList(nextContentUrl, isUrl=true)`
+  的结果），再用一个**分页正文且要渲染**的活源验一遍。别在没有观察位的情况下先落——
+  那正是「复核空转」那一类错。
+验收：分页 JS 源上，正文段落点复核通过（产出的下一页地址里解析出 webView）。
+指针：core/autofill.py `STEP_URL_RULE`；backend/jobs/debug_materials.py `_VERIFY_TARGET`；appservice/test/io/legado/app/service/StructuredResult.kt
+
+### 条目：material-json-live · JSON 材料要拿真实接口站验一遍
+状态：todo
+依赖：无
+优先级：P2
+背景：JSON 材料（`MATERIAL_JSON`）的链路已通：整页能解析成 JSON 就认作 `json_body`，
+  `json_outline` 给出 `$.` 形状，提示词按材料分派写 JSONPath，`rule_shape` 认
+  `$.` / `$[` / `@json:`，快验用 `@js:result` 当条目内探测规则（空 `item_rule` 的缺省
+  `text` 对 JSON 恒空，那是 DOM 口径）。合成响应体上已实测：`book_list='$.data.list[*]'`
+  能收下、`name` / `author` 给出正确的 `$.` 路径。**缺的是真实站点那一步**。
+剩下一件事：拿一个活的接口站（`searchUrl` 指向 `/api/...`）走完 搜索 → 详情，
+确认 AI 给的 JSONPath 落源后引擎 `structured.items` 真有值。
+约束：**验收代码不该需要改动**——JSON 与 DOM 共用同一份 `structured` 判据。若真站点上
+  发现要改验收，说明当初「拿引擎 structured 当判据」的前提有问题，那要先停下来说明。
+验收：真实接口站的搜索段补全后 `verdict=pass` 且 `structured.items` 非空。
+指针：core/jvm_debug.py `MATERIAL_JSON`；core/repair/evidence.py `json_outline`；core/rule_try.py `rule_shape`
 
 ### 条目：jvm-range-disabled-source · 校验时把「已停用」与「不存在」分开说
 状态：todo
@@ -136,6 +76,30 @@ tests/test_rule_try_contract.py
   已把冲突摊开」之上；口径只改这一处，不动 `POST /api/import` 的判定。
 验收：同一次预览在两种策略下「规则冲突」数一致；覆盖策略下两个数字同时可见，各有断言。
 指针：backend/api/imports.py，frontend/src/components/ImportDialog.vue
+
+### 条目：step-quick-verify · 「快验」整组：一次调用跑一组规则
+状态：todo
+依赖：无
+优先级：P1
+背景：编辑页现在的快验是**一条字段一次调用**（改哪条验哪条）。整步一遍（`快验` 按钮）若照
+  N 条并发，同一份页面会被解析 N 次；一段十几条规则时这是纯粹的重复功。上面的动作条
+  已经按步骤组织，缺的只是「一次调用跑一组」这条后端能力。
+约束：`core/rule_try.py` 的 daemon 调用已经是两段式（容器切条目 + 逐条目取），把入参从
+  单条规则换成一组规则即可，不要让前端改成并发拼结果——那样判据会分散到两侧。
+验收：一次调用能把某一步的可验字段全跑完，逐字段回结论（含各自的 `unfaithful` 码）。
+指针：core/rule_try.py（`single` / `list`），backend/api/rules.py（rule-try）
+
+### 条目：edit-workbench-narrow · 合并后的一屏在窄屏与实机上走一遍（P5）
+状态：todo
+依赖：无
+优先级：P2
+背景：编辑与调试已合成一屏（`RuleWorkbench.vue`），两栏断开阈值 1040px 落在它自己的
+  scoped 样式里。剩下的是**验收**而不是功能：窄屏（<=1040px 堆叠、<=720px 移动端布局）
+  与实机手工过一遍——改字段自动重验、AI 补全落框、单步调试（按钮按步骤取名）、跑整链、看这次任务、
+  证据四档。
+约束：无浏览器实机点验的条件下，用 `vite build` + 组件模板绑定扫描代替；别为它新增状态。
+验收：窄屏下两栏正确堆叠、右栏两个表不横向硬挤；上述动作各走通一次。
+指针：frontend/src/components/RuleWorkbench.vue、EvidencePanel.vue
 
 ## 2 · 按需
 
@@ -176,18 +140,6 @@ tests/test_rule_try_contract.py
 指针：core/js_hints.py，frontend/src/utils/webviewCapability.js，tests/test_page_layer.py，
 skills/legado-book-source/SKILL.md
 
-### 条目：agent-evidence-budget · 限制 Agent 取证范围与调用次数
-状态：todo
-依赖：agent-context, agent-action-schema
-优先级：P2
-背景：Agent 的价值是压缩调试循环，而不是扩大模型上下文；需要先固定按需取证工具和每轮预算，防止模型反复索取整页材料。
-  2026-10-16 工作台减法后主流程是「规则输入 → 本步实测摘要 → 材料」，诊断与建议块连同前端决策词表/Agent 连跑文件已删（`debugDecision.js` / `debugAction.js` / `agentBudget.js` / `useAgentSession.js` 等）；Agent loop 重接时按 core/agent_actions 权威词表重建前端契约，入口长在 inline-rule 旁。
-  同批发现：详情步（bookUrl）的 `matched_html` 引擎未覆盖——Kotlin `DebugService.MATCHED_STEP_NAMES` 没有 bookUrl（详情段是 ruleBookInfo.* 字段规则族，不是单条列表/正文规则）；补全要加 Kotlin 分支 + Python 契约同步（tests/test_jvm_debug_contract.py::TestMatchedStepNameParity）。
-  结构化采集（2026-10-17 深度审修后**真引擎对拍通过**，Agent 的验收材料接口）：Kotlin `StructuredResult.kt` 用引擎已取回的整页 + App 解析器算每步字段值（搜索段是 `BookList.analyzeBookList` 的完整书目，不止首条），写侧车 `structured` 键（带版本轴 `v`）；段→URL 由 App 的 payload 管道枚举（`Debug.EventKind`）直接配，列表段按运行入口（`key.startsWith("发现::")`）只记一个段名。解析用**完整 body**（内存上限 MAX_PARSE_CHARS，4MB），侧车仍按 MAX_ENGINE_HTML_CHARS 截断——截断的 JSON 硬解析会产出「字段全空」的假结果，两份材料分开（同一成因：dirs 页 40 万字符曾让目录段结构化缺席，已修）。`AnalyzeUrl` 按 App 方式构造（searchUrl + key），搜索规则里的 `{{key}}` 才有值；详情段 `setRedirectUrl` 对齐 BookInfo（URL 字段绝对化）。worker 线程 + 主 looper 驱动（同 matched）。列表项只留定位字段（无 intro/cover），Python `structured_map` 兜一层逐字段截断（上限两侧契约测试钉住）。实测（SF轻小说）：search total=10 与事件一致、bookUrl cover/toc_url 绝对化、toc 20 条样本、explore 不再多算。Agent 验收读 `step.structured` 做第二样本复核。
-约束：只允许读取证据行附近片段、运行时键摘要、字段类型/长度、网络响应形状和指定脚本命中片段；禁止读取完整 Cookie、密钥和无界 bundle；每轮最多一次模型调用和有限次取证，超过预算转为用户动作；预算与错误原因写入结果，不静默截断。
-验收：完整 HTML/脚本不会默认进入模型请求；超出预算时界面显示具体原因和手动入口；同一失败不会自动循环调用；脱敏与截断有单测覆盖。
-指针：backend/api/rules.py，core/js_hints.py，frontend/src/components/DebugWorkbench.vue，appservice/test/io/legado/app/service/DebugService.kt（MATCHED_STEP_NAMES），tests/test_jvm_debug_contract.py
-
 ### 条目：webview-render-fidelity · 渲染自有 html 时上游语义还没对齐的几处
 状态：todo
 依赖：无
@@ -215,17 +167,6 @@ skills/legado-book-source/SKILL.md
 验收：结论行能记下当次关键词与 UA（以及 `webview_stripped`），新旧口径可区分；在此之上做一次
   `no_result` 复核批次——单关键词无结果的源经多词复核后才判坏。
 指针：AGENTS.md #5b，core/jvm_health.py
-
-### 条目：note-half · 正文附注只做了一半：疑似错误页
-状态：todo
-依赖：无
-优先级：P2
-背景：JVM 面会带「正文较短」的附注；「疑似错误页」那一半要**全文**匹配
-  `CONTENT_NOISE_MARKERS`，而引擎侧只留 `content_sample`（60 字，`content_len`
-  是全文长度）——**结论行里没有 `content_sample` 这一列**，别去库里找。
-约束：要做得先把它放宽（上限 `SHORT_CONTENT_CHARS`）；报告与列表要用**同一个函数**。
-验收：疑似错误页的附注在报告与列表上都出现，且用的是同一个函数。
-指针：core/quality.py
 
 ### 条目：xa-1111 · XPath 规则在引擎侧的结论
 状态：todo
@@ -281,27 +222,6 @@ StructuredResult.kt，core/app_debug.py
 指针：core/jvm_debug.py（_annotate_render），appservice/test/io/legado/app/service/DebugService.kt，
 tests/test_jvm_debug_contract.py
 
-### 条目：image-probe-is-not-a-verdict · 图片可看性不是判据（D2 的实测证据）
-状态：todo
-依赖：无
-优先级：P2
-背景：2026-10-23 实测口袋漫画正文页：`params.chapter_images` 有 131 条结构正确的签名 URL
-  （3 个 CDN host、无重复），而浏览器请求全部 403 `ERROR: ACCESS DENIED`（CDN 层拒）。
-  **穷举过六种请求头组合**（裸 / 只 UA / UA+Referer=站点 / Referer 空 / Referer=图片域 /
-  UA+Origin）全部 403；**现抓**（不走缓存）拿到的签名同样指向 `x-expires`=2026-09-26（过期
-  27 天）；**用户在浏览器里也打不开**——是站点自己下发过期签名，与源规则、与请求头都无关。
-  也就是说「探活失败」分辨不出「源坏了 / CDN 只放行 App / 站点自己坏」。把它当判据，
-  就会把好源判成坏源（AGENTS #4 归因说反）。
-约束：探活结论**不得**进 `verdict` / `health` / AI 提议的否决——三者都按「规则取到了什么」
-  判，不按「我们能不能打开」；要呈现只能作为**取证**（五格里的取证位），并写明「打不开
-  不等于源坏了」。不做批量探活（耗时 + 403 不稳定）；单条用户点开的按需探测可以有。
-  **图片可达性也不是 `header` 提议的触发条件**：那条只认「页面被反爬拦住」
-  （`core.quality.interstitial_marker` / `step_health`）。
-验收：结果体里找不到任何「因为图片 403 而判失败」的路径；若做了按需探测，失败文案
-  必须同时给出「已取到 N 条地址，其中这一条打不开」而不是「源失效」。
-指针：core/jvm_debug.py（材料与 verdict），core/quality.py（健康归因），
-AGENTS.md #4（归因不能说反）
-
 ### 条目：source-header-has-no-landing · `header` 是源级字段，工作台里没有它的落点
 状态：todo
 依赖：无
@@ -312,11 +232,24 @@ AGENTS.md #4（归因不能说反）
   也没有可落的行，写完读不回来。
 约束：三件一起做才作数——前端加字段行、写入落到 `BookSource.header`、结果里能读回；
   已有过一版只加提示词段落（`_sec_header`），因为无落点已撤掉。触发它的事实要用
-  `core.quality.interstitial_marker`（一份判据），**不是**图片探活（见
-  `image-probe-is-not-a-verdict`）。「哪一步被拦」这个事实已经在 `core.app_debug` 的
+  `core.quality.interstitial_marker`（一份判据），**不是**图片探活（打不开 ≠ 源坏）。「哪一步被拦」这个事实已经在 `core.app_debug` 的
   `page_layer` 上判过，别再判第二遍。
 验收：工作台能看到 `header` 行、AI 能提议、写入与读回都通；拦截页那一格给的是动作。
 指针：frontend/src/utils/steps.js（RULE_FIELD_DEFS），core/autofill.py（FILL_SPECS），
 core/app_debug.py（page_layer）
 
----
+### 条目：human-verification-is-the-only-app-only-gap · 人机校验本机无解
+状态：todo
+依赖：无
+优先级：P2
+背景：本机通道**唯一真验不了**的一类，是要求人在浏览器里点选 / 认图形验证码的源
+  （上游 `BrowserRequiredException`，归因码 `core.jvm_health.CAUSE_BROWSER`）：本机无人
+  可等。其余三类都只是我们自己的覆盖度，不是「必须连 App」——① webJs 规则要用页面环境
+  （侧车已有一条真浏览器 shadow，现在是 `recordUnsupported("unsupported_is_rule")` 显式
+  拒绝）② 登录态（shadow 已会注入 cookie，缺的是 cookie 来源；而**登录态在源上是可配的**，
+  用户自己填 `header`/`loginUrl` 就能覆盖，不需要我们做）③ 补抓依赖模板/JS 的 POST body
+  （交给引擎求值即可，只影响材料补抓）。
+约束：不要把「换通道（连 App）」当成默认答案——只有人机校验这一类成立。判据用
+  `CAUSE_BROWSER`，不要在别处再判一遍「要不要连 App」。
+验收：某段真撞上人机校验时，界面给的是「连 App 过这一次」，不是「去改规则」。
+指针：core/jvm_health.py（CAUSE_BROWSER），core/agent_plan.py（换通道那一档）

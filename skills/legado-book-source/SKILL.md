@@ -187,7 +187,7 @@
 | 图片能开 App 不显示 | 防盗链 | 加 `Referer` 头 |
 | 内容为空但 webJs 执行了 | 返回值格式不对 | `webJs` 返回换行分隔地址，`content` 用 `@js` 转 `<img>` |
 | JS 执行超时 | 轮询 DOM 或页面脚本阻塞 | **没有 `sleep` 可等**：直接读数据源头，或用 `java.webView` 自己在 `js` 里控制时机 |
-| `webJs` 报语法错误 | 用了 ES6+ 语法 | 改写成 ES5（见 §六） |
+| `webJs` 报语法错误 | 用了旧版 Rhino 不支持的语法（`...` / `async`） | 换 `for` 循环 + `var`：任何版本都对（见 §六） |
 | 源里用的是 `###` 结尾的正则 | OnlyOne 形态（只取第一处替换），与 `##`（循环替换）语义不同 | 别混写；工具判不出 `###`，这条源要用 App 实测 |
 | 源的规则以 `:` 开头（AllInOne）或 `//`、`@css:`、`@XPath:` 开头 | 换了一族规则语言 | 本工具的候选/命中/自动填充只对 Default 简写成立，这类源**交给引擎验收**，工具不判（见 §五） |
 
@@ -195,7 +195,7 @@
 
 ## 四、加密与特殊场景
 
-### 场景 1：`params.chapter_images` 加密（最常见的一类）
+### 场景 1：`params` 加密（页面 JS 解密，最常见的一类）
 
 页面源码里有 `var params = '加密串'`，页面自己的 JS 解密后 `params` 变成 object。
 **三件必知的事**：
@@ -212,14 +212,16 @@
 
    `##$##` 是「在串尾追加」；工具在请求前会自动剥掉这段。别在 `chapterUrl` 里手写整串。
 3. **`xhr_mode: true` 时 DOM 里没有图片地址**（XHR 拉图再挂 `blob:`）：不要「渲染后读
-   `img.src`」，只能读解密后的 `params.chapter_images`。
+   `img.src`」，只能读解密后的 `params` 里的图片数组。**字段名是站点特有的**
+   （实测 cuimh 是 `params.images`，口袋漫画是 `params.chapter_images`）——运行时
+   `Object.keys(params)` 枚举，挑「值是字符串数组、首项像 URL」的那个，别抄某个站的字段名。
 
 `content` 用 `@js:` 把地址行转成 `<img>`，**要滤掉不像地址的行**——webJs 万一没跑起来，
 整页 HTML 会被逐行包成 `<img>`，「静默产出垃圾」比返回空更难查：
 
 ```json
 "ruleContent": {
-  "webJs": "result = (params && typeof params === 'object' && params.chapter_images) ? params.chapter_images.join(String.fromCharCode(10)) : '';",
+  "webJs": "result = (function(){var p=params;if(!p||typeof p!=='object'){return ''}var ks=Object.keys(p);for(var i=0;i<ks.length;i++){var v=p[ks[i]];if(Object.prototype.toString.call(v)!=='[object Array]'||!v.length){continue}if(!/^(https?:)?\\/\\//.test(String(v[0]))){continue}var o=[];for(var j=0;j<v.length;j++){var s=String(v[j]);if(s.indexOf('//')!==0&&p.host){s='http://'+p.host+'/'+s.replace(/^\\/+/,'')}o.push(s)}return o.join(String.fromCharCode(10))}return '';})();",
   "content": "@js:var a = String(result).split(String.fromCharCode(10)), o = [];for (var i = 0; i < a.length; i++) {var s = a[i].trim();if (s && !/[\\s<>]/.test(s)) o.push('<img src=\"' + s + '\">');}result = o.join(String.fromCharCode(10));",
   "imageStyle": "FULL"
 }
@@ -230,6 +232,50 @@
 
 站点个案（口袋漫画的图片签名会过期、目录选错会重复 30 章）2026-09-20 修过一轮，细节看 git log。
 
+→ 这两种已见形态（base64 列表 / `params` 对象）生成链会**确定性生成**
+（`core/repair/content_shapes.py`），不再让模型写解码管线；模型只兜认不出的形态。
+
+### 场景 2：漫画正文的写法谱系（`bookSourceType: 2`）
+
+按「数据在哪」分五种，**先分型再写规则**：
+
+| 形态 | 正文数据 | 写法要点 |
+| :--- | :--- | :--- |
+| A 静态图 | DOM 里的 `img` | `content: "#cp_img@html"` + `imageStyle: FULL` |
+| B 静态+脏数据 | DOM 有，但重复/带版本号 | 选择器 + `@js:` 去重（`Array.from(new Set(...))`）、协议修正 |
+| C 接口图 | JSON 里的地址数组 | `$.data[*].url` + `<js>` 包 `<img>`；地址有命名规律时可**批量拼**（见下） |
+| D 加密地址 | 页面变量里的编码串 | 先解码（base64 / AES / 混淆）再包 `<img>`；密钥常在同页 |
+| E 逐图加密 | 图片**字节**本身被打乱 | `ruleContent.imageDecode`：`result` 是图片 ByteArray，返回解密后的 bytes；**不要在 `content` 里解** |
+
+`imageStyle` 是**显示属性**（`FULL` = 最大宽度）。图片书（`book.isImage`）没写时上游会**按 `FULL` 兜底**（见 `上游:model/ReadBook.kt` 取样式那段），所以它不是图片源的必填项，也不会让空正文变成有内容——**别把它当排错第一招**。
+
+C 的批量拼法（地址有规律时比逐条解析稳）：
+
+```js
+var host = 'https://mhpic.example.com/comic/';
+var original = result.match(/dr_original:"([^"]+)"/)[1];
+var end = parseInt(result.match(/end_var:(\d+)/)[1]);
+var html = '';
+for (var i = 1; i <= end; i++) html += '<img src="' + host + original + i + '.jpg">\n';
+html;
+```
+
+**图片请求头拼在地址上**，不是 `header` 字段：`<img src="url,{"headers":{"Referer":"..."}}">`，`Referer` 取 `baseUrl` 最省事。
+
+→ 漫画正文先分型：A/B 是选择器问题、C 是接口问题、D/E 是解密问题；**解密只在「地址或字节确实被加密」时做**，否则是白花钱。
+
+### 场景 3：`@webjs:` 内联触发（URL 不方便挂选项时）
+
+`ruleContent.webJs` **必须**配合 URL 选项 `,{"webView":true}` 才执行（上游只在 WebView 分支里取它，否则静默忽略）。不想改 URL 时，把同一段脚本**内联进规则串**：
+
+```
+content: "选择器@webjs:你的脚本"
+```
+
+判据（`上游:model/analyzeRule/AnalyzeRule.kt` 的 `WebJS_PATTERN = @webjs:([\w\W]{5,})`，脚本至少 5 字符）：这一段的脚本会**直接起 `BackstageWebView` 执行，不依赖 URL 选项**；`result` 是这段拿到的值，`baseUrl` 是当前地址。写 `@@webjs:` 也能命中（正则从第二个 `@` 起匹配），但正写是单 `@`。
+
+→ 两条路的差别不止「要不要改 URL」：`webJs` 字段在 WebView 里**导航到真实 URL**（GET），脚本看到的是渲染后的页面；`@webjs:` 用 `loadDataWithBaseURL` **加载已经抓到的那份 HTML**（不重新导航），脚本看到的是这份 HTML 渲染后的结果，另有 `result`（当前值的字符串）。返回空或 `null` 时两条路都会**每秒重跑**直到非空或超时，所以「没解好就返回空」是合法写法。
+
 ### 其余场景速查
 
 | 现象 | 做法 |
@@ -238,9 +284,10 @@
 | `data-original` 懒加载 | 规则写 `tag.img@data-original` |
 | 协议相对 `//img.xxx.com/...` | `if (x.indexOf('//') === 0) x = 'https:' + x;` |
 | 多域名 CDN | `params.images_domain \|\| (params.images_hosts && params.images_hosts[0]) \|\| params.cdnurl` |
-| 地址是 base64 | `atob(x)` 还原 |
+| 地址是 base64 | `java.base64Decode(x)` 还原（**Rhino 里没有 `atob`**，那是浏览器 API） |
 | 需要登录 | `header` 带 Cookie，或用源的登录配置 |
-| **Cloudflare 挑战** | **书源基本无解**（`__CF$cv$params` 拦非浏览器请求）：只能等或换站 |
+| **Cloudflare 挑战** | 默认路径无解；可用 `loginCheckJs` + `java.startBrowserAwait` 让用户在手机上手动过盾（每次请求后都会执行该 JS，`result` 是响应对象，**末尾必须返回它**） |
+| 图片**字节**被加密（打乱顺序/异或） | 用 `ruleContent.imageDecode` 处理 bytes，别在 `content` 里解 |
 | 搜索列表 DOM 为空（AJAX） | F12 → Network 找返回 JSON 的请求 → `searchUrl` 换成接口地址 + JSONPath（同 §二 接口站模板） |
 | `C_DATA` 深度混淆（如 COLAMANGA） | 密钥混淆在站点 JS 里，**没破解就别硬做**：先用 `java.webView` 让页面自己解密，拿不到就换站 |
 
@@ -297,22 +344,18 @@
 链路全程有材料；读别人的源遇到其它族，别改写成简写再验（改写可能引入新错），
 直接交引擎。
 
-## 六、Legado JS 引擎兼容性（重要）
+## 六、Legado JS 引擎兼容性
 
-Legado 的 JS 引擎是 **Rhino**，只支持 ES5，不支持以下语法：
+JS 跑在 **Rhino** 上，能用的语法**随 App 版本变**：版本由上游 `RhinoScriptEngine` 显式设 `Context.VERSION_ES6`（`上游:modules/rhino/src/main/java/com/script/rhino/RhinoScriptEngine.kt`），不同构建可能不同。所以：**别按某个版本的语法表写，让引擎判。**
 
-| 不支持的语法 | 改写方式 |
-| :--- | :--- |
-| 箭头函数 `=>` | `function(){}` |
-| `let` / `const` | `var` |
-| 模板字符串 `` ` `` | 字符串拼接 `+` |
-| `Array.from()` | `for` 循环 + `push` |
-| `TextDecoder` | 手动 `String.fromCharCode` |
-| `fetch()` | `java.ajax()` |
-| `async` / `await` | 回调或同步请求 |
-| 展开运算符 `...` | `concat` / `apply` |
-→ JS 只当 ES5 写：**箭头函数、`let`/`const`、模板串、展开、`async` 一个都别用**
-（`Object.keys` / `JSON.parse` / `JSON.stringify` 可用）。
+```json
+"webJs": "var imgs = document.querySelectorAll('容器 img'); var urls = []; for (var i = 0; i < imgs.length; i++) { var u = imgs[i].src || imgs[i].getAttribute('data-original') || ''; if (u && u.indexOf('http') === 0) urls.push(u); } result = urls.join('\\n');"
+```
+
+→ 两条与版本无关的硬约束：**`fetch` / `TextDecoder` 不是 Rhino 的宿主 API**（要发请求用
+`java.ajax` / `java.get`，见 §七）；**`async`/`await` 与展开 `...` 在旧版 Rhino 上会直接报错**，
+而 `for` 循环 + `var` 任何版本都对。规则写完先在本机引擎上验一次——语法通不通由它说，
+不靠这张表猜。
 
 ## 七、调试与常用 API
 
@@ -326,6 +369,11 @@ Legado 的 JS 引擎是 **Rhino**，只支持 ES5，不支持以下语法：
 `java.get(url, headers[, timeout])` / `java.post(url, body, headers)`（`headers` 是**必填**的
 Map）、`java.connect(url, header)`、`java.log` / `java.toast`、`baseUrl`、`result`
 （`webJs` 的返回值）。**完整清单以 `上游:help/JsExtensions.kt` 为准**，别在这里维护第二份。
+
+编码/加密类也在 `java` 上（`JsExtensions` 继承 `JsEncodeUtils`）：`java.base64Decode` /
+`java.base64Encode` / `java.createSymmetricCrypto(transformation, key, iv)` /
+`java.queryTTF` / `java.replaceFont`。**只写确认存在的函数**——编造 `java.getPageUrl()`
+这类会让整段抛 `ScriptException`（实测 2026-10-30）。
 
 js 里可用的**变量**（教程列的常用集）：`book`（书籍类）、`chapter`（当前章节类）、
 `cookie`（CookieStore）、`cache`（CacheManager）、`title`（当前标题）、`src`（页面源码）——
@@ -345,6 +393,17 @@ js 里可用的**变量**（教程列的常用集）：`book`（书籍类）、`
 - **`srcset`**：取第一段 —— `srcset.split(',')[0].trim().split(' ')[0]`
 - **要滚动才加载**：`window.scrollTo(0, document.body.scrollHeight)` 之后再取
 
+### 拿不到内容时的排查顺序
+
+1. **换 UA**（`header` 里写 `User-Agent`）——最便宜，不改链路；
+2. **加 `,{"webView":true}`**——SPA / JS 渲染 / 请求回来是空 HTML（在 `chapterUrl` 这类规则里
+   要用 §四 场景 1 的 `##$##` 追加写法，别手写整串）；
+3. **`loginCheckJs`**——验证盾；每次请求后都会执行，需要用户在手机上操作；
+4. 仍不行再看重定向（`java.connect(url).raw().request().url()`）、字体反爬
+   （`java.queryTTF` + `java.replaceFont`）、图片解密（`imageDecode`）。
+
+→ 顺序按**改动成本**排，不按可能性：换 UA 不动链路，`webView` 会变慢，`loginCheckJs` 要用户在场。
+
 → 要用哪个 `java.*` 先查 `上游:help/JsExtensions.kt`；**没有 `sleep`、没有 `browser`** 这两条
 最容易写错（写了不报错、只是拿不到东西）。
 
@@ -356,7 +415,7 @@ js 里可用的**变量**（教程列的常用集）：`book`（书籍类）、`
 | `bookSourceGroup` | 分组名，**多个用逗号（或分号）分隔**——上游就按 `[,;，；]` 切
 （`AppPattern.splitGroupRegex`）。`&&` 是 **`exploreUrl` 多项之间**的分隔，不是分组分隔符 |
 | `enabledExplore` | 是否启用发现。**不要手写**：有 `exploreUrl` / `ruleExplore` 才算数，
-由配置推导（AGENTS #13——2026-09 实测漂了 885 条），缺这个键时导入链路会自己对齐 |
+由配置推导，缺这个键时导入链路会自己对齐 |
 | `bookUrlPattern` | 书籍详情页 URL 的正则——**加网址时识别用哪个源**，可选但建议写 |
 | `header` | 全局请求头，JSON 字符串（代理写法见 §五 URL 选项） |
 | `charset` | GBK 页面需指定，如 `gbk` |

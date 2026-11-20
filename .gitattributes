@@ -1,3 +1,7 @@
+# 隐式换行归一：所有文本文件按 LF 入库、LF 检出。
+# 曾一次把 37 个文件整体转成 CRLF（git diff 随之虚增到 22.8k 行，真实仅 9.5k）——
+# 加这条让暂存/提交都有 eol=lf 兜底，杜绝再发生。
+* text=auto eol=lf
 # .bat 必须 CRLF（cmd 对 LF-only 的多行块会拼错行、污染 gradle 参数——实测踩过）。
 # core.autocrlf=input 只归一提交、不管检出，所以这条不能靠全局配置兜住。
 *.bat text eol=crlf

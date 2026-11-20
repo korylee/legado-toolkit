@@ -7,6 +7,9 @@ data/out/
 # 跨进程锁（后端哨兵锁等）：进程生命周期状态，不是数据；*.bak 是运行时备份
 data/locks/
 data/*.bak
+# data/ 顶层零散运行时产物（探针/诊断输出）：不进库；已跟踪的基线夹具除外
+data/*
+!data/baseline_stars.json
 final_*.json
 auto_added.json
 index.json
@@ -52,10 +55,16 @@ data/config/
 # scripts/jvm_debug_run.py、scripts/jvm_debug_direct.py
 data/app_probe
 
-# 启动器的参数文件：批量校验/调试自己那份现在写在 **data/app_probe/** 下（data/ 已被忽略），
+# 启动器的参数文件：批量校验/调试自己那份现在写在 **data/app_probe/** 下（data/ 顶层运行时产物已忽略），
 # 这里留一条是给**手工场景**的——启动器的第 2 候选就是「挨着它自己找」。别把运行时数据
 # 提交进来（曾经跟踪过，于是 HEAD 里躺着一次批量校验的参数，读起来像配置）。
 appservice/args.properties
 
 AGENTS.local.md
+
+# 蒸馏候选（knowledge/proposed/）：人工审前不入库
+knowledge/proposed/
 .agent-teams/
+
+# 工作区级记忆库（meow-memory：memory.db 等，误删不可恢复，别提交）
+.dsh-meow/

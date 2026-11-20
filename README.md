@@ -45,8 +45,7 @@ skills/      Agent / 开发技能文档；deploy/fnos/ 飞牛 NAS 部署示例
 data/        运行时数据（已 gitignore）
 ```
 
-改了前端要 `cd frontend && pnpm build`（后端启动会提示 dist 落后于源码）；界面用词见
-`AGENTS.md` #18。
+改了前端要 `cd frontend && pnpm build`（后端启动会提示 dist 落后于源码）。
 
 ---
 
@@ -218,7 +217,7 @@ JVM 常驻后台（设置页可停）。引擎常驻的启动走 Gradle——改
 | POST /api/rules/jvm-debug | **本机引擎调试**（JVM 里跑 App 真源码，含 JS 规则）：提交即返回任务号，结果看任务明细 |
 | POST /api/rules/app-push | 推送会**改 App 数据**，所以必须显式触发（由预检三态决定要不要先推） |
 | POST /api/jvm/run | 批量校验建一条任务（`kind=jvm_run`，关页面不丢）；范围 `urls` / `filter`，本次参数走 `params`；规则不完整的源会跳过并报告数量 |
-| POST /api/rules/suggest-rule | AI 只提议：每条都过验证，验不了的单独标「只能连 App 试」 |
+| POST /api/rules/generate-source | 一键生成源：给带关键词的搜索页地址，四段（搜索→详情→目录→正文）逐步补全，每段都用引擎验收，通过才进下一段；提交即返任务号 |
 | GET /api/settings | 全局设置，同时下发 `defaults` 与 `limits`（前端不硬编码上下界） |
 
 `views` 只声明 `type` / `label`，API 从 `type` 派生前端 tab id；仓库协议映射位于 `data/config/import_repositories.json`。`browse.search.query_param` 配置存在时启用搜索，否则 browse 仅展示列表。list/search 默认读取 JSON；`format: "html"` 可按 `html.item_selector`、字段选择器与总数规则解析服务端 HTML，仍返回统一分页结果。详情可用 `format: "html_json"` 从 HTML 内容页提取 JSON 下载链接；合集详情也可用 `path_template` 按 ID 获取完整书源数组，或用 `url_field` 读取目录提供的 HTTPS JSON 链接。所有方式最终进入同一导入预览。编辑后重启后端生效。
