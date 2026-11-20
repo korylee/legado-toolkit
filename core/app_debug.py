@@ -48,7 +48,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from core import js_hints, page_layer
 from core import quality as Q
-from core.fetch import CACHE_AUTO, CacheMiss, fetch_ex, parse_source_header
+from core.fetch import fetch_ex, parse_source_header
 from core.urls import abs_url, split_url_options
 
 # ------------------------------------------------------------------ 常量
@@ -160,7 +160,7 @@ HOME_ENTRY_REASON = (
     "换成包住每条结果的那层"
 )
 #: 上游目录段的兜底记号（`⇒目录N未获取到url,使用baseUrl替代`）——它出现就说明
-#: `chapterUrl` 一条都没取到。**这不是错误行**，所以不会被 `_is_error` 抓到：
+#: `chapterUrl` 一条都没取到。**这不是错误行**，所以不会被 `is_error_line` 抓到：
 #: 上游照常往下走、章节照样建出来，只是每条 url 都指向目录页本身。
 _CHAPTER_URL_FALLBACK_RE = re.compile(r"^⇒(?:目录|一级目录)\d+未获取到url")
 
@@ -268,6 +268,12 @@ ERROR_PREFIXES = (
     # 却会凭空多出误判成 fail 的机会——按「不误杀」的立场不划算
     "java.",
     "javax.",
+    # **例外**：``com.script.ScriptException`` 是**引擎侧规则求值失败**的固定首行
+    # （Rhino 包的异常，不是站点内容）。不认它，段会落到 ``unknown``，
+    # 界面只说「该段没有解析完成信号」——而真原因（模型编了个不存在的 java 函数）
+    # 就躺在同一段的值里，等于把原因吞了（实测 2026-10-30 生成链正文段：
+    # ``Cannot find function getPageUrl``，判 unknown，两次重试都没拿到这条线索）。
+    "com.script.ScriptException",
     # **App 自己的异常**：``io.legado.app.exception.ContentEmptyException`` 这类
     # 首行就是它，而上面那条「不加 com./org.」把自家包也漏在外面了。实测
     # 2026-09-20（S5-A1）：正文段真抛了 ContentEmptyException，段却判成
@@ -621,9 +627,31 @@ def _strip_prefix(text: str) -> str:
     return _PREFIX_RE.sub("", str(text or ""))
 
 
-def _is_error(body: str) -> bool:
-    """该行是不是错误行（口径见 ``ERROR_PREFIXES`` 的注释）。"""
+def is_error_line(text: str) -> bool:
+    """该行是不是错误行（口径见 ``ERROR_PREFIXES`` 的注释）。**唯一一份判据**。
+
+    公共的理由：事件线（``backend/api/job_timeline``）要知道该红哪一行，而这条判据
+    **不许在前端抄第二份**（AGENTS #7 / #10）——两处各写一遍的后果不是报错，是同一个
+    页面在两个通道判出不同结论。
+
+    收**带 ``[mm:ss.SSS]`` 前缀的原文**：先剥前缀再比行首，所以段内已剥过前缀的行与
+    账本里的引擎原文同结论（``_strip_prefix`` 对无前缀文本是恒等的）。
+    """
+    body = _strip_prefix(text)
     return bool(body) and body.startswith(ERROR_PREFIXES)
+
+
+#: **可交给 AI 修复的错误白名单**（v1 只有一档：WAF 把非浏览器客户端的 TLS 握手掐了——
+#: 实测 2026-10-30 发发漫画，引擎 okhttp 直连报 `SSLHandshakeException: connection closed`，
+#: 同一 URL 走渲染路即通）。判据只回答「这类错值不值得让 AI 出手」，**不含修法**：
+#: 修法在模型读的 skills 里（高频坑速查），所以加一档 = 这里加一词 + 一条契约断言，
+#: 不新增归因文案（AGENTS #10：显示判据与任务体前置闸共用这一份）。
+FIXABLE_ERRORS = ("javax.net.ssl.SSLHandshakeException",)
+
+
+def is_fixable_error(text: str) -> bool:
+    """错误行是否命中 AI 修复白名单。收带/不带 `[mm:ss.SSS]` 前缀的原文（同 ``is_error_line``）。"""
+    return bool(text) and _strip_prefix(text).startswith(FIXABLE_ERRORS)
 
 
 def _infer_entry_name(texts: Sequence[str]) -> str:
@@ -906,7 +934,7 @@ def build_steps(
         for line in values:
             if _DONE_RE.match(line):
                 done = line
-            elif not error and _is_error(line):
+            elif not error and is_error_line(line):
                 error = line
         notes = [v for v in values if v.startswith(_STAT_MARK)]
         url = _first_url(values)
@@ -973,6 +1001,9 @@ def build_steps(
             )
         # 卡片上那行小字：优先失败原因，其次 ◇ 统计（比「20 条事件」有信息量）
         detail = j.reason or ("；".join(notes) if notes else "%d 条事件" % len(values))
+        #: 只有**引擎错误行**命中白名单才算可修——其它 fail 分支（章节链接兜底、
+        #: 整页 HTML…）是规则病，栈不存在，AI 也没有可读的东西
+        fixable = bool(error) and is_fixable_error(error)
         # 详情段命中是**字段子键**（`bookUrl.<字段>`，Kotlin 逐字段记）：
         # 拼成带小节头的一段展示 HTML；单规则段照旧按段名直取
         per_step = (matched or {}).get(url) or {}
@@ -991,6 +1022,9 @@ def build_steps(
                 detail=detail,
             )
         )
+        #: 白名单命中的引擎错误行——工作台的 [AI修复] 按钮与任务体前置闸都读这一键
+        #: （`as_step_dict` 的口径不收新参数，照下面 `structured` 的同款补法）
+        steps[-1]["fixable"] = fixable
         # 结构化结果按**段名**直接取（Kotlin 采集时就按段记）；没有就不设键——
         # 设备通道没有这份材料，消费方用 `step.get("structured")` 判存在，别信默认值
         step_structured = (structured or {}).get(name)
@@ -1026,10 +1060,10 @@ def build_steps(
 #: :func:`matched_map` / :func:`engine_pages` 同一条纪律，AGENTS #22②）：
 #: 它是给前端摘要与 Agent 验收用的材料，不该把整个调试结果带走，也不该静默
 #: ——静默的后果是「摘要一直回落事件行解析」而没人知道为什么。
-#: 顺手做**尺寸收敛**：上游上限（``StructuredResult.LIST_LIMIT`` / ``VALUE_MAX``）
-#: 跨语言只能靠契约测试钉住（``TestStructuredParity``），这里再兜一层——
-#: 超长字段截断并写明，不静默吞（AGENTS #4）。
-STRUCTURED_STR_MAX = 2000
+#: 结构化的单字段长度预算：**不是给 prompt 的证据截断**。AI 需要完整正文/标题等
+#: 实测值时，这个上限不能让侧车先砍成半截。只保留一个足够大的内存/结果体积保护，
+#: 真正超出模型上下文时由 prompt 的全局预算显式报错。
+STRUCTURED_STR_MAX = 50_000
 
 
 def _structured_clip(value: Any) -> Any:
@@ -1311,7 +1345,6 @@ def fetch_debug_pages(
     source: Optional[Dict[str, Any]] = None,
     proxy: str = "",
     timeout: int = 15,
-    cache: str = CACHE_AUTO,
     engine_html: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     """按 steps 抓页面，返回 ``pages[]``（与调试链同形状）。
@@ -1330,10 +1363,6 @@ def fetch_debug_pages(
 
     **抓失败不抛**：App 那边的链路已经跑完了，一份页面抓不回来只该在对应 step
     的 notes 里说明，不能让整次调试的结果崩掉（用户要看的判定仍然是有效的）。
-
-    ``cache`` 见 ``core.fetch`` 的 ``CACHE_*``：默认命中缓存就用（同一份页面
-    几分钟内不再联网），置 ``CACHE_ONLY`` 时**一个请求都不发**。后者会抛
-    ``CacheMiss``——那类失败与「抓不到」不同，单独给话术。
     """
     src = source or {}
     headers, header_why = parse_source_header(str(src.get("header", "") or ""))
@@ -1412,17 +1441,9 @@ def fetch_debug_pages(
                 charset=charset,
                 proxy=proxy,
                 source=source,
-                cache=cache,
                 method=method,
                 body=body,
             )
-        except CacheMiss:
-            # **不是「抓不到」**：这是我们按要求没去抓。混成一句「抓取失败」
-            # 会让用户去查站点，而问题出在他自己刚选的模式下
-            _note(
-                step, "只读缓存模式下这一页不在缓存里，本次没有抓它（%s）" % fetch_url
-            )
-            continue
         except Exception as e:
             _note(step, "页面抓取失败（%s），本步判定不受影响" % e)
             continue
@@ -1474,7 +1495,7 @@ def fetch_debug_pages(
             html,
             want_of_page(str(page.get("id") or ""), src_type),
             str(page.get("url") or ""),
-            fetcher=lambda u: fetch_ex(u, proxy=proxy, cache=cache).html,
+            fetcher=lambda u: fetch_ex(u, proxy=proxy).html,
         )
         page["page_layer"] = deep["verdict"]
     return list(pages.values())
@@ -1491,7 +1512,6 @@ def run_app_debug(
     timeout: int = 60,
     source: Optional[Dict[str, Any]] = None,
     proxy: str = "",
-    cache: str = CACHE_AUTO,
 ) -> Dict[str, Any]:
     """连 App 跑一次调试，返回与设备通道同形状的结果，供前端抽屉直接消费。
 
@@ -1501,9 +1521,6 @@ def run_app_debug(
     ``source_url_raw`` 必须是**导入原文** ``bookSourceUrl``（理由见模块头注释）；
     ``source`` 传完整书源 dict 时才会用上它自己的 header / charset 抓页面，
     不传也能跑（页面用默认头抓，可能与 App 看到的略有差异）。
-
-    ``cache`` 只管**我们补抓的那几页**：跑这条链本身必须联网（是 App 在跑），
-    所以 ``CACHE_ONLY`` 的准确含义是「补抓不联网」，不是「整次调试离线」。
     """
     out: Dict[str, Any] = {
         "source": "app",
@@ -1536,7 +1553,7 @@ def run_app_debug(
 
     steps = build_steps(events)
     try:
-        pages = fetch_debug_pages(steps, source, proxy=proxy, cache=cache)
+        pages = fetch_debug_pages(steps, source, proxy=proxy)
     except Exception as e:
         # 抓页面本就被设计成不抛（逐页 try）；这里是最后一道保险——
         # 绝不能因为「补证据」失败而把已经拿到的判定结果丢掉

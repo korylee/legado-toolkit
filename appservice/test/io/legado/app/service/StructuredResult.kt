@@ -27,8 +27,9 @@ internal object StructuredResult {
     /** 侧车 `structured` 的单段条数上限：搜索段全量书目对 Agent 复核是材料，对侧车是体积。 */
     const val LIST_LIMIT = 20
 
-    /** 单字段值的落盘上限：简介可能几千字，正文样本截到可读即可。 */
-    const val VALUE_MAX = 2000
+    /** 单字段值的落盘上限：不能把正文/简介砍成半截再交给 AI；真正的上下文预算
+     *  在 Python prompt 层统一处理。 */
+    const val VALUE_MAX = 50000
 
     /** 段名 = `core/app_debug.SEGMENT_NAMES` 的取值（逐词比对钉在 TestStructuredParity）。 */
     val STEP_NAMES = listOf("search", "explore", "bookUrl", "toc", "content")
@@ -76,7 +77,10 @@ internal object StructuredResult {
 
     // 2：toc 段从 {chapter_list} 扩成 +total/truncated（2026-10-19）——字段集变化，
     // 旧侧车里没有这两键，版本轴分得出口径（AGENTS #5b）。
-    const val SCHEMA_VERSION = 2
+    // 3：搜索段 items 加 cover_url/intro，toc 段加 chapters（带 chapter_url）——同批字段集
+    //    变化（旧侧车没有这些键），一键生成要靠 chapters 走到正文段。v3 在此之前从未落库，
+    //    所以这是 2 之后的第一版；口径说明仍留在这里（AGENTS #5b）。
+    const val SCHEMA_VERSION = 3
 
     /** 段名 → 字段值 map。空 map = 该段没有可记的字段（规则为空或页面为空）。 */
     private suspend fun stepResult(
@@ -127,6 +131,10 @@ internal object StructuredResult {
                     "word_count" to b.wordCount,
                     "latest_chapter" to b.latestChapterTitle,
                     "book_url" to b.bookUrl,
+                    // 这三项 `SearchBook` 上就有（列表页常给封面、简介），与详情段同名字段
+                    // 对齐——两侧取同一个键，`FILL_SPECS` 的 anchor 才不会一处分两套写法
+                    "cover_url" to (b.coverUrl ?: ""),
+                    "intro" to (b.intro ?: ""),
                 )
             },
         )
@@ -186,7 +194,20 @@ internal object StructuredResult {
                 val item = AnalyzeRule(RuleData(), source).setContent(el)
                 item.getString(tableNameRule(source)).take(VALUE_MAX)
             }
-            return linkedMapOf("chapter_list" to shown,
+            // `chapters` 是**带链接的**章节条目：一键生成要拿第一章的地址起跑正文段，
+            // 只记名称（`chapter_list`）时那条链只能靠我们另拼地址——而 App 怎么从书页
+            // 走到章节页（`chapterUrl` 的绝对化基准）只有它自己知道。名称仍单独给一份：
+            // 验收按名称看「取到的是不是章名」，两个用途别混用一个字段。
+            val chapters = elements.take(LIST_LIMIT).map { el ->
+                val item = AnalyzeRule(RuleData(), source).setContent(el)
+                val urlRule = source.getTocRule().chapterUrl
+                linkedMapOf(
+                    "chapter_name" to item.getString(tableNameRule(source)).take(VALUE_MAX),
+                    "chapter_url" to (if (urlRule.isNullOrBlank()) ""
+                                      else item.getString(urlRule, isUrl = true).take(VALUE_MAX)),
+                )
+            }
+            return linkedMapOf("chapter_list" to shown, "chapters" to chapters,
                 "total" to elements.size, "truncated" to (elements.size > shown.size))
         }
         val all = analyzer.getStringList(rule).orEmpty()

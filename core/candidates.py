@@ -42,6 +42,180 @@ _MEDIA_ATTRS = ("src", "data-original", "data-src")
 _TARGET_RE = re.compile(r"\d")
 _HTML_RE = re.compile(r"\.html?($|\?)", re.I)
 
+# ---------------------------------------------------------------- 列表交集（容器）
+#
+# 移植自 `legado-source-generator`（MIT）的「列表交集」：用户/程序给出**两条同类条目**，
+# 求公共 class 得出容器选择器。它补的是现有启发式的两个弱点：现有做法按「父节点下有
+# 几条同形子元素」猜，且只取**第一个 class**、用后代空格——实测在 12 个真实漫画站上
+# 它常产出 `.row .col-xs-4`、`.overflow-x-auto a` 这类栅格/工具类规则：条数碰巧对，
+# 但一改版就失效，也容易过度匹配。交集算法产出 `ul.comic_list > li.comic_li`
+# 这类语义 + 子代组合（同一批页面 12/12 条数与源一致）。
+#
+# **只增不替**：原启发式的候选照旧给出，排序仍按命中条数；用户照旧看「命中几条 + 样本」。
+
+#: 不写进选择器的 class：框架/动效/序号类。判据是「它不表达结构」（AGENTS #12）。
+_BLACKLIST_CLASS_RE = re.compile(
+    r"^(?:css-.*|sc-.*|emotion-.*|makeStyles-.*|Mui.*|picker-.*|\d+)$")
+#: **只收单词字符与 `-`/`_` 的 class**：`md:grid-cols-6` 这类 Tailwind 变体 class 写进
+#: CSS 后，Legado 的解析器（jsoup）不保证认——给一条跑不通的选择器比不给更糟。
+_SAFE_CLASS_RE = re.compile(r"^[\w-]+$", re.UNICODE)
+#: 工具类前缀（Tailwind 等）：**不排除，排在语义类后面**——它们表达样式而非结构。
+_UTILITY_PREFIXES = (
+    "flex", "grid", "block", "inline", "hidden", "visible", "overflow", "relative",
+    "absolute", "fixed", "sticky", "static", "w-", "h-", "min-w", "min-h", "max-w",
+    "max-h", "p-", "px-", "py-", "pt-", "pb-", "pl-", "pr-", "m-", "mx-", "my-",
+    "mt-", "mb-", "ml-", "mr-", "text-", "font-", "leading-", "tracking-",
+    "whitespace", "bg-", "border", "rounded", "shadow", "ring-", "group", "items-",
+    "justify-", "content-", "self-", "place-", "gap-", "space-", "order-", "col-",
+    "row-", "z-", "top-", "bottom-", "left-", "right-", "cursor-", "select-",
+    "pointer-events", "resize", "transition", "duration-", "delay-", "ease-",
+    "transform", "scale-", "rotate-", "translate-", "opacity-", "truncate",
+)
+#: 一条选择器最多看几个 class（与上游 `maxSingle = 8` 同义）
+_MAX_CLASSES = 8
+#: 一次候选生成最多算几个兄弟组——每个都要跑一次 `soup.select` 验证，不设上限会拖慢大页。
+#: **按条数从大到小挑**（见 `_intersection_list_candidates`）：按文档顺序取前 N 组，
+#: 预算会被导航栏/侧栏那些小组吃光，真正的条目容器反而算不到（实测踩过）。
+_INTERSECTION_MAX_GROUPS = 30
+
+
+def _classes_of(el, limit: int = _MAX_CLASSES) -> List[str]:
+    """元素的**可用** class：剔黑名单与不安全字符，语义类排在工具类前面。"""
+    raw = el.get("class") or [] if el is not None else []
+    if isinstance(raw, str):
+        raw = raw.split()
+    out: List[str] = []
+    for c in raw:
+        c = str(c)
+        if not c or c in out:
+            continue
+        if not _SAFE_CLASS_RE.match(c) or _BLACKLIST_CLASS_RE.match(c):
+            continue
+        out.append(c)
+    # 语义类优先（稳定排序：同类内保持原顺序）
+    out.sort(key=lambda c: 1 if any(c.startswith(p) for p in _UTILITY_PREFIXES) else 0)
+    return out[:limit]
+
+
+def _sibling_pair(el1, el2):
+    """两个元素归到**同一父级下的分叉子节点**；没有共同父级返回 None。
+
+    不是兄弟时用 LCA：两个元素各自往上的路径第一次分叉处。
+    """
+    if el1 is el2:
+        return None
+    if el1.parent is not None and el1.parent is el2.parent:
+        return el1, el2
+    p1, p2 = [], []
+    cur = el1
+    while cur is not None and getattr(cur, "name", None):
+        p1.append(cur)
+        cur = cur.parent
+    cur = el2
+    while cur is not None and getattr(cur, "name", None):
+        p2.append(cur)
+        cur = cur.parent
+    i, j = len(p1) - 1, len(p2) - 1
+    lca = None
+    while i >= 0 and j >= 0 and p1[i] is p2[j]:
+        lca = p1[i]
+        i -= 1
+        j -= 1
+    if lca is None or i < 0 or j < 0:
+        return None
+    return p1[i], p2[j]
+
+
+def _ancestor_path(el) -> str:
+    """祖先链 `a > b > c`：id 优先，否则取前两个有效 class（与上游同义）。
+
+    **到文档根就停**：bs4 的根节点 `name` 是 `[document]`，它不是标签——
+    写进 CSS 是非法选择器（`soup.select` 会抛），而失败后算法会退回「纯条目选择器」，
+    结果是「有祖先锚点的规则」静默变成通用规则（实测踩过）。
+    """
+    parts: List[str] = []
+    cur = el
+    while cur is not None and getattr(cur, "name", None):
+        name = str(cur.name)
+        if name.startswith("[") or name in ("body", "html"):
+            break
+        el_id = str(cur.get("id") or "")
+        if el_id and _SAFE_CLASS_RE.match(el_id):
+            parts.insert(0, "%s#%s" % (name, el_id))
+        else:
+            parts.insert(0, name + "".join("." + c for c in _classes_of(cur, 2)))
+        cur = cur.parent
+    return " > ".join(parts)
+
+
+def intersection_selector(el1, el2, soup, allow_tag_only: bool = False):
+    """两条同类条目 → 一个可复用的列表容器选择器；推不出返回 ``(None, 原因)``。
+
+    四个判据（缺一条就可能给错）：
+      1. 两条归到同一父级（`_sibling_pair`，含 LCA）；
+      2. 公共 class 作条目选择器，祖先链用 ` > ` 子代组合——**不用后代空格**，
+         否则 `.row li` 会把别的列表一起选进来；
+      3. 选择器必须命中 >1 且**同时包含这两条**（不是「命中数看着对」）；
+      4. 默认不接受「纯标签」退底（那对候选来说只是噪音）；显式点选时可以放开。
+    """
+    pair = _sibling_pair(el1, el2)
+    if not pair:
+        return None, "没有共同父级"
+    a, b = pair
+    if a.name != b.name:
+        return None, "标签不同"
+    parent = a.parent
+    if (parent is None or parent is not b.parent
+            or str(parent.name) in ("body", "html", "[document]")):
+        return None, "父级不可用"
+    common = [c for c in _classes_of(a) if c in _classes_of(b)]
+    item = a.name + "".join("." + c for c in common)
+    anc = _ancestor_path(parent)
+    candidates = ([anc + " > " + item] if anc else []) + ([item] if common else [])
+    if allow_tag_only:
+        candidates.append(a.name)
+    for rule in candidates:
+        try:
+            matches = soup.select(rule)
+        except Exception:
+            continue
+        if len(matches) > 1 and a in matches and b in matches:
+            return rule, ""
+    return None, "候选没能同时命中两条"
+
+
+def _intersection_list_candidates(soup, limit: int) -> list:
+    """从「同父同形的兄弟组」里取两条，让交集算法反推容器选择器。"""
+    groups = []
+    for parent in soup.select("ul, ol, div, section"):
+        by_key = {}
+        for child in parent.find_all(recursive=False):
+            key = (str(child.name or "").lower(), tuple(sorted(_classes_of(child))))
+            by_key.setdefault(key, []).append(child)
+        for items in by_key.values():
+            if len(items) >= _LIST_MIN_ITEMS:
+                groups.append(items)
+    # 条目多的组优先：那更可能是「书目/章节列表」，而导航/侧栏的小组排在后面（预算有限）
+    groups.sort(key=len, reverse=True)
+    out = {}
+    for items in groups[:_INTERSECTION_MAX_GROUPS]:
+        rule, _why = intersection_selector(items[0], items[1], soup)
+        if not rule:
+            continue
+        try:
+            hits = len(soup.select(rule))
+        except Exception:
+            continue
+        if hits < _LIST_MIN_ITEMS:
+            continue
+        old = out.get(rule)
+        if old is None or hits > old["count"]:
+            # `precise`：规则由**两条真实条目**推出并验证过（含子代组合与祖先锚点），
+            # 排序时优先——实测 top-1 正确率 5/8 → 6/8（见 `_list_candidates` 末尾）。
+            out[rule] = {"rule": rule, "kind": "list", "count": hits,
+                         "samples": [], "precise": True, **_measure(soup, [])}
+    return sorted(out.values(), key=lambda c: -(c["count"] or 0))[:limit]
+
 
 def _looks_like_target(href: str) -> bool:
     h = str(href or "")
@@ -53,14 +227,43 @@ def _looks_like_target(href: str) -> bool:
 
 
 def _first_class(el) -> str:
-    # Legado 的 class 选择器是**单类**匹配，多类拼一起会选不中——只取第一个
+    # Legado 的 class 选择器是**单类**匹配，多类拼一起会选不中——只取第一个。
+    # **但只取能写进规则的**：带 `:` 的 Tailwind 变体类（`md:grid-cols-6`）写进 CSS
+    # 后 jsoup 解析不了（实测现状 top-1 里就有一条 `.md:grid-cols-6 .pb-2` 跑不动）；
+    # 框架/动效类（`css-*` / `Mui*`）一改版就失效。
     if el is None:
         return ""
     classes = el.get("class")
     if not classes:
         return ""
     parts = classes.split() if isinstance(classes, str) else [c for t in classes for c in str(t).split()]
-    return parts[0] if parts else ""
+    for c in parts:
+        if _SAFE_CLASS_RE.match(c) and not _BLACKLIST_CLASS_RE.match(c):
+            return c
+    return ""
+
+
+#: 行内/短语标签：它们不是「列表条目」。末段是它们的候选基本是噪声——实测
+#: `.content br` 引擎直接跑不动、`.content b` 命中一堆加粗文字。
+_INLINE_TAGS = frozenset((
+    "br", "b", "i", "em", "strong", "span", "img", "a", "font",
+    "small", "label", "sup", "sub", "u", "s",
+))
+
+
+def _inline_tail(rule: str) -> bool:
+    """规则末段是不是**行内标签**。
+
+    判据是「末段无 class/id **且**标签是行内标签」——不能只用「末段无 class」：
+    `ul#listbody > li` 是合法容器，末段就是裸 `li`。
+    """
+    tail = str(rule or "").split(">")[-1].strip()
+    if " " in tail:
+        tail = tail.split()[-1]
+    if "." in tail or "#" in tail:
+        return False
+    tag = tail.split(".")[0].split("#")[0].lower()
+    return tag in _INLINE_TAGS
 
 
 def _measure(soup, values) -> dict:
@@ -188,7 +391,23 @@ def _list_candidates(soup, limit):
         m = _measure(soup, [])
         out.append({"rule": rule, "kind": "list", "count": n,
                     "samples": [], **m})
-    out.sort(key=lambda c: -c["count"])
+    # 交集算法的候选**并进同一份结果**（同一条规则取命中多的那份）：
+    # 两种来源回答的是同一个问题，分成两摊会让调用方多写一遍去重与排序。
+    merged = {c["rule"]: c for c in out}
+    for c in _intersection_list_candidates(soup, limit):
+        old = merged.get(c["rule"])
+        if old is None:
+            merged[c["rule"]] = c
+            continue
+        # 同一条规则两族都产出：条数取大的，来源记为精确（排序用）
+        if (c.get("count") or 0) > (old.get("count") or 0):
+            old["count"] = c["count"]
+        old["precise"] = True
+    # 末段是行内标签的候选直接丢：实测 `.content br` 引擎跑不动、`.content b` 选错
+    out = [c for c in merged.values() if not _inline_tail(c["rule"])]
+    # 排序：**精确来源优先**，同来源按命中条数。实测 top-1 正确率 5/8 → 6/8。
+    # 再往上不是排序能解决的（「哪一组才是书目列表」只有引擎阶段验收能裁决），别在这加权重。
+    out.sort(key=lambda c: (0 if c.get("precise") else 1, -(c.get("count") or 0)))
     return out[:limit]
 
 

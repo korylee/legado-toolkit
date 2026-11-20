@@ -9,7 +9,7 @@
     相等 / weak 包含）——锚点就是 ``step.structured.bookUrl`` 里的字段值。
 
 四条纪律：
-  - **判定不在这里**：填出的规则只是建议，验收走「重调本步验证」的真引擎（AGENTS #3）；
+  - **判定不在这里**：填出的规则只是建议，验收走「单步调试验证」的真引擎（AGENTS #3）；
   - **比不了就如实说**：某字段在页面上找不到像实测值的材料，该行给 ``reason`` 留白，
     不编一个默认规则（AGENTS #4）；
   - **锚点用哪份要写明**：锚点是这一轮 structured 里的引擎实测值。规则还是空的时候
@@ -29,6 +29,7 @@ from core import candidates as candidates_mod
 from core.candidates import _first_class
 from core.html import make_soup
 from core.repair.suggest import preselect
+from core.urls import ensure_option
 
 #: 字段中文名（参考行的那句 reason 用）。权威词表在前端 RULE_FIELD_DEFS /
 #: Kotlin BOOKINFO_FIELD_LABELS；这里只要意思对，不参与任何判定。
@@ -67,7 +68,6 @@ FILL_SPECS = {
         "last_chapter": {"kind": "text"},
         "intro": {"kind": "text"},
         "cover_url": {"kind": "media"},
-        "toc_url": {"kind": "link"},
     },
     "search": {
         # 列表容器：引擎 `BookList.analyzeBookList` 是**两段式**——先用它取条目元素，
@@ -172,24 +172,92 @@ FIELD_RULE_PATH: Dict[Tuple[str, str], str] = {
 
 #: **某一步要渲染时，该把 `webView` 选项挂到哪条规则上**（上游结构决定，不是猜）。
 #:
-#: 依据（上游 `BookChapterList.kt:238`）：正文页地址由 ``tocRule.chapterUrl`` 逐章取出来
-#: 写进 ``BookChapter.url``，而 ``contentDebug(...)`` 收的就是那个 ``BookChapter``——
-#: 所以正文页要渲染，选项只能挂 ``ruleToc.chapterUrl``；挂 ``ruleContent.content`` 无效
-#: （那是取值规则，不是 URL 规则）。
+#: ``step -> (规则路径, 是不是 URL 字面量模板)``。六条是**上游产出 URL 的规则全集**：
+#:   - ``searchUrl`` / ``exploreUrl``：URL 模板（App 直接请求那次），选项写在 URL 上；
+#:   - ``ruleSearch.bookUrl``：搜索结果里的详情页地址（逐条产出）；
+#:   - ``ruleBookInfo.tocUrl``：目录页地址（为空时目录页就是详情页的产出，见回落）；
+#:   - ``ruleToc.chapterUrl``：正文页地址（逐章；上游 `BookChapterList` 写进
+#:     ``BookChapter.url``，而 ``contentDebug`` 收的就是那个 ``BookChapter``）；
+#:   - ``ruleContent.nextContentUrl``：正文分页地址（上游 `BookContent` 的
+#:     ``getStringList(..., isUrl = true)``）。
 #:
-#: ``None`` = 这一步的 URL 不由自己的规则产出（如 ``tocUrl`` 为空时目录页就是详情页的
-#: 产出），调用方据此**往上找**，不能盲写一条规则进源里。
-STEP_URL_RULE = {
-    "search": "searchUrl",
-    "bookUrl": "ruleSearch.bookUrl",
-    "toc": "ruleBookInfo.tocUrl",
-    "content": "ruleToc.chapterUrl",
+#: 为什么落点只能是这几条：选项装的是**请求参数**，只在「这条规则产出的地址会被请求」
+#: 时才有意义（读它的是 `AnalyzeUrl`）。挂在取值规则（如 ``ruleContent.content``）上无效。
+STEP_URL_RULE: Dict[str, Tuple[str, bool]] = {
+    "search": ("searchUrl", True),
+    "explore": ("exploreUrl", True),
+    "bookUrl": ("ruleSearch.bookUrl", False),
+    "toc": ("ruleBookInfo.tocUrl", False),
+    "content": ("ruleToc.chapterUrl", False),
+    "nextContent": ("ruleContent.nextContentUrl", False),
 }
 
-#: 把 webView 追到每条 URL 尾巴用的替换式（上游 `AnalyzeRule.replaceRegex`：
-#: ``##匹配##替换`` 走 `result.replace(regex, replacement)`，``$`` 是行尾 —— 每条产出
-#: 都会被补上）。**不改选择器本身**，所以规则原本选中什么还选中什么。
-WEBVIEW_SUFFIX_REPLACEMENT = '##$##,{"webView":true}'
+#: 规则形态（`##$##`）追加用的选项原文；**地址形态**统一走 `core.urls.ensure_option`。
+WEBVIEW_OPTION = ',{"webView":true}'
+
+
+def _patch_literal(text: str) -> Tuple[str, str, str]:
+    """URL 字面量（`searchUrl` 的一行）加选项 → ``(改后, 形态, 原因)``。原因非空 = 没改。"""
+    after, state, why = ensure_option(text, "webView", True)
+    if why:
+        return "", "", why
+    if state == "already":
+        return text, "already", ""
+    return after, "literal-" + state, ""
+
+
+def _patch_rule(text: str) -> Tuple[str, str, str]:
+    """取值规则加选项 → ``(改后, 形态, 原因)``。
+
+    **两种形态两种落法**（依据是上游 `AnalyzeRule` 的 `##` 语义，不是猜）：
+      - 无 ``##``：追加一段行尾替换（``rule##$##,{...}``，每条产出都被补上）；
+      - 已含 ``##``：选项并进**现有 replacement**。上游只认三段（``rule##匹配##替换``），
+        第 4 段只是 ``replaceFirst`` 标志——直接追加第 4/5 段会被吞掉，还可能把
+        ``replaceFirst`` 误打开（真实库里 169 条 `chapterUrl`、100 条 `bookUrl` 命中）。
+        并进去之后，选项落在替换结果的位置上；正则只匹配了 URL 的一部分时它会落在 URL
+        中间——那种做法**复核会判失败**（产出的地址解析不出选项），据此不动源。
+    """
+    if "webView" in text:
+        return text, "already", ""
+    segments = text.split("##")
+    if len(segments) == 1:
+        return text + "##$##" + WEBVIEW_OPTION, "rule-append", ""
+    rule, regex = segments[0], segments[1]
+    repl = segments[2] if len(segments) > 2 else ""
+    flag = segments[3] if len(segments) > 3 else None
+    fused = repl + WEBVIEW_OPTION
+    parts = [rule, regex, fused] + ([] if flag is None else [flag])
+    return "##".join(parts), "rule-fuse", ""
+
+
+def patch_url_rule(text: str, *, literal: bool = False) -> Tuple[str, str, str]:
+    """给一条「产出 URL 的规则」加上 webView 选项 → ``(改后文本, 形态, 原因)``。
+
+    原因非空 = **没改成**：调用方据此如实报出并**不动源**（AGENTS #4）。
+    形态给事件与排障用：``already`` / ``literal-append`` / ``literal-merge`` /
+    ``literal-lines`` / ``rule-append`` / ``rule-fuse``。
+    """
+    text = str(text or "")
+    if not text.strip():
+        return "", "", "那条规则是空的"
+    if literal and "\n" in text:
+        # 多行 URL 模板（真实库里 2165 条 exploreUrl 有 1792 条是多行）：逐行处理。
+        out, changed = [], False
+        for line in text.split("\n"):
+            if not line.strip():
+                out.append(line)
+                continue
+            after, shape, why = _patch_literal(line)
+            if why:
+                return "", "", "%s（多行模板里的一行）" % why
+            changed = changed or shape != "already"
+            out.append(after)
+        return "\n".join(out), ("literal-lines" if changed else "already"), ""
+    if literal:
+        return _patch_literal(text)
+    if len(text.split("##")) > 4:
+        return "", "", "这条规则的 `##` 段数超过上游支持的四种形态，不敢改"
+    return _patch_rule(text)
 
 
 def rule_path_value(source: Dict[str, Any], path: str) -> str:
@@ -223,19 +291,60 @@ def webview_rule_path(source: Dict[str, Any], step: str) -> str:
     ``STEP_URL_RULE[step]`` 那条规则为空时**往上找**（目录页 URL 常常就是详情页的产出）：
     挂到一条不存在的规则上等于什么都没做，而且看不出来。
     """
-    order = [STEP_URL_RULE.get(step)]
-    # 回落的顺序就是上游的取数顺序：目录页没写 → 用详情页的产出；详情页没写 → 没得挂
+    entry = STEP_URL_RULE.get(step)
+    if not entry:
+        return ""
+    order = [entry[0]]
     if step == "toc":
-        order.append(STEP_URL_RULE["bookUrl"])
+        # 上游：`tocUrl` 为空时目录页就是详情页的产出（`BookInfo` 把 tocUrl 落成 bookUrl）
+        order.append(STEP_URL_RULE["bookUrl"][0])
     for path in order:
         if path and rule_path_value(source, path).strip():
             return path
     return ""
 
 
+def webview_rule_is_literal(step: str) -> bool:
+    """这一步的落点是 URL 字面量模板吗（`searchUrl` / `exploreUrl`）——改法不同。"""
+    entry = STEP_URL_RULE.get(step)
+    return bool(entry and entry[1])
+
+
 def rule_path(step: str, field: str) -> str:
     """这个字段的规则落在源里的哪一格（`"ruleSearch.bookList"`）；没有落点就是空串。"""
     return FIELD_RULE_PATH.get((str(step or ""), str(field or "")), "")
+
+
+#: 源里存「纯 JS 正文」的字段：页面脚本（kind=script，如 webJs）与源级验证脚本（loginCheckJs）。
+SCRIPT_FIELDS = frozenset(
+    ["loginCheckJs"]
+    + [f for group in FILL_SPECS.values() if isinstance(group, dict)
+       for f, spec in group.items()
+       if isinstance(spec, dict) and spec.get("kind") == "script"]
+)
+
+
+def strip_script_body(rule: Any) -> str:
+    """去掉误加的 `@js:` / `<js>…</js>`：脚本字段存的是**纯 JS 正文**，不是规则串。"""
+    r = str(rule or "").strip()
+    low = r.lower()
+    if low.startswith("@js:"):
+        r = r[4:].strip()
+        low = r.lower()
+    if low.startswith("<js>") and low.endswith("</js>"):
+        r = r[4:-5].strip()
+    return r
+
+
+def normalize_field_rule(field: str, rule: Any) -> str:
+    """把候选规则规范成该字段要的写法。
+
+    脚本字段（`SCRIPT_FIELDS`：kind=script 的 webJs + loginCheckJs）**不能带 `@js:` /
+    `<js>` 前缀**——那是取值规则的前缀；脚本字段带上会求值恒空（js_empty）。其余字段原样。
+    """
+    if str(field or "") in SCRIPT_FIELDS:
+        return strip_script_body(rule)
+    return str(rule or "").strip()
 
 
 def container_rule(source: Dict[str, Any], step: str) -> str:
@@ -254,17 +363,31 @@ def container_rule(source: Dict[str, Any], step: str) -> str:
 #: 搜索段要有容器+书名+链接才建得出条目，详情段要有目录地址才进得去，
 #: 目录段要有章节名+链接，正文段要有 content。**可选字段一次问太多会把模型问垮**——
 #: 实测 2026-10-27：详情段一次问 8 个（text 组 6 个），模型一个都没给；只问
-#: `name` + `toc_url` 就都给了。
-#: **`bookUrl` 段只要 `name`**：`tocUrl` 不在里面——它留空时 App 直接拿详情页当目录页
-#: （上游 `BookInfo` 的行为），而这个站的章节列表本来就内嵌在详情页里（实测 2026-10-27：
-#: 留空 → `toc` 段 `total=233` 通过；让 AI 猜一个「目录页链接」→ 它抓到「下一章」的地址，
-#: 目录段取到 0 章）。真有独立目录页的站，等目录段失败时再单独补 `toc_url`。
+#: `name` 就能稳定给出。
+#: **`bookUrl` 段只要 `name`**：`tocUrl` 不再放进 `FILL_SPECS` 的默认补全字段——
+#: 它留空时 App 直接拿详情页当目录页（上游 `BookInfo` 的行为）。若让 AI 猜目录链接，
+#: 它常抓「下一章」的地址（实测 2026-11-20 小红漫：`/97068-E9Q82/1.html` 当 tocUrl，
+#: 目录段取到 0 章）。真有独立目录页的站，才让人工/显式补 `toc_url`。
 REQUIRED_FIELDS: Dict[str, Tuple[str, ...]] = {
     "search": ("book_list", "book_url", "name"),
     "bookUrl": ("name",),
     "toc": ("chapter_list", "chapter_name", "chapter_url"),
     "content": ("content",),
 }
+
+
+def _content_needs_webjs(material_kind: str, page_stats: Optional[Dict[str, Any]],
+                         material_verdict: str) -> bool:
+    """正文是否只可能在页面变量里（→ `webJs` 是必需字段）。
+
+    判据复用 `suggest.outline_plan` 那一份：`stats`（图不在 DOM 属性里）/ `skip`
+    （材料不是 DOM，或材料判成「先渲染」）都意味着「正文不在这一份 DOM 里」。
+    """
+    from core.repair.suggest import outline_plan
+
+    plan = outline_plan({"material_kind": material_kind, "page_stats": page_stats,
+                         "material_verdict": material_verdict})
+    return plan.get("mode") in ("stats", "skip")
 
 
 def propose_fields(
@@ -286,32 +409,20 @@ def propose_fields(
     if required_only:
         # 只补**链路必需**的那几格：可选元数据（作者/简介/字数/分类…）一次塞进来会把
         # 模型问垮，而它们缺了不影响下一步。要补时单独点那些字段。
-        want = REQUIRED_FIELDS.get(step) or ()
+        want = list(REQUIRED_FIELDS.get(step) or ())
+        # `webJs` 不在静态表里，但**内容只可能在页面变量里时它是必需字段**——原先
+        # `required_only` 直接返回静态表，把下面那段判据整个短路了，这类站的正文
+        # 永远补不出来（能力在、入口没接上，AGENTS #4 的变体）。
+        if step == "content" and "webJs" in fields and _content_needs_webjs(
+                material_kind, page_stats, material_verdict):
+            want.append("webJs")
         return [f for f in fields if f in want]
     if "webJs" not in fields:
         return fields
-    from core.repair.suggest import outline_plan
-
-    plan = outline_plan({"material_kind": material_kind, "page_stats": page_stats,
-                         "material_verdict": material_verdict})
-    if plan.get("mode") in ("stats", "skip"):
+    if _content_needs_webjs(material_kind, page_stats, material_verdict):
         # 图不在 DOM 里（或材料不是 DOM）：内容只能在页面变量里 → 两个字段都要
         return fields
     return [f for f in fields if f != "webJs"]
-
-
-#: **源级字段**（不属于任何段，整个源共用）。与 `FILL_SPECS` 分开是因为落点不同：
-#: `FILL_SPECS` 的键是 `ruleBookInfo.name` 这类段内路径，而 `header` 挂在源根上
-#: （`BookSource.header`，上游 `BaseSource.getHeaderMap` 读它）。
-SOURCE_LEVEL_SPECS = {
-    #: 请求头规则：JSON 文本，或 `@js:` / `<js>` 求值出 JSON 字符串。
-    #: **什么时候该提它**：这一步的材料是拦截页（`core.quality.interstitial_marker`），
-    #: 或**别的段**被拦（`step_health`）——那是「请求被拒」的唯一可靠事实。
-    #: **不是**「页面声明了 no-referrer」也不是「图片打不开」：前者是页面给浏览器的期望，
-    #: 而 App 用 OkHttp/Cronet 发请求、根本不看 HTML 里的 referrerpolicy；
-    #: 后者是探活反推（TODO `image-probe-is-not-a-verdict`）。
-    "header": {"kind": "text"},
-}
 
 
 def _no_rule_reason(preselect_reason: str, has_basis: bool) -> str:
@@ -321,7 +432,7 @@ def _no_rule_reason(preselect_reason: str, has_basis: bool) -> str:
     （沿用 preselect 的结论）。不再出现「连 App」——无锚点不是通道问题。
     """
     if not has_basis:
-        return "没有实测值可比：先随便填一条基础规则，重调后有了实测值再一键填充"
+        return "没有实测值可比：先随便填一条基础规则，重跑后有了实测值再一键填充"
     return preselect_reason or "这一页上比不出来"
 
 
@@ -338,7 +449,15 @@ def _engine_values(
     if anchor:
         return _anchor_from_list(structured, anchor)
     value = str((structured or {}).get(field) or "").strip()
-    return [value] if value else []
+    if not value:
+        return []
+    if step == "content" and field == "content":
+        from core.repair.content_shapes import content_value_is_structural
+        # 当前 content 规则可能本身就是错的（礼物/卡片面板）：没有连续/懒加载图片
+        # 结构时不把它当正确锚点，避免模型把错误样本放大。
+        if not content_value_is_structural(value):
+            return []
+    return [value]
 
 
 #: 无锚点字段的候选**取样层**：详情字段是页面上的**结构行**（书名/作者/简介），

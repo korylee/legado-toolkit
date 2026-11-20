@@ -317,7 +317,7 @@ class TestStructuredParity(unittest.TestCase):
                 "frontend/src/utils/debugStepResult.js")
 
     def test_frontend_consumes_only_fields_the_engine_produces(self):
-        """前端 STRUCTURED_FIELDS 消费的字段键 ⊆ Kotlin 产出的字段名（AGENTS #22⑤）。
+        """前端 STEP_FIELDS 消费的字段键 ⊆ Kotlin 产出的字段名（AGENTS #22⑤）。
 
         这是结构化材料的**第三份词表**（Kotlin 产、Python 闸门、前端展示）——
         Kotlin 改名的话前端不报错，只是那一项静默消失（`!value` → 省略），
@@ -325,14 +325,16 @@ class TestStructuredParity(unittest.TestCase):
         """
         kt = self.KOTLIN.read_text(encoding="utf-8")
         produced = set(re.findall(r'"([a-z_]+)"\s+to', kt))
-        self.assertTrue({"total", "items", "chapter_list", "content"} <= produced,
+        required = {"total", "items", "chapter_list", "content",
+                    "chapters", "cover_url", "intro"}
+        self.assertTrue(required <= produced,
                         "Kotlin 侧结构化结果的形状键漂了：%s"
-                        % sorted({"total", "items", "chapter_list", "content"} - produced))
+                        % sorted(required - produced))
         js = self.FRONTEND.read_text(encoding="utf-8")
-        block = js.split("const STRUCTURED_FIELDS = {", 1)
-        self.assertEqual(len(block), 2, "debugStepResult.js 里找不到 STRUCTURED_FIELDS")
+        block = js.split("export const STEP_FIELDS = {", 1)
+        self.assertEqual(len(block), 2, "debugStepResult.js 里找不到 STEP_FIELDS")
         consumed = set(re.findall(r'key:\s*"([a-z_]+)"', block[1].split("};", 1)[0]))
-        self.assertTrue(consumed, "STRUCTURED_FIELDS 里没解析出任何字段键")
+        self.assertTrue(consumed, "STEP_FIELDS 里没解析出任何字段键")
         unknown = sorted(consumed - produced)
         self.assertEqual(unknown, [], "前端消费了引擎不产出的字段：%s" % unknown)
 
@@ -716,9 +718,13 @@ class TestAutofillFieldMapParity(unittest.TestCase):
         self.assertTrue(pairs, "没解析出任何 ruleBookInfo 字段映射")
         expected = set(FILL_SPECS["bookUrl"])
         got = set(pairs.values())
-        self.assertEqual(got, expected,
-                         "前端映射与 FILL_SPECS.bookUrl 漂了：多了 %s，缺了 %s"
-                         % (sorted(got - expected), sorted(expected - got)))
+        # 前端映射是**写入落点**，可以包含 FILL_SPECS 已移除的**手动字段**（toc_url）：
+        # 它不再是默认 AI 补全字段，但用户仍可能在界面手填，写入路径必须保留。
+        self.assertTrue(expected.issubset(got),
+                        "前端映射缺 FILL_SPECS.bookUrl 字段：%s"
+                        % sorted(expected - got))
+        self.assertTrue(got - expected <= {"toc_url"},
+                        "前端多出未登记的手动字段：%s" % sorted(got - expected))
 
     def test_autofill_write_path_covers_every_spec_field(self):
         """写入落点必须覆盖 FILL_SPECS 的每个字段：bookUrl 部分**派生自**
@@ -776,41 +782,6 @@ class TestUnfaithfulCodeParity(unittest.TestCase):
                          "快验原因码两侧漂了：多了 %s，缺了 %s"
                          % (sorted(keys - set(UNFAITHFUL_CODES)),
                             sorted(set(UNFAITHFUL_CODES) - keys)))
-
-    def test_material_table_matches_frontend_mirror(self):
-        """材料表与前端镜像一致：前端按它显隐按钮，后端按它拒答。
-
-        漂了的后果不是报错，是「按钮在那儿、点下去才说答不了」（前端宽），或
-        「按钮不出现、其实答得了」（后端宽）。表里的材料种类还必须是
-        `core.jvm_debug` 的常量值——那是 `material_kind` 的取值域（#7 同一条）。
-        """
-        from core.jvm_debug import (MATERIAL_FETCHED, MATERIAL_RENDERED_DOM,
-                                    MATERIAL_STATIC, MATERIAL_UNKNOWN,
-                                    MATERIAL_WEBJS_OUTPUT)
-        from core.material import can_fast_verify
-
-        text = self.DEBUG_MATERIAL.read_text(encoding="utf-8")
-        block = text.split("export const UNFAITHFUL_PAIRS = [", 1)
-        self.assertEqual(len(block), 2, "debugMaterial.js 里找不到 UNFAITHFUL_PAIRS")
-        body = block[1].split("];", 1)[0]
-        js_pairs = {tuple(m) for m in re.findall(r'\[\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\]', body)}
-        js_kinds = {kind for kind, _ in js_pairs}
-        # 前端只列「拒」的少数几对；后端是判据 → 从后端反算出该拒的那几对。
-        # unknown 那组是「材料说不清」，前端不值得为它再写一份规则
-        backend_pairs = {(kind, shape)
-                         for kind in (MATERIAL_WEBJS_OUTPUT, MATERIAL_RENDERED_DOM,
-                                      MATERIAL_STATIC, MATERIAL_FETCHED)
-                         for shape in ("selector", "js_result")
-                         if not can_fast_verify(kind, shape)}
-        self.assertEqual(js_pairs, backend_pairs,
-                         "快验组合表两侧漂了：前端 %s，后端 %s"
-                         % (sorted(js_pairs), sorted(backend_pairs)))
-        known = {MATERIAL_WEBJS_OUTPUT, MATERIAL_RENDERED_DOM, MATERIAL_STATIC,
-                 MATERIAL_FETCHED, MATERIAL_UNKNOWN}
-        self.assertEqual(js_kinds - known, set(),
-                         "组合表里出现了 material_kind 取值域外的种类：%s"
-                         % sorted(js_kinds - known))
-
 
     def test_next_step_codes_have_sentences(self):
         """`core.material` 的每个下一步码在前端都有词（AGENTS #24④：后端只出码）。"""

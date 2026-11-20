@@ -23,7 +23,7 @@ from core.app_debug import (
     MAX_MATCHED_CHARS, MAX_PAGES, PAGE_IDS, build_steps, collect_debug_events,
     fetch_debug_pages, matched_map, run_app_debug, structured_map,
 )
-from core.fetch import CacheMiss, Fetched
+from core.fetch import Fetched
 
 #: 实测样本：关键字模式，走完 搜索 → 详情 → 目录 → 正文
 SAMPLE = [
@@ -98,7 +98,7 @@ PAGES = {
 
 
 def fake_fetch(url, timeout=15, headers=None, charset="", proxy="", source=None,
-               cache="auto", method="GET", body=""):
+               method="GET", body=""):
     # 返回 Fetched 而不是字符串：补抓现在要拿「刚抓的还是缓存里的」填 pages[]
     return Fetched(PAGES.get(url, ""), False, "")
 
@@ -324,13 +324,15 @@ class StructuredMapTests(unittest.TestCase):
     """
 
     def test_clip_over_long_values_with_note(self):
-        got = structured_map({"steps": {"content": {"content": "字" * 3000}}})
-        self.assertLess(len(got["content"]["content"]), 2100)
+        from core.app_debug import STRUCTURED_STR_MAX
+        got = structured_map({"steps": {"content": {"content": "字" * (STRUCTURED_STR_MAX + 1000)}}})
+        self.assertLess(len(got["content"]["content"]), STRUCTURED_STR_MAX + 100)
         self.assertIn("已截断", got["content"]["content"])
 
     def test_items_are_clipped_per_field(self):
+        from core.app_debug import STRUCTURED_STR_MAX
         got = structured_map({"steps": {"search": {
-            "items": [{"name": "甲" * 3000}]}}})
+            "items": [{"name": "甲" * (STRUCTURED_STR_MAX + 1000)}]}}})
         self.assertIn("已截断", got["search"]["items"][0]["name"])
 
     def test_fails_reach_the_notes_of_the_right_step(self):
@@ -675,7 +677,7 @@ class TestFetchPages(unittest.TestCase):
         seen = {}
 
         def spy(url, timeout=15, headers=None, charset="", proxy="", source=None,
-                   cache="auto", method="GET", body=""):
+                   method="GET", body=""):
             seen["headers"] = headers
             seen["charset"] = charset
             seen["source"] = source
@@ -692,7 +694,7 @@ class TestFetchPages(unittest.TestCase):
     def test_fetch_failure_is_noted_not_raised(self):
         """抓不到页面：该页不进 pages，在对应 step 的 notes 里说明，判定不受影响。"""
         def boom(url, timeout=15, headers=None, charset="", proxy="", source=None,
-                   cache="auto", method="GET", body=""):
+                   method="GET", body=""):
             raise OSError("连接超时")
 
         steps = self._steps()
@@ -730,40 +732,10 @@ class TestFetchPages(unittest.TestCase):
         self.assertEqual(pages[2]["html"], "<html>正文页</html>")
         self.assertEqual(step_of(steps, "content")["url"], CONTENT_URL)
 
-    def test_cache_mode_reaches_fetch(self):
-        """接线验证：只断言签名的话，把 ``cache=cache`` 那行删掉也照样全绿。"""
-        seen = {}
-
-        def spy(url, timeout=15, headers=None, charset="", proxy="", source=None,
-                cache="auto", method="GET", body=""):
-            seen["cache"] = cache
-            return Fetched("<html>x</html>", False, "")
-
-        with patch("core.app_debug.fetch_ex", side_effect=spy):
-            fetch_debug_pages(self._steps(), cache="only")
-        self.assertEqual(seen["cache"], "only")
-
-    def test_cache_miss_is_noted_as_such(self):
-        """「我们没去抓」≠「抓不到」：notes 要说清是只读模式，不能报成抓取失败。
-
-        混成一句「页面抓取失败」，用户会去查站点——而问题出在他自己刚选的那档。
-        """
-        def miss(url, timeout=15, headers=None, charset="", proxy="", source=None,
-                 cache="auto", method="GET", body=""):
-            raise CacheMiss("这一页没有缓存")
-
-        steps = self._steps()
-        with patch("core.app_debug.fetch_ex", side_effect=miss):
-            pages = fetch_debug_pages(steps, cache="only")
-        self.assertEqual(pages, [])
-        note = step_of(steps, "search")["notes"][-1]
-        self.assertIn("只读缓存", note)
-        self.assertNotIn("抓取失败", note)
-
     def test_pages_carry_the_html_source(self):
         """命中缓存时页面要带上「抓取时刻 + 来自缓存」——抽屉据此标出来。"""
         def hit(url, timeout=15, headers=None, charset="", proxy="", source=None,
-                cache="auto", method="GET", body=""):
+                method="GET", body=""):
             return Fetched("<html>x</html>", True, "2026-09-17 16:20:11")
 
         with patch("core.app_debug.fetch_ex", side_effect=hit):
@@ -1142,7 +1114,7 @@ class TestEmptyContentFallback(unittest.TestCase):
         seen = {}
 
         def spy(url, timeout=15, headers=None, charset="", proxy="", source=None,
-                cache="auto", method="GET", body=""):
+                method="GET", body=""):
             seen.update(url=url, headers=headers or {}, charset=charset,
                         method=method, body=body)
             return Fetched("<html>正文页</html>", False, "")

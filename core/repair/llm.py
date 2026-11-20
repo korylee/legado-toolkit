@@ -18,6 +18,8 @@ import json
 import os
 from typing import Any, Dict, Optional, Tuple
 
+from core.llm_store import DEFAULT_TIMEOUT
+
 #: 只有「一道配置都没有、只有环境变量」时才用这两个兜底值。配置里 ``base_url`` /
 #: ``model`` 是必填的：按协议猜地址只会把请求发去错的地方。
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
@@ -41,7 +43,7 @@ class LLMConfig:
     """一套模型配置：协议、地址、Key、模型、超时。"""
 
     def __init__(self, base_url: str = "", api_key: str = "", model: str = "",
-                 timeout: float = 90.0, protocol: str = "openai"):
+                 timeout: float = DEFAULT_TIMEOUT, protocol: str = "openai"):
         if protocol not in PROTOCOL_PATHS:
             protocol = "openai"
         self.protocol = protocol
@@ -50,7 +52,7 @@ class LLMConfig:
         ).rstrip("/")
         self.api_key = api_key or os.getenv("LEGADO_LLM_API_KEY") or ""
         self.model = model or os.getenv("LEGADO_LLM_MODEL") or DEFAULT_MODEL
-        self.timeout = float(timeout or 90.0)
+        self.timeout = float(timeout or DEFAULT_TIMEOUT)
 
     @property
     def enabled(self) -> bool:
@@ -70,7 +72,7 @@ def build_llm_config(profile_id: str = "") -> LLMConfig:
         base_url=p.get("base_url", ""),
         api_key=p.get("api_key", ""),
         model=p.get("model", ""),
-        timeout=p.get("timeout", 90),
+        timeout=p.get("timeout", DEFAULT_TIMEOUT),
         protocol=p.get("protocol", "openai"),
     )
 

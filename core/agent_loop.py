@@ -6,7 +6,7 @@
 大纲），每条规则先经 :func:`core.rule_try` 快验，取不到的当场换下一条候选；
 换的也不行时该行**只留原因、不出规则文本**（不装成功，也不把已知不可用的
 规则摆进界面）。可用的提议**升格为普通建议**（``rule`` 落位）。
-用户看到的每行都带 ``try_result``，最终验收仍走「重调本步验证」
+用户看到的每行都带 ``try_result``，最终验收仍走「单步调试验证」
 （AGENTS #3：rule_try 只回答「选不选得中」，不是验收）。
 
 预算纪律（``core.agent_actions``，AGENTS #24 的执行侧）：
@@ -68,6 +68,7 @@ class _Loop:
         on_llm: Optional[Callable[[Dict[str, Any]], None]],
         material_facts: Optional[Dict[str, Any]] = None,
         rejected: Optional[List[Dict[str, Any]]] = None,
+        keyword: str = "",
     ) -> None:
         self.out = out
         self.html = html
@@ -86,6 +87,8 @@ class _Loop:
         self.on_event = on_event
         self.on_llm = on_llm
         self.rejected = rejected
+        #: 本次搜索关键词（search 段）：提示词要拿它判「这组条目是不是搜出来的书」
+        self.keyword = str(keyword or "")
         self.budget: Dict[str, Any] = {
             "model_calls": 0,
             "rule_tries": 0,
@@ -103,14 +106,14 @@ class _Loop:
         self.model_budget = agent_actions.model_calls_budget(
             [field_kind(step, r.get("field") or "") for r in rows])
 
-    def emit(self, event_kind: str, /, **payload: Any) -> None:
+    def emit(self, entity: str, to: str, /, **payload: Any) -> None:
         # 事件名位置专用 + 形参不叫 kind / fields：事件数据里就有这两个键
         # （提议族的取样类型、这一族要问的字段），可被关键字命中的形参会撞名，
         # 而兜底 except 会把「got multiple values for argument」变成「账本少一类行」
         if self.on_event is None:
             return
         try:
-            self.on_event(event_kind, **payload)
+            self.on_event(entity, to, **payload)
         except OSError:
             pass  # 账本写不进去不拦这次运行（纪律同 run_events）
         except Exception as e:
@@ -130,11 +133,15 @@ class _Loop:
             self.step, field, self.material_kind, rule, self.runtime, src
         )
         if why:
-            # 不是失败，是**验不了**：规则照落、标 pending_engine，验收交重调本步
+            # 不是失败，是**验不了**：规则照落、标 pending_engine，验收交单步调试
             return refusal_result(why)
         if self.budget["rule_tries"] >= self.try_budget:
             self.budget["try_limit_reached"] = True
-            return None
+            # 预算尽**不是「验不过」**：这条根本没验。按「验不了」同一档返回——
+            # 规则照落、标 `pending_engine`，验收交单步调试；原因码 `rule_try_budget`
+            # 一路走到界面。原先返回 None 会让上层把它写成「轻量验证都没选中」，
+            # 把「没验」冒充成「验了不对」（AGENTS #4）。
+            return refusal_result("rule_try_budget")
         self.budget["rule_tries"] += 1
         out = await asyncio.to_thread(
             fast_verify,
@@ -155,19 +162,19 @@ class _Loop:
         if not after:
             return out
         # 与「验不了」同一档：规则照落、标 `pending_engine`——它不是失败，只是这一条
-        # 在**这份材料上**下不了结论（验收仍看重调本步，AGENTS #3）。
+        # 在**这份材料上**下不了结论（验收仍看单步调试，AGENTS #3）。
         return refusal_result(after)
 
     def usable(self, checked: Optional[Dict[str, Any]], field: str = "") -> bool:
         """这条候选能不能收下。
 
         **快验答不忠实（`unfaithful`）时也收**：它只有否决权——收下但不升格
-        （:meth:`accept` 里标 `pending_engine`），验收仍看重调本步。
+        （:meth:`accept` 里标 `pending_engine`），验收仍看单步调试。
 
         **不再按「容器只选中 1 条」否决**（那条判据已删）：整块容器与「页面上真的只有
         一条结果」在快验里给出的 count / values **完全一样**，区分不了（2026-10-27 实测
         三种探测都对不上）；而误杀一条正确容器会让整段永远补不出来。形态对不对交给
-        重调验收（`core.quality.segment_usable` 看 total 与条目内容）。
+        重跑验收（`core.quality.segment_usable` 看 total 与条目内容）。
         """
         if not checked:
             return False
@@ -189,7 +196,7 @@ class _Loop:
 
         **快验答不忠实时只落地、不升格**（`pending_engine`）：前端的升格路径只认
         ``try_result.ok``，这里不给它——「快验通过」不等于「可用」（D1），验收仍走
-        重调本步。
+        单步调试。
         """
         row["rule"] = rule
         row.pop("ref_only", None)
@@ -203,7 +210,7 @@ class _Loop:
         self, field: str, rule: str, checked: Optional[Dict[str, Any]]
     ) -> None:
         self.emit(
-            "ai_try",
+            "candidate", "tried",
             field=field,
             rule=rule,
             ok=bool(checked and checked.get("ok")),
@@ -213,7 +220,7 @@ class _Loop:
 
     def _emit_accepted(self, row: Dict[str, Any]) -> None:
         self.emit(
-            "ai_accepted",
+            "candidate", "accepted",
             field=row["field"],
             rule=str(row.get("rule") or ""),
             count=int((row.get("try_result") or {}).get("count") or 0),
@@ -250,7 +257,7 @@ class _Loop:
                 row["needs_material"] = next_step
                 row["fail_code"] = "need_material"
                 row["reason"] = "材料还不够，先做下一步（%s）" % next_step
-                self.emit("ai_blocked", field=row["field"], reason_code=next_step)
+                self.emit("candidate", "blocked", field=row["field"], reason_code=next_step)
                 continue
             if self.budget["model_stop"]:
                 continue  # 整段 AI 已停：原因在 budget.model_stop
@@ -269,7 +276,7 @@ class _Loop:
                            if len({field_kind(self.step, r["field"]) for r in group}) == 1
                            else kind)
             # 取样类型不能叫 kind：那是事件账本的保留键（事件名），撞了会把事件名换掉
-            self.emit("ai_family", sample_kind=sample_kind, fields=group_fields)
+            self.emit("ai_call", "running", sample_kind=sample_kind, fields=group_fields)
             proposals, stop = await _propose_group(
                 _proposal_env(
                     self.html,
@@ -279,7 +286,9 @@ class _Loop:
                     self.material_kind,
                     self.page_stats,
                     self.rows,
+                    rejected=self.rejected,
                     material_facts=self.material_facts,
+                    keyword=self.keyword,
                 ),
                 self.structured,
                 kind,
@@ -291,7 +300,7 @@ class _Loop:
                 # 但原因**原样带出**（AGENTS #4）——不冒充「次数已用完」
                 self.budget["model_stop"] = stop
                 self.emit(
-                    "ai_family_failed",
+                    "ai_call", "failed",
                     sample_kind=kind,
                     fields=group_fields,
                     reason=str(stop)[:200],
@@ -305,10 +314,12 @@ class _Loop:
         self, row: Dict[str, Any], proposals: Dict[str, Any], kind: str
     ) -> None:
         """一个字段：逐条试模型给的候选，都不中时换程序候选头名。"""
+        from core.autofill import normalize_field_rule
+
         field = row["field"]
         cands = proposals.get(field) or []
         for cand in cands:
-            rule = str(cand.get("rule") or "")
+            rule = normalize_field_rule(field, cand.get("rule"))
             checked = await self.try_rule(rule, field)
             self._emit_try(field, rule, checked)
             if self.usable(checked, field):
@@ -322,22 +333,24 @@ class _Loop:
                 self._emit_accepted(row)
                 return
         # 模型的都不中：换候选头名（免费，不另花模型调用）
-        tried = {str(c.get("rule") or "") for c in cands}
+        tried = {normalize_field_rule(field, c.get("rule")) for c in cands}
         alt = next(
             (
                 c
                 for c in _candidates_for_ai(self.html, kind)
-                if str(c.get("rule") or "") and str(c["rule"]) not in tried
+                if str(c.get("rule") or "")
+                and normalize_field_rule(field, c["rule"]) not in tried
             ),
             None,
         )
         if alt:
-            checked2 = await self.try_rule(str(alt["rule"]), field)
-            self._emit_try(field, str(alt["rule"]), checked2)
+            alt_rule = normalize_field_rule(field, alt["rule"])
+            checked2 = await self.try_rule(alt_rule, field)
+            self._emit_try(field, alt_rule, checked2)
             if self.usable(checked2, field):
                 self.accept(
                     row,
-                    str(checked2.get("rule") or alt["rule"]),
+                    str(checked2.get("rule") or alt_rule),
                     "模型提议未选中，改用候选头名（轻量验证取到值）",
                     checked2,
                 )
@@ -355,11 +368,11 @@ class _Loop:
         row["reason"] = (
             "模型提议了 %d 条，轻量验证都没选中" % len(cands)
             if cands
-            else "模型没有给出该字段的候选"
+            else str(row.get("model_reason") or "模型没有给出该字段的候选")
         )
         row["try_result"] = None
         self.emit(
-            "ai_failed",
+            "ai_call", "failed",
             field=field,
             reason=str(row["reason"])[:200],
             fail_code=row["fail_code"],
@@ -403,6 +416,7 @@ async def run_loop(
     page_stats: Optional[Dict[str, Any]] = None,
     material_facts: Optional[Dict[str, Any]] = None,
     rejected: Optional[List[Dict[str, Any]]] = None,
+    keyword: str = "",
 ) -> Dict[str, Any]:
     """跑一轮 Agent 循环。返回体与一键填充的 ``fields`` 同形（前端零改动渲染），
     每行多带 ``try_result``（rule_try 的结果 dict，或 None = 预算用尽未自查）。
@@ -451,8 +465,10 @@ async def run_loop(
         material_kind=material_kind,
         page_stats=page_stats,
         material_facts=material_facts,
+        rejected=rejected,
         on_event=on_event,
         on_llm=on_llm,
+        keyword=keyword,
     )
     return await loop.run()
 
@@ -468,6 +484,7 @@ def run_loop_sync(
     material_kind: str = "",
     page_stats: Optional[Dict[str, Any]] = None,
     material_facts: Optional[Dict[str, Any]] = None,
+    keyword: str = "",
 ) -> Dict[str, Any]:
     """:func:`run_loop` 的同步版：端点（``/agent-loop`` 走线程池，避免
     rule_try 的同步调用卡住事件循环）与测试共用这一份判据。"""
@@ -483,6 +500,7 @@ def run_loop_sync(
             material_kind=material_kind,
             page_stats=page_stats,
             material_facts=material_facts,
+            keyword=keyword,
         )
     )
 
@@ -530,6 +548,7 @@ def _proposal_env(
     rows: List[Dict[str, Any]],
     rejected: Optional[List[Dict[str, Any]]] = None,
     material_facts: Optional[Dict[str, Any]] = None,
+    keyword: str = "",
 ) -> Dict[str, Any]:
     """一次提议的**基础上下文**：与具体是哪一族字段无关的那些键。
 
@@ -537,6 +556,13 @@ def _proposal_env(
     每个字段族都重复挑一遍。收在这里之后 `_propose_group` 只补「本族是哪几个字段」。
     """
     env: Dict[str, Any] = {"html": html, "step": step}
+    # 来源站地址：`scope=site` 的经验只在同一 host 时注入（判据在 `knowledge.match_lessons`）。
+    # 不转交整份 source——模型不需要，越权拿到别的字段只会多一份可猜的东西。
+    book_source_url = str((source or {}).get("bookSourceUrl") or "").strip()
+    if book_source_url:
+        env["book_source_url"] = book_source_url
+    if str(keyword or "").strip():
+        env["keyword"] = str(keyword).strip()
     # 页面里的候选数据源（渲染后枚举的全局对象/数组，只有形状）。正文的地址常常不在
     # DOM 里而在某个全局变量上，而**变量名不能猜**——所以把清单原样交给模型判。
     globals_ = (runtime or {}).get("globals")
@@ -644,6 +670,9 @@ async def _propose_group(
                     "llm": proposals.get("llm"),
                     "model": proposals.get("model"),
                     "usage": proposals.get("usage") or {},
+                    #: 提示词版本轴（`suggest` 算的整份 prompt 哈希）：缺了这一格，
+                    #: 账本里新旧提示词就无法分组，炼化只能靠感觉（AGENTS #5b）
+                    "prompt_hash": proposals.get("prompt_hash") or "",
                     "prompt": proposals.get("prompt") or "",
                     "response": proposals.get("response") or "",
                     "error": proposals.get("error") or "",
@@ -655,4 +684,8 @@ async def _propose_group(
             print("[agent_loop] 调用账本回调失败：%s: %s" % (type(e).__name__, e))
     if proposals.get("llm") != "ok":
         return None, str(proposals.get("error") or "模型没有给出候选")
+    reasons = proposals.get("field_reasons") or {}
+    for row in group:
+        if reasons.get(row["field"]):
+            row["model_reason"] = reasons[row["field"]]
     return proposals.get("fields") or {}, ""

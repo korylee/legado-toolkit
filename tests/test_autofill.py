@@ -5,7 +5,8 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
-from core.autofill import autofill_detail
+from core.autofill import autofill_detail, normalize_field_rule, propose_fields, segment_fields
+from core.jvm_debug import MATERIAL_STATIC
 
 #: 站形足够丰富的详情页：封面/链接有明确 class，文本块够 200 字（text 候选门槛）
 DETAIL_HTML = """<html><body>
@@ -34,8 +35,8 @@ class AutofillDetailTests(unittest.TestCase):
         rows = {r["field"]: r for r in out["fields"]}
         self.assertEqual(set(rows), {
             "name", "author", "kind", "word_count", "last_chapter",
-            "intro", "cover_url", "toc_url"})
-        # 封面与目录链接：media/link 候选 + 实测值锚 → picked
+            "intro", "cover_url"})
+        # 封面：media 候选 + 实测值锚 → picked
         self.assertEqual(rows["cover_url"]["rule"], ".cover@src")
         self.assertGreater(rows["cover_url"]["score"], 0)
         self.assertIn("abc.webp", "".join(rows["cover_url"]["samples"]))
@@ -43,6 +44,9 @@ class AutofillDetailTests(unittest.TestCase):
         # 要求 200 字的块：h1 太短不成候选 → 如实比不了，不编规则
         self.assertNotIn("rule", rows["name"], "候选不成形就不出规则文本")
         self.assertTrue(rows["name"].get("reason"), "比不了要给原因")
+
+    def test_book_url_default_fields_do_not_include_toc_url(self):
+        self.assertNotIn("toc_url", segment_fields("bookUrl"))
 
     def test_no_anchor_fields_produce_no_rule(self):
         """引擎取到的就是空的字段（没锚点）：**不产出规则**，只给原因。
@@ -104,6 +108,43 @@ class AutofillDetailTests(unittest.TestCase):
                               material_kind="rendered_dom")["fields"]
         self.assertTrue(all("页面脚本的输出" not in (r.get("reason") or "")
                             for r in dom))
+
+
+class ProposeFieldsContentTests(unittest.TestCase):
+    """正文段问哪几格：内容只在页面变量里时 `webJs` 必须问，`required_only` 也一样。
+
+    原先 `required_only` 直接返回静态表，把「图不在 DOM → 要 webJs」那段判据整个
+    短路了，这类站（正文在页面脚本里）的正文永远补不出来。
+    """
+
+    def test_webjs_required_when_images_not_in_dom(self):
+        # 139 个 img 只有 1 个带 src：正文靠页面脚本填
+        fields = propose_fields("content", MATERIAL_STATIC,
+                                {"images": 139, "images_with_src": 1},
+                                required_only=True)
+        self.assertIn("webJs", fields)
+        self.assertIn("content", fields)
+
+    def test_webjs_skipped_when_images_in_dom(self):
+        fields = propose_fields("content", MATERIAL_STATIC,
+                                {"images": 100, "images_with_src": 90},
+                                required_only=True)
+        self.assertNotIn("webJs", fields)
+        self.assertIn("content", fields)
+
+
+class NormalizeFieldRuleTests(unittest.TestCase):
+    """`webJs` 是页面脚本正文：剥掉误加的 `@js:` / `<js>` 前缀，其余字段不动。"""
+
+    def test_webjs_strips_js_prefixes(self):
+        self.assertEqual(normalize_field_rule("webJs", "@js:result = a.join('\\n')"),
+                         "result = a.join('\\n')")
+        self.assertEqual(normalize_field_rule("webJs", "<js>result='x';</js>"), "result='x';")
+        self.assertEqual(normalize_field_rule("webJs", "result='y';"), "result='y';")
+        self.assertEqual(normalize_field_rule("loginCheckJs", "@js:result;"), "result;")
+
+    def test_other_fields_keep_js_prefix(self):
+        self.assertEqual(normalize_field_rule("content", "@js:result"), "@js:result")
 
 
 if __name__ == "__main__":

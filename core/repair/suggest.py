@@ -27,18 +27,11 @@ from core.page_layer import VERDICT_NEEDS_RENDER
 
 #: 最多让模型给几条。多了反而挑不动，而且每条都要用户点一次才验
 MAX_CANDIDATES = 3
-#: 给模型的 DOM 大纲行数（与 core/repair/evidence 同口径）
-MAX_OUTLINE_LINES = 90
-#: App 实测值带几条进提示词——它是「正确长什么样」的锚点
-MAX_APP_VALUES = 8
-#: 页面 HTML 的硬上限：提示词里只放大纲，但大纲本身也要先解析一遍，
-#: 别让一个几 MB 的页面把这次请求变成一次内存事故
-MAX_HTML_CHARS = 400_000
+#: 单次 prompt 的总字符预算。证据字段本身**不逐字段截断**；超过这个总预算时
+#: 明确返回“材料超出上下文”，不把半截材料交给模型。
+PROMPT_MAX_CHARS = 80_000
 #: 每条候选数据源在提示词里带几个键名（真实站点一个对象十几个键，全列会淹掉别的段）
 RUNTIME_PROMPT_KEYS = 20
-#: 源里已有 webJs 时，提示词里带多长（超了要自报截断）。脚本本身可能很长，
-#: 而它只是**线索**不是材料——600 字符足够看清它用了哪个变量/键。
-KNOWN_WEBJS_MAX = 600
 #: 页面函数名的「像解密/编码」判据：命中才把它当解密函数列给模型。
 #: 只认自证是这类用途的词（与 `core.page_layer.PAGE_MARKERS` 收 CryptoJS 同一立场）——
 #: 宽判据（如含 `get` / `parse`）会把一堆取数函数也说成解密。
@@ -329,6 +322,18 @@ def _outline_section(ctx: Dict[str, Any]) -> List[str]:
             "**不要写 CSS 选择器**——这份材料没有 DOM。",
         ]
     if mode == "skip":
+        # 两档 skip 的原因**完全不同**，不能共用一句话：材料本身是脚本产物时，
+        # 「没有 DOM 可看」是真的；而「材料是原始 HTML、只是目标要先渲染」对这句话
+        # 就是假话——实测 2026-10-30 生成链正文段：材料是 12477 字符的真 HTML，
+        # 提示词却写着「这一步的材料是页面脚本（webJs）的输出，不是 HTML」，
+        # 模型据此拒答（「当前材料仅是 webJs 输出」），整段判死。
+        if plan.get("verdict"):
+            return [
+                "",
+                "【页面材料说明】这一页的目标不在**未渲染**的 DOM 里，所以不送大纲；"
+                "但原始 HTML 仍然可读——页面 `<script>` 里的变量与负载都在文中"
+                "（`result` 就是这份原文）。",
+            ]
         return [
             "",
             "【页面材料说明】这一步的材料是页面脚本（webJs）的输出，不是 HTML——"
@@ -360,20 +365,26 @@ def _outline(html: str, focus: str = "") -> str:
     口径与 AI 修复的证据包同一份实现（``dom_outline``），只差起点。起点这件事
     两条理由，都不是审美：
 
-      - 它的 ``max_depth=6`` 是给「整源粗看」定的。真实站点的列表容器常在
+      - 它的深度上限是给「整源粗看」定的。真实站点的列表容器常在
         `#app > .container > .row > .col > ul` 这种深度，从根走**根本到不了它**
         （实测：外层多包 4 层就完全看不见目标），而提示词又要求「class 必须真实
         存在于大纲里」——模型只能拿框架 class 交差，钱花了、候选注定 0 命中。
-      - 从容器起，那 90 行全是相关内容（实测同一页提示词短 13%；真正重要的是目标
+      - 从容器起，那一段全是相关内容（实测同一页提示词短 13%；真正重要的是目标
         不再缺席——省 token 是顺带的）。
+
+    不在这里按字符砍；prompt 的全局预算由 `build_batch_prompt` 的
+    `PROMPT_MAX_CHARS` 处理，超预算返回明确原因，不让模型把「没列出来」当成「不存在」。
 
     选择器在大纲里不存在时 ``dom_outline`` 自己退回整篇，不会因此报错。
     """
     from core.repair.evidence import dom_outline
 
+    # 不按字符砍大纲：需要限制上下文时由 build_batch_prompt 的全局预算处理，
+    # 否则模型会把“没列出来”当成“页面上没有”（这是错误规则的直接来源）。
     return dom_outline(
-        str(html or "")[:MAX_HTML_CHARS],
-        MAX_OUTLINE_LINES,
+        str(html or ""),
+        max_lines=0,
+        max_chars=0,
         select=focus_selector(focus) if focus else "",
     )
 
@@ -599,6 +610,11 @@ Legado 规则语法（`@` 分段，前面是选择器，最后一段是取值动
 - 索引：.0 取第一个，.-1 取最后一个
 - 取值动作：text / textNodes / ownText / html，或任意属性名（href、src、data-original）
 - 正则后处理：规则##正则##替换（支持 $1 反向引用）
+- **`@js:` / `<js>` 是「表达式」不是「函数体」：顶层 `return` 会直接**
+  **`EvaluatorException: invalid return`（Rhino 编译期就报错，规则跑都不跑）**。
+  要返回值就包一层 `(function(){ …需 return 的代码… })()`，
+  或用「最后一行是表达式」的写法（如 `@js:a.map(function(x){return x})`）。
+  实测 2026-10-30 生成链正文段：两次候选都是顶层 `return`，整段判 fail。
 - JSON 接口：$.data.list[*].name
 
 输出格式（严格 JSON；每个字段最多 3 条候选，按可能性从高到低；只给要的字段，一个字段拿不准就给空 candidates 加一句 reason，不要影响别的字段）：
@@ -615,6 +631,8 @@ Legado 规则语法（`@` 分段，前面是选择器，最后一段是取值动
        （实测 `@js:typeof params` → `undefined`）。
      所以「内容在页面变量里」这件事要写成**两条规则**：webJs 取出来 → content 用 `result` 包装。
      若这一步现在没有 webJs，就直说需要先写一条，不要给出引用页面变量的 content 候选。
+     **`webJs` 字段填页面脚本正文，不要加 `@js:` / `<js>` 前缀**——那是取值规则的前缀；
+     webJs 带了会求值恒空（js_empty）。
 3. 一条候选只写规则文本本身，不要带字段名、不要写 JSON 以外的内容。
 """
 
@@ -763,7 +781,14 @@ def _sec_script_step(ctx: Dict[str, Any]) -> Optional[List[str]]:
     kinds = {f.get("kind") for f in (fields or []) if isinstance(f, dict)}
     if "script" not in kinds or len(kinds) < 2:
         return None
-    L = ["", "【产出顺序】", SCRIPT_ORDER_NOTE]
+    L = ["", "【产出顺序】", SCRIPT_ORDER_NOTE,
+         "`webJs` 填**页面脚本正文**，不要加 `@js:` / `<js>` 前缀（那是取值规则的前缀，"
+         "带了会求值恒空 js_empty）。",
+         "`content` 只把 webJs 的 `result` 包成正文；**不要去取「加密库 `<script>` 的 src」**"
+         "——那只是判据证据，不是正文。",
+         "`webJs` 的返回值是**最终正文**：图片就在 webJs 里产 `<img>` HTML（文本就产文本），"
+         "`content` 用 `@js:result` 恒等透传；**不要只返回地址行再让 content 二次包装**，"
+         "也不要假设 `result` 是 `{html,images}` 对象、不要 `JSON.parse`。"]
     runtimes = ctx.get("runtimes")
     if isinstance(runtimes, list) and runtimes:
         L.append(
@@ -787,12 +812,11 @@ def _sec_js_globals(ctx: Dict[str, Any]) -> Optional[List[str]]:
         "取值规则（content）跑在另一个环境，那里它们一律是 `undefined`"
         "（实测：`@js:typeof params` 在 content 里返回 `undefined`）。",
         "所以要取这类内容，正确形态是两条规则分工：",
-        "  1) webJs：`result = params.<键>.join('\\n')`（把变量里的内容取出来）",
-        "  2) content：`@js:result.split('\\n')...`（只读 `result`，那是上一步的产出）",
-        "**地址列表要包成 `<img>`**：若取到的是图片地址逐行列表，content 必须把它们包起来"
-        "（`result.split('\\n').filter(...).map(x => '<img src=\"'+x+'\">').join('')`）——"
-        "只写 `@js:result` 的话正文是一串裸地址文本，阅读器里显示的是文字不是图"
-        "（实测两者 verdict 都是 pass，差别只在这层包装）。",
+        "  1) webJs：**直接产最终正文**（图片就在 webJs 里包成 `<img>` HTML："
+        "`result = (params.<键>||[]).map(u => '<img src=\"'+u+'\">').join('\\n')`；文本就产文本）",
+        "  2) content：`@js:result`（恒等透传上一步的产出）",
+        "**不要再让 content 二次包装**：`@js:result` 以外的包装都写在 webJs 里完成。"
+        "只写裸地址文本时阅读器显示的是文字不是图。",
         "若本步现在还没有 webJs，就直说「需要先写一条 webJs 把内容取出来」，"
         "不要给一条在 content 里引用页面变量、必然取不到的候选。",
     ]
@@ -872,9 +896,7 @@ def _sec_known_webjs(ctx: Dict[str, Any]) -> Optional[List[str]]:
     known = str(ctx.get("known_webjs") or "").strip()
     if not known:
         return None
-    L = ["", "【源里已有的页面脚本（webJs，不是本步的材料）】", known[:KNOWN_WEBJS_MAX]]
-    if len(known) > KNOWN_WEBJS_MAX:
-        L.append("（脚本已截断：只给了前 %d 个字符）" % KNOWN_WEBJS_MAX)
+    L = ["", "【源里已有的页面脚本（webJs，不是本步的材料）】", known]
     L.append(
         "说明：这段脚本是源作者写的，执行结果会成为本步的响应体。"
         "若它已经取到了要的内容，优先沿用它里面的变量名/键名；"
@@ -904,6 +926,69 @@ def _sec_known_container(ctx: Dict[str, Any]) -> Optional[List[str]]:
     ]
 
 
+#: **已知站的私有编码**（正文图藏在页面变量里、必须解码那类）。
+#:
+#: 为什么写在提示词里而不是做成"配方库 + 命中判定 + 硬套"：这类知识只在**提议**时有用，
+#: 硬套会把同 CMS 的变体判死（皮肤不同、变量名微调）。
+#: 但**不能无条件送**：实测 2026-11-08，普通 DOM 页（qwmh，没有 `qTcms_S_m_murl_e`）
+#: 也会被它带偏——模型套 qTcms 解码，又错又慢（194s vs 55s）。所以前提**先机器判**：
+#: `markers` 在材料 HTML 里命中才注入；模型弃用权退为第二层，`rejected` 再降级（重试轮不注入）。
+KNOWN_ENCODINGS: Tuple[Dict[str, Any], ...] = (
+    {
+        "id": "qingtiancms-image-list-b64",
+        "steps": ("content",),
+        #: 页面里**必须真出现**这个标记才注入（`_sec_known_encoding` 判）。
+        #: 实测 2026-11-08（qwmh 正文页，无此标记）：同一提示词只删掉这段，模型从
+        #: 「套 qTcms base64 配方」（错，且 194s）变成「读 DOM 的 data-original」（对，55s）。
+        "markers": ("qTcms_S_m_murl_e",),
+        "text": (
+            "若页面里有 `var qTcms_S_m_murl_e=\"…\"`：这是 qingtiancms 的图片地址列表，"
+            "base64 编码、以 `$qingtiandy$` 分隔。此时正文图**不在 DOM 里**，"
+            "`#容器@html` 只会拿到占位图或包一层的 div。"
+            "正确做法是 `content` 一条 `@js:` 规则：拿 `result`（整页 HTML）用正则取出该变量 "
+            "→ `java.base64Decode` "
+            "→ 按 `$qingtiandy$` 拆 → 逐张拼 `<img src=…,{headers}>`，headers 里带 "
+            "`Referer` 头，值直接用引擎给的 **`baseUrl`** 变量（就是当前页面地址；"
+            "**不要**调 `java.getPageUrl()` 之类不存在的函数——那会让这段抛 "
+            "`ScriptException`、整段判不出结果）。"
+            "**不要**额外写 `webJs`：本站在正文加 webJs 会渲染判空、整段失败（实测 2026-10-30）。"
+        ),
+    },
+)
+
+
+def _sec_known_encoding(ctx: Dict[str, Any]) -> Optional[List[str]]:
+    """已知站的私有编码：**页面真有标记才注入**（不靠模型「自觉忽略」）。
+
+    判据是 `KNOWN_ENCODINGS[].markers` 与材料 HTML 的文本命中。实测 2026-11-08
+    （qwmh 正文页，无 `qTcms_S_m_murl_e`）：同一页、同一提示词，只删掉这一段，
+    模型从「套 base64 解码配方」（错）变成「读 DOM 的 `data-original`」（对），
+    耗时 194s → 55s。原先只按步注入，等于把无关站点的配方塞给每一页。
+
+    **降级第二层在这里**：`rejected` 非空 = 上一轮已经试过错的方向，这时不再注入——
+    否则重试轮与第一轮逐字相同，模型会照同一条知识再错一次（`_sec_rejected` 也就白给了）。
+    """
+    if ctx.get("rejected"):
+        return None
+    step = str(ctx.get("step") or "")
+    html = str(ctx.get("html") or "")
+    hits = []
+    for entry in KNOWN_ENCODINGS:
+        if step not in entry.get("steps", ()):
+            continue
+        markers = tuple(entry.get("markers") or ())
+        # 未声明 markers 的条目维持旧行为（作者没给前提，就不替它猜）
+        if markers and not any(m in html for m in markers):
+            continue
+        hits.append(entry)
+    if not hits:
+        return None
+    lines = ["", "【已知编码（本页确实带有下列标记时才适用）】"]
+    for entry in hits:
+        lines.append("- %s" % entry["text"])
+    return lines
+
+
 def _clean_values(raw: Any) -> List[str]:
     """取实测值：**先判原始值再转字符串**。
 
@@ -916,7 +1001,7 @@ def _clean_values(raw: Any) -> List[str]:
             continue
         text = str(v).strip()
         if text:
-            out.append(text[:120])
+            out.append(text)
     return out
 
 
@@ -968,6 +1053,30 @@ def _sec_rejected(ctx: Dict[str, Any]) -> Optional[List[str]]:
     return lines
 
 
+def _sec_lessons(ctx: Dict[str, Any]) -> Optional[List[str]]:
+    """**已验证的经验**（`knowledge/lessons.json`）：本页命中前提才注入。
+
+    与 `_sec_known_encoding` 同一套判据（`markers` 命中页面文本才给、`rejected` 的重试轮
+    不再注入——否则重试与首轮逐字相同）。差别只在数据源是**可编辑文件**而不是 Python 常量：
+    加一条经验 = 改文件，不改代码（改代码就要发版，见 AGENTS：知识只有一处权威）。
+
+    **tip 压成一行**：块标量的换行与缩进对模型无意义，压平后提示词更稳、`prompt_hash` 也稳。
+    """
+    if ctx.get("rejected"):
+        return None
+    from core.repair.knowledge import match_lessons
+
+    hits = match_lessons(ctx)
+    if not hits:
+        return None
+    lines = ["", "【已验证的经验（下列前提在本页成立时才适用）】"]
+    for e in hits:
+        tip = " ".join(str(e.get("tip") or "").split())
+        if tip:
+            lines.append("- " + tip)
+    return lines
+
+
 def _sec_app_values(ctx: Dict[str, Any]) -> Optional[List[str]]:
     rows = _value_rows(ctx)
     if not rows:
@@ -976,7 +1085,7 @@ def _sec_app_values(ctx: Dict[str, Any]) -> Optional[List[str]]:
     for name, vs in rows:
         if name:
             L.append("%s：" % name)
-        for v in vs[:MAX_APP_VALUES]:
+        for v in vs:
             L.append("- " + v)
     return L
 
@@ -1006,8 +1115,8 @@ def _sec_header(ctx: dict[str, Any]) -> Optional[list[str]]:
 
     **不拿图片可达性当判据**（实测 2026-10-23）：口袋漫画 131 条图片 URL，六种请求头
     组合（裸/UA/Referer/Origin…）全部 403，而用户在浏览器里也打不开——站点自己下发的
-    签名已过期（`x-expires` 早于当天）。因此「图片打不开」不能推出「要加 header」，
-    见 TODO `image-probe-is-not-a-verdict`。
+    签名已过期（`x-expires` 早于当天）。因此「图片打不开」不能推出「要加 header」——
+    打不开 ≠ 源坏。
     """
     from core.quality import interstitial_marker
 
@@ -1058,8 +1167,22 @@ def _sec_header(ctx: dict[str, Any]) -> Optional[list[str]]:
 #: **每个段自己判「该不该出」**（返回 None = 缺席），所以这里只是一张有序表：不另设
 #: 「这次给哪几段」的清单。曾经有过一份（`prompt_plan`），它把每段的判据抄了第二遍
 #: ——判据写两处必然漂，而且它除被自己调用外没人用。
+def _sec_keyword(ctx: Dict[str, Any]) -> Optional[List[str]]:
+    """search 段：把「这次搜的是什么」交给模型——判「哪组条目是搜出来的书」的前提。
+
+    不给它时模型只能从页面猜（实测 2026-11-08 benzhu：把页脚帮助链接当成了结果，
+    因为「作品要求/漫画签约」看起来也像条目）。
+    """
+    kw = str(ctx.get("keyword") or "").strip()
+    if not kw or str(ctx.get("step") or "") != "search":
+        return None
+    return ["", "【本次搜索关键词】%s" % kw,
+            "书名应与它包含或直接相关；与关键词无关的条目（导航/页脚/推荐）不是搜索结果。"]
+
+
 SECTIONS: Tuple[Callable[[Dict[str, Any]], Optional[List[str]]], ...] = (
     _sec_fields,
+    _sec_keyword,
     # 顺序段紧跟字段段：「先写哪个」依赖「这一步有哪些字段」，读者（模型）按顺序读
     _sec_script_step,
     _sec_header,
@@ -1068,6 +1191,12 @@ SECTIONS: Tuple[Callable[[Dict[str, Any]], Optional[List[str]]], ...] = (
     _sec_js_globals,
     _sec_known_webjs,
     _sec_known_container,
+    #: 已知编码（`KNOWN_ENCODINGS`）：也是"已知事实"一族，紧挨上面两段；
+    #: 重试轮由它自己按 `rejected` 缺席（降级判据在那一段里，不在这里分支）
+    _sec_known_encoding,
+    #: 已验证经验（`knowledge/lessons.json`，可编辑文件）：与已知编码同族，紧挨着；
+    #: 命中前提才注入、重试轮缺席（判据在那一段里）。
+    _sec_lessons,
     _sec_app_values,
     _sec_diagnosis,
     #: 上一轮试错的负样本：**只在重试时出现**，所以它也属于「易变」那一头，放最后
@@ -1133,6 +1262,7 @@ async def suggest(
     client = client if client is not None else LLMClient()
     out: Dict[str, Any] = {
         "fields": {},
+        "field_reasons": {},
         "llm": "ok",
         "error": "",
         "model": getattr(getattr(client, "config", None), "model", ""),
@@ -1148,11 +1278,25 @@ async def suggest(
         return out
     prompt = build_batch_prompt(ctx)
     out["prompt"] = prompt
+    if len(prompt) > PROMPT_MAX_CHARS:
+        out["llm"] = "prompt_too_long"
+        out["error"] = (
+            "材料超出提示词上下文预算（%d 字符，上限 %d）：未调用模型，"
+            "请按字段/节点拆分材料" % (len(prompt), PROMPT_MAX_CHARS)
+        )
+        return out
+    #: 提示词版本轴：**自动**取整份 prompt 的哈希，不人工编版本号
+    #: （人工号会漂——改了段忘了 bump 就分不出哪次是哪个口径，AGENTS #5b 的同一课）。
+    #: 炼化靠它分组算「哪一版提示词的段通过率高」（落账见 agent_loop 的 `on_llm`）。
+    out["prompt_hash"] = hashlib.sha1(prompt.encode("utf-8")).hexdigest()[:8]
     #: 偶发失败重试一次：撞上一次长尾不该让整段 AI 停手（实测正常 4.8 秒中位、
     #: 18 秒长尾，而超时设 90 秒——真撞上的概率低，撞上代价大）。
     #: 判据在 `core.repair.llm.error_is_transient`（配置错误重发必然一样，不重试）。
     #: **限流要等**：429 立刻重发必然还是 429，等一秒再发才叫重试。
     attempts = 2
+    #: 这次调用允许等多久（`core.repair.llm.LLMConfig.timeout`）：只用于把超时原因说成
+    #: 人话——`TimeoutError` 的 `str()` 是空的，照抄会印成「TimeoutError: 」
+    timeout_sec = float(getattr(getattr(client, "config", None), "timeout", 0) or 0)
     #: 重试的记录（`llm.jsonl` 账本照抄整个返回体）：重试过的调用慢一截，
     #: 没有这一项就没法从账本上解释「为什么这次比别的时候久」。
     retried: List[str] = []
@@ -1163,7 +1307,12 @@ async def suggest(
         except Exception as e:
             transient = error_is_transient(e)
             out["llm"] = "error"
-            out["error"] = "模型调用失败：%s: %s" % (type(e).__name__, e)
+            # 原因要能读完（AGENTS #4）：`TimeoutError` 的 str() 是空的，
+            # 照抄会印成「模型调用失败：TimeoutError: 」——读者看不出是超时还是别的事
+            detail = str(e).strip() or (
+                "请求超时（超过 %.0f 秒，见模型设置里的 timeout）" % timeout_sec
+                if timeout_sec else "无错误消息（可能是请求超时）")
+            out["error"] = "模型调用失败：%s：%s" % (type(e).__name__, detail)
             if transient and attempt + 1 < attempts:
                 retried.append("%s: %s" % (type(e).__name__, str(e)[:60]))
                 out["retried"] = retried
@@ -1201,4 +1350,7 @@ async def suggest(
             if len(cands) >= MAX_CANDIDATES:
                 break
         out["fields"][field] = cands
+        reason = str(item.get("reason") or "").strip()
+        if reason:
+            out["field_reasons"][field] = reason[:500]
     return out

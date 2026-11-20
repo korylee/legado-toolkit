@@ -20,6 +20,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from core.debug_result import step_of
 from core.models import BOOK_SOURCE_TYPE_NAMES, anti_bot_marker_of
 
 # ------------------------------------------------------------------ 三态
@@ -87,6 +88,124 @@ _MEDIA_EXT: Dict[str, re.Pattern] = {
     SHAPE_AUDIO: re.compile(r"\.(?:mp3|m4a|aac|ogg|flac|wav|m4b)(?:\?|#|$)", re.I),
 }
 _MEDIA_TAG: Dict[str, str] = {SHAPE_IMAGE: "<img", SHAPE_AUDIO: "<audio"}
+
+# ------------------------------------------------------------------ 正文形态（图片源）
+
+#: 图片正文至少要有几张**完整图片地址**才算「读到了漫画正文」。单图长条章节是正常形态，
+#: 下限取 1；占位图 / 多地址连写 / 只有相对路径这些「假通过」由前面的判据拦，不靠张数。
+IMAGE_CONTENT_MIN = 1
+
+#: 占位图 / 懒加载图：它们**不是**正文内容。只认具体文件名，不用宽泛的 "loading"，
+#: 否则正常图片路径里恰好带 loading 也会被误杀。
+_PLACEHOLDER_IMG_RE = re.compile(
+    r"(?:pic_loading|loading\.(?:gif|png|jpe?g)|blank\.(?:gif|png|jpe?g)"
+    r"|placeholder\.(?:gif|png|jpe?g)|(?:^|/)1x1\.)", re.I)
+
+#: 「多条地址被拼进一条」的痕迹：分隔符没被拆开。``$xxx$`` 是这类站的典型分隔符
+#: （发发漫画 / 733 漫画的 ``$qingtiandy$``），``|https://`` 是另一种连写形态。
+_JOINED_URL_RE = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*\$|\|\s*https?://")
+
+#: ``<img src=...>`` 里的地址（引号可省，站点两种都写）
+_IMG_SRC_RE = re.compile(r"""<img\b[^>]*\bsrc\s*=\s*["']?([^"'\s>]+)""", re.I)
+
+
+def _app_selected_img_src(tag: str) -> str:
+    """镜像上游 HtmlFormatter.formatImagePattern 的取图优先级。
+
+    `data-src`/`src` 取**最后**出现的一个（正则 ``[^>]*`` 贪婪后回退到最后一处），
+    两者都没有才取某个 `data-*`（属性名各异）。
+    """
+    m = list(re.finditer(r"""\s(?:data-src|src)\s*=\s*["']([^"']+)""", tag, re.I))
+    if m:
+        return m[-1].group(1).strip()
+    d = list(re.finditer(r"""\sdata-[^=>\s]*\s*=\s*["']([^"']*)""", tag, re.I))
+    return d[-1].group(1).strip() if d else ""
+
+
+def _lazy_placeholder_reason(text: str) -> str:
+    """`<img>` 真实地址在懒加载属性、但 App 会取到占位 src → 原因（空串=没问题）。
+
+    **结构判据，不用站点词表**：只看「真实懒加载地址 ≠ App 会选中的 src」。
+    这能拦住 `@html` 把 `<img data-original=真 src=占位>` 原样交出去的情况。
+    """
+    for tag in re.findall(r"<img\b[^>]*>", str(text or ""), re.I):
+        chosen = _app_selected_img_src(tag)
+        real = ""
+        for attr in ("data-original", "data-lazy-src", "data-src"):
+            mm = re.search(r"""\b%s\s*=\s*["']([^"']+)""" % attr, tag, re.I)
+            if mm:
+                real = mm.group(1).strip()
+                break
+        if real and chosen and real != chosen:
+            return "图片真实地址在懒加载属性，但 App 会取占位 src（%s）" % chosen[:60]
+    return ""
+
+
+def content_urls(text: str) -> List[str]:
+    """正文里出现的地址候选：``<img src>`` 与「裸地址行」两种形态都收。
+
+    **两种都要认**（实测同一批样本）：发发漫画的解码规则产出 ``<img>`` 标签，
+    松子漫画的静态规则产出 42 条**裸地址行**——只认标签会把后者判成「没有图」。
+    裸行按「以 ``/`` 或 ``http`` 开头、或带图片后缀」识别，不把小说正文收进来。
+    """
+    raw = str(text or "")
+    out: List[str] = list(_IMG_SRC_RE.findall(raw))
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or "<" in line:
+            continue
+        if line.lower().startswith("http") or line.startswith(("/", "./")) \
+                or _MEDIA_EXT[SHAPE_IMAGE].search(line):
+            out.append(line)
+    return out
+
+
+def content_placeholder_reason(text: str, rule: str = "") -> str:
+    """正文是否选中了「正在准备章节图片」占位容器（空串 = 不是占位）。
+
+    这类页面把图片交给运行时 CMS 填充，静态 DOM 只有一个 placeholder；选择器语法上
+    能选中它、引擎也会判非空，但阅读器里永远没有图。判据留在 quality，生成链/调试链
+    共用，不在 stage_pipeline 各写一份。
+    """
+    body = str(text or "")
+    markers = ("正在准备章节图片", "chapter-image-placeholder", "正在加载图片，请稍候")
+    if not any(m in body for m in markers):
+        return ""
+    ru = str(rule or "").lower()
+    if "chapter-images" in ru or "chapter_images" in ru:
+        return "正文规则选中了章节图片占位容器（图片由页面脚本运行时填充）"
+    return ""
+
+
+def image_content_reason(text: str) -> str:
+    """图片源正文**读没读到真图** → 原因（空串 = 没问题）。
+
+    四档，读不到就是 **fail**（不是附注）：占位图 / 多条地址没拆开 /
+    只有相对路径（缺图片主机）/ 完整地址不足 :data:`IMAGE_CONTENT_MIN`。
+
+    **不看后缀**：733 漫画这类站的图片走自己的接口
+    （``api.733.so/newfile.php?data=...``），地址里没有 ``.jpg``——
+    按「完整地址」计数才不误杀它们。
+    """
+    urls = content_urls(text)
+    lazy = _lazy_placeholder_reason(text)
+    if lazy:
+        return lazy
+    placeholders = [u for u in urls if _PLACEHOLDER_IMG_RE.search(u)]
+    if placeholders:
+        return "正文只有占位图（%s），没有读到真实图片" % placeholders[0][:60]
+    joined = [u for u in urls if _JOINED_URL_RE.search(u)]
+    if joined:
+        return "多张图片地址没有被拆开（%s）" % joined[0][:60]
+    full = [u for u in urls if u.lower().startswith(("http://", "https://"))]
+    if not full:
+        relative = [u for u in urls if u.startswith(("/", "./"))]
+        if relative:
+            return "正文里只有相对路径图片，缺少图片主机（%s）" % relative[0][:60]
+        return "正文里没有解析出任何图片地址"
+    if len(full) < IMAGE_CONTENT_MIN:
+        return "正文只有 %d 张完整图片地址，少于 %d 张" % (len(full), IMAGE_CONTENT_MIN)
+    return ""
 
 #: 错误页特征词。**仅当提取值总字符 < SHORT_CONTENT_CHARS 时启用**——
 #: 整页含「登录」太常见（导航栏就有），长正文里出现「404」也可能是巧合
@@ -387,6 +506,56 @@ def entries_point_home(items: Any, site_url: str) -> bool:
     return False
 
 
+def _registrable_host(url: str) -> str:
+    """注册域名的**粗粒度**取法（最后两段）：够区分 .com/.cc/.co 这类，不追求 PSL 精度。"""
+    from urllib.parse import urlsplit
+
+    host = (urlsplit(str(url or "")).hostname or "").lower()
+    parts = host.split(".")
+    return ".".join(parts[-2:]) if len(parts) >= 2 else host
+
+
+def chapters_off_site(chapters: Any, site_url: str) -> bool:
+    """章节链接是不是**大多指向站外**（推荐位/友情链接，而不是本书目录）。
+
+    判据只用「注册域名不同」：真章节通常在本站或本站同域，推荐位常链到别的站。
+    实测 2026-11-08 包子：生成链的 toc 选中 `.recommend--item`，11 条全指
+    `www.ttkan.co` 的小说，而源是 `cn.bzmanga.com`——引擎 ``verdict=pass``、
+    条数也不少，只靠「非空」判不出来。
+    """
+    if not isinstance(chapters, list) or not chapters:
+        return False
+    want = _registrable_host(site_url)
+    if not want:
+        return False
+    urls = [str(c.get("chapter_url") or c.get("url") or "")
+            for c in chapters if isinstance(c, dict)]
+    urls = [u for u in urls if u.lower().startswith(("http://", "https://"))]
+    if not urls:
+        return False
+    off = sum(1 for u in urls if _registrable_host(u) != want)
+    return off * 2 >= len(urls)
+
+
+#: 书页路径里的通用末段：它们不是「书的 id/slug」，拿它们做相关性 token 会误判。
+_GENERIC_PATH_TOKENS = {
+    "chapters", "chapter", "list", "toc", "index", "info", "page", "comic",
+    "book", "manga", "read", "search", "home", "detail", "view",
+}
+
+
+def _book_token(page_url: str) -> str:
+    """从书页地址里取「书的 id/slug」：路径末段去扩展名，太短或通用词返回空。"""
+    from urllib.parse import urlsplit
+
+    path = urlsplit(str(page_url or "")).path.rstrip("/")
+    last = path.rsplit("/", 1)[-1] if path else ""
+    last = re.sub(r"\.(?:html?|php|shtml)$", "", last, flags=re.I)
+    if len(last) < 4 or last.lower() in _GENERIC_PATH_TOKENS:
+        return ""
+    return last
+
+
 def interstitial_marker(html: str) -> str:
     """手里这份**不是站点本身、而是反爬拦截页**时，返回命中的那个词（否则空串）。
 
@@ -426,6 +595,32 @@ def browser_error_marker(html: str) -> str:
     for m in BROWSER_ERROR_MARKERS:
         if m in low:
             return m
+    return ""
+
+
+#: 真有密码输入框才算登录墙：正常页导航栏的「登录」二字太常见，所以只认结构、不认文案。
+_PASSWORD_INPUT_RE = re.compile(r"""type\s*=\s*["']?\s*password""", re.I)
+
+
+def blocked_material_reason(html: str) -> str:
+    """这份材料是**拦截页 / 错误页 / 登录墙**吗 → 命中的原因（空串 = 不是）。
+
+    **只要高精度确定性判据**：
+    - 反爬词 ``interstitial_marker``（复用 `ANTI_BOT_MARKERS`）
+    - 浏览器错误页 ``browser_error_marker``
+    - 真有 ``type=password`` 密码框
+
+    **不看 HTTP 状态码**：401/403/429 也常是「页面不存在」，单凭状态会把死页误标成
+    「需验证」。状态码由调用方按需另用。
+    """
+    mark = interstitial_marker(html)
+    if mark:
+        return "反爬拦截页（%s）" % mark
+    err = browser_error_marker(html)
+    if err:
+        return "浏览器错误页（%s）" % err
+    if _PASSWORD_INPUT_RE.search(str(html or "")):
+        return "登录墙（有密码输入框）"
     return ""
 
 
@@ -531,7 +726,17 @@ def judge_content(
     if evidence["values_total"] == 0:
         return Judgement(VERDICT_FAIL, "正文提取为空", shape, [], evidence)
 
-    # 5) 非空即通过。附注不妨碍这一点
+    # 5) 图片源：正文非空**不等于**读到了真图。占位图（`pic_loading.gif`）、只有
+    #    相对路径、多地址没拆开都能让引擎判 pass 而实际不可读——实测 2026-11-01
+    #    发发漫画：生成链给出的规则取到 1 张占位图，整段照样 pass。
+    #    **只对图片源生效**：文本源保持「非空即 pass」（Legado 只判 isBlank，
+    #    本模块也不加长度阈值——见文件头与 test_nonempty_is_pass_even_if_very_short）。
+    if st == 2:
+        why = content_placeholder_reason("\n".join(clean), rule) or image_content_reason("\n".join(clean))
+        if why:
+            return Judgement(VERDICT_FAIL, why, shape, [], evidence)
+
+    # 6) 非空即通过。附注不妨碍这一点
     return Judgement(
         VERDICT_PASS, "", shape, _content_notes(st, shape, clean, evidence), evidence
     )
@@ -720,6 +925,9 @@ __all__ = [
     "STEP_TOC",
     "sniff_shape",
     "build_evidence",
+    "content_urls",
+    "image_content_reason",
+    "IMAGE_CONTENT_MIN",
     "judge_content",
     "judge_list_step",
     "static_misconfig_notes",
@@ -753,7 +961,9 @@ STAGE_ENTRY = {
 }
 
 
-def segment_usable(stage: str, result: Any, site_url: str = "") -> Tuple[bool, str]:
+def segment_usable(stage: str, result: Any, site_url: str = "",
+                   source_type: Optional[int] = None,
+                   rule: str = "") -> Tuple[bool, str]:
     """这一段**验收通过了吗**：返回 ``(通过, 原因)``。空串原因 = 通过。
 
     判据全是引擎侧的现成事实（``steps[].verdict`` 与 ``structured``），不另设一套：
@@ -762,15 +972,25 @@ def segment_usable(stage: str, result: Any, site_url: str = "") -> Tuple[bool, s
       - 每段再要它该产出的那个入口（:data:`STAGE_ENTRY`）。**空列表不算通过**：
         规则可能对，但这页确实没结果，下一段无从开始；
       - 列表段的条目**不能全指向站点首页**（:func:`entries_point_home`）：容器选成
-        导航栏时引擎照样 ``pass``，只是每条链接都回到首页。
+        导航栏时引擎照样 ``pass``，只是每条链接都回到首页；
+      - **正文段**再要正文**真的可读**（``source_type`` 给了才启用）：
+        引擎的 ``pass`` 只说明非空，占位图也一样 pass（实测 2026-11-01 发发漫画：
+        生成链规则只取到 ``pic_loading.gif``，整段判成通过）。判据复用
+        :func:`judge_content`，**不在这里另写一套形态判据**。
 
     放在这里而不是编排层：这是「这段结果可不可用」的判断，与 ``verdict`` 同族；
     一键生成只是它目前唯一的调用方。
+
+    ``source_type`` / ``rule`` 是**可选**的：不给就退回旧行为（只判 ``verdict`` +
+    ``STAGE_ENTRY``）——老调用方零影响，也让「正文形态」这一档的启用点显式可见。
+
+    **语义类（书名含关键词 / 章节同书）不在这里当硬闸**：它们是候选裁决的证据
+    （`backend.jobs.generate_source_job._entry_facts` 的 `keyword_hits` / `same_book`），
+    因为模糊搜索、API 型地址都会让命中率不成立——用它判死会把好源判坏（AGENTS #4）。
     """
     if not isinstance(result, dict):
         return False, "没有拿到调试结果"
-    step = next((s for s in (result.get("steps") or [])
-                 if isinstance(s, dict) and s.get("name") == stage), {})
+    step = step_of(result, stage, {})
     verdict = str(step.get("verdict") or "")
     if verdict != "pass":
         return False, str(step.get("detail")
@@ -779,6 +999,20 @@ def segment_usable(stage: str, result: Any, site_url: str = "") -> Tuple[bool, s
     key, reason = STAGE_ENTRY.get(stage, ("", ""))
     if key and not structured.get(key):
         return False, reason
-    if site_url and entries_point_home(structured.get("items"), site_url):
+    if stage == "content" and source_type is not None:
+        from core.app_debug import content_output
+
+        # 正文全文的取法只有一份（`content_output` 认那条 `└` 记账行）：
+        # 直接把 `step["values"]` 拼起来会把事件日志一起当正文算。
+        text = content_output(step.get("values") or [])
+        judged = judge_content(int(source_type or 0), [text], rule)
+        if judged.verdict != VERDICT_PASS:
+            return False, judged.reason or "正文不可读（%s）" % judged.verdict
+    entries = (structured.get("items") or structured.get("chapters")
+               or structured.get("chapter_list") or [])
+    if site_url and entries_point_home(entries, site_url):
         return False, "解析出的条目指向站点首页——容器选到了导航栏，不是书/章节列表"
+    if stage == "toc" and chapters_off_site(
+            structured.get("chapters") or structured.get("chapter_list"), site_url):
+        return False, "章节链接大多指向站外——容器选到了推荐位，不是本书目录"
     return True, ""

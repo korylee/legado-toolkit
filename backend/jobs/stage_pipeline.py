@@ -446,6 +446,7 @@ async def _fill_content(st: _Stage) -> Optional[StageFill]:
     from core.proxy_policy import proxy_for_source
     from core.repair.arbiter import pick_content
     from core.repair.content_shapes import candidates as content_candidates
+    from core.debug_keys import build_key
 
     stage, run_dir = st.stage, st.run_dir
     raw_url = str(st.url)[2:] if str(st.url).startswith("--") else str(st.url)
@@ -468,6 +469,9 @@ async def _fill_content(st: _Stage) -> Optional[StageFill]:
             rows.insert(0, {"field": "webJs", "rule": cand["webJs"],
                             "why": cand.get("why") or ""})
         probe_url = str(st.url)
+        # content 段必须从章节点起跑（App 靠 key 的 `--` 前缀分派）；只给详情/章节
+        # 裸地址会被当书 URL，content 规则根本不会执行，webJs 也就无从派生正文。
+        probe_url = build_key("content", probe_url)
         if cand.get("webJs"):
             from core.urls import ensure_option
 
@@ -508,12 +512,17 @@ async def _derive_content_for_webjs(st: _Stage, rows: List[Dict[str, Any]]) -> L
                   if r.get("field") == "webJs" and r.get("rule")), None)
     if not webjs:
         return rows
+    from core.debug_keys import build_key
+
     probe_url = str(st.url)
     if not st.rendered:
         try:
             probe_url = render_key(st.stage, str(st.base_url or ""))
         except ValueError:
             probe_url = str(st.url)
+    # A′ 自己的探针也要用「正文步」key：裸地址会被 App 当书 URL，
+    # @js:result 不会执行，结果永远是空（实测 koudai 正文补全）。
+    probe_url = build_key(st.stage, probe_url)
     probe_rows = [{"field": "webJs", "rule": str(webjs["rule"])},
                   {"field": "content", "rule": "@js:result"}]
     out, _ok, _why = await _probe_candidate(st, probe_rows, probe_url, rule="@js:result")

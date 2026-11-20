@@ -77,6 +77,19 @@ class FragmentPlanTests(unittest.TestCase):
             self.assertNotIn(header, bare, "没给这份事实就不该出这一段：%s" % header)
         self.assertIn("【页面 DOM 大纲", bare)
 
+    def test_search_keyword_reaches_the_prompt(self):
+        """search 段要把「这次搜的是什么」交给模型（否则只能从页面猜）。"""
+        prompt = build_batch_prompt({
+            "html": HTML, "step": "search", "keyword": "绍宋",
+            "fields": [{"field": "book_list", "want_label": "书籍列表", "kind": "list"}],
+        })
+        self.assertIn("【本次搜索关键词】", prompt)
+        self.assertIn("绍宋", prompt)
+        # 别的段不带关键词
+        self.assertNotIn("【本次搜索关键词】",
+                         build_batch_prompt({"html": HTML, "step": "bookUrl",
+                                             "keyword": "绍宋"}))
+
     def test_diagnosis_is_always_last(self):
         """易变段在最后：它的顺序错了，前缀缓存就吃不到，等于每次改一次规则就全量计费。"""
         prompt = build_batch_prompt({
@@ -131,7 +144,7 @@ class SuggestManyTests(unittest.TestCase):
             "material_verdict": VERDICT_NEEDS_RENDER,
             "page_layer_evidence": [
                 {"why": "长 base64 负载", "note": "页面把一大段负载藏在一个字符串里（base64）"}]})
-        self.assertIn("目标不在这一份材料里", needs)
+        self.assertIn("【这一页的目标不在这一份材料里】", needs)
         self.assertIn("长 base64 负载", needs)
         self.assertNotIn("页面 DOM 大纲", needs,
                          "目标不在这份材料里时送大纲，等于让模型在不存在的东西里找")
@@ -140,7 +153,8 @@ class SuggestManyTests(unittest.TestCase):
             "html": HTML, "step": "content", "step_label": "正文", "fields": [],
             "material_kind": MATERIAL_UNKNOWN, "page_stats": stats,
             "material_verdict": VERDICT_READABLE})
-        self.assertNotIn("目标不在这一份材料里", readable)
+        self.assertNotIn("【这一页的目标不在这一份材料里】", readable,
+                         "材料够读时不许再出「先渲染」那一段")
         self.assertIn("页面 DOM 大纲", readable)
 
     def test_prompt_carries_page_globals_when_given(self):
@@ -163,11 +177,12 @@ class SuggestManyTests(unittest.TestCase):
         self.assertIn("imgs（Array，137 条）", prompt)
         self.assertIn("另有 3 个更小的候选未列出", prompt)
 
-    def test_known_webjs_is_offered_as_a_clue_with_truncation(self):
-        """源里已有的 webJs 当线索：带变量名、明说不是材料、超长自报截断。
+    def test_known_webjs_is_offered_as_a_clue_in_full(self):
+        """源里已有的 webJs 当线索：带变量名、明说不是材料，不静默截断。
 
         它比枚举全局更准（变量名是源作者自己选的），但容易被模型当成 DOM 去解——
-        所以「不是本步的材料」这句是判据的一部分，不是客套。
+        所以「不是本步的材料」这句是判据的一部分，不是客套。超长由全局 prompt
+        预算处理，不在字段层面砍掉关键脚本。
         """
         prompt = build_batch_prompt({
             "html": HTML, "step": "content", "step_label": "正文", "fields": FIELDS,
@@ -177,12 +192,22 @@ class SuggestManyTests(unittest.TestCase):
         self.assertIn("params.chapter_images", prompt)
         self.assertIn("不是本步的材料", prompt)
         self.assertNotIn("脚本已截断", prompt)
-        # 超长：截断发生，且**自报**（不让模型以为看全了）
+        long = "x" * 5000
         long_prompt = build_batch_prompt({
             "html": HTML, "step": "content", "step_label": "正文", "fields": FIELDS,
-            "known_webjs": "x" * 5000,
+            "known_webjs": long,
         })
-        self.assertIn("脚本已截断", long_prompt)
+        self.assertIn(long, long_prompt)
+        self.assertNotIn("脚本已截断", long_prompt)
+
+    def test_app_values_are_not_silently_truncated(self):
+        value = "甲" * 600
+        prompt = build_batch_prompt({
+            "html": HTML, "step": "bookUrl", "step_label": "详情",
+            "fields": [{"field": "name", "want_label": "书名", "app_values": [value]}],
+        })
+        self.assertIn(value, prompt)
+        self.assertNotIn("已截断", prompt)
 
     def test_no_webjs_section_without_one(self):
         prompt = build_batch_prompt({"html": HTML, "step": "content",
@@ -256,6 +281,26 @@ class SuggestManyTests(unittest.TestCase):
         self.assertEqual(out["fields"]["author"][0]["why"], "作者行")
         self.assertEqual(client.calls, 1, "一族字段只花一次调用")
 
+    def test_prompt_hash_is_the_version_axis(self):
+        """提示词哈希：**自动**分版，不人工编版本号。
+
+        炼化的前提是"能分辨哪次调用用的是哪一版提示词"；人工版本会漂（改了段忘了 bump），
+        所以取整份 prompt 的哈希。这里钉两条：同 ctx 稳定可重复、换一段（正文知识）就变。
+        """
+        once = asyncio.run(suggest(
+            {"html": HTML, "step": "bookUrl", "step_label": "详情",
+             "fields": FIELDS}, client=FakeLLM(_ok_body())))
+        twice = asyncio.run(suggest(
+            {"html": HTML, "step": "bookUrl", "step_label": "详情",
+             "fields": FIELDS}, client=FakeLLM(_ok_body())))
+        self.assertEqual(len(once["prompt_hash"]), 8)
+        self.assertEqual(once["prompt_hash"], twice["prompt_hash"], "同一份提示词必须同号")
+        with_knowledge = asyncio.run(suggest(
+            {"html": HTML, "step": "content", "step_label": "正文",
+             "fields": FIELDS}, client=FakeLLM(_ok_body())))
+        self.assertNotEqual(once["prompt_hash"], with_knowledge["prompt_hash"],
+                            "换了段（正文多一段已知编码）必须换号，否则分不出新旧口径")
+
     def test_bad_json_reports_original_text(self):
         """输出不是 JSON：llm=error、原因带原文前 200 字（AGENTS #4）。"""
         client = FakeLLM("我觉得应该是 class.title@text")
@@ -265,6 +310,41 @@ class SuggestManyTests(unittest.TestCase):
         self.assertEqual(out["llm"], "error")
         self.assertIn("不是合法 JSON", out["error"])
         self.assertIn("class.title@text", out["error"], "原因要带原文")
+
+
+class KnownEncodingGateTests(unittest.TestCase):
+    """已知编码只在页面**真有标记**时注入：不靠模型「自觉忽略」。
+
+    实测 2026-11-08（qwmh 正文页，无标记）：同一提示词只删掉这段，模型从「套
+    qTcms base64 配方」（错，194s）变成「读 DOM 的 data-original」（对，55s）。
+    """
+
+    def _prompt(self, html):
+        return build_batch_prompt({"html": html, "step": "content",
+                                   "step_label": "正文", "fields": []})
+
+    def test_injected_when_marker_present(self):
+        html = '<script>var qTcms_S_m_murl_e="abc";</script>'
+        prompt = self._prompt(html)
+        self.assertIn("已知编码", prompt)
+        self.assertIn("qTcms_S_m_murl_e", prompt)
+
+    def test_skipped_when_marker_absent(self):
+        prompt = self._prompt(HTML)
+        self.assertNotIn("已知编码", prompt)
+        self.assertNotIn("qingtiandy", prompt)
+
+    def test_gated_by_step_and_dropped_on_retry(self):
+        """按**步**给（正文才有）；**重试轮不注入**（否则 `_sec_rejected` 的负样本白给）。"""
+        html = '<script>var qTcms_S_m_murl_e="abc";</script>'
+        base = {"html": html, "step_label": "正文", "fields": []}
+        self.assertIn("已知编码", self._prompt(html))
+        self.assertNotIn("已知编码", build_batch_prompt({**base, "step": "toc"}),
+                         "按步给：目录段不该收到正文解码知识")
+        self.assertNotIn("已知编码", build_batch_prompt({
+            **base, "step": "content",
+            "rejected": [{"rule": "#commicBox@html", "got": "占位图"}]}),
+            "重试轮不注入：否则与第一轮同文，模型只会再错一次")
 
 
 if __name__ == "__main__":

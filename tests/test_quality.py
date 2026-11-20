@@ -50,6 +50,116 @@ class ContentVerdictTests(unittest.TestCase):
         self.assertEqual(j.verdict, Q.VERDICT_FAIL)
 
 
+class ImageContentShapeTests(unittest.TestCase):
+    """图片源：正文非空**不等于**读到了真图。
+
+    实测依据（2026-11-01 发发漫画）：生成链给出的正文规则只取到一张
+    ``pic_loading.gif``，引擎判 pass、原判定也判 pass——真正的漫画图在页面的
+    base64 负载里。这条把「假装通过」变成可判的失败，重试才有负样本可用。
+    """
+
+    def test_placeholder_image_content_is_fail(self):
+        j = content_judge(2, ["/template/wap2/css/d7s/images/pic_loading.gif"])
+        self.assertEqual(j.verdict, Q.VERDICT_FAIL)
+        self.assertIn("占位图", j.reason)
+
+    def test_lazy_img_placeholder_by_structure(self):
+        """真实地址在 data-original、App 只会取占位 src → fail（结构判据，不靠站点词表）。"""
+        j = content_judge(2, [
+            '<img data-original="https://s1/1.jpg" src="http://www.benzhu.cc/huanchong.gif">',
+            '<img data-original="https://s1/2.jpg" src="http://www.benzhu.cc/huanchong.gif">',
+        ])
+        self.assertEqual(j.verdict, Q.VERDICT_FAIL)
+        self.assertIn("懒加载", j.reason)
+
+    def test_lazy_data_original_equal_src_is_not_placeholder(self):
+        """data-original 与 src 相同 = 真图，不能被误判成占位。"""
+        j = content_judge(2, [
+            '<img data-original="https://s/1.jpg" src="https://s/1.jpg">',
+            '<img data-original="https://s/2.jpg" src="https://s/2.jpg">',
+        ])
+        self.assertEqual(j.verdict, Q.VERDICT_PASS)
+
+    def test_real_images_pass_in_both_shapes(self):
+        """两种真实形态都要认：`<img>` 标签（发发漫画解码规则）与裸地址行（松子漫画）。"""
+        tagged = content_judge(2, ['<img src="https://cdn/1.jpg">',
+                                   '<img src="https://cdn/2.jpg">'])
+        bare = content_judge(2, ["https://img.a.com/1.webp",
+                                 "https://img.a.com/2.webp"])
+        self.assertEqual(tagged.verdict, Q.VERDICT_PASS)
+        self.assertEqual(bare.verdict, Q.VERDICT_PASS)
+
+    def test_relative_only_and_joined_urls_are_fail(self):
+        rel = content_judge(2, ["/mh160tuku/w/0001.jpg", "/mh160tuku/w/0002.jpg"])
+        self.assertEqual(rel.verdict, Q.VERDICT_FAIL)
+        self.assertIn("图片主机", rel.reason)
+        joined = content_judge(2, [
+            '<img src="https://cdn/a.jpg$qingtiandy$https://cdn/b.jpg$qingtiandy$https://cdn/c.jpg">'])
+        self.assertEqual(joined.verdict, Q.VERDICT_FAIL)
+        self.assertIn("拆开", joined.reason)
+
+
+class SegmentContentShapeTests(unittest.TestCase):
+    """接线：正文段的形态判据真的接在 `segment_usable` 上。
+
+    「判据写好了、生产链没调用」在本仓库出现过（`judge_content` 一直只有测试在用），
+    所以这里钉的是**调用点**而不只是函数本身。
+    """
+
+    @staticmethod
+    def _result(text):
+        return {"steps": [{"name": "content", "verdict": "pass",
+                           "values": ["┌获取正文内容", "└" + text]}]}
+
+    def test_placeholder_content_is_not_usable(self):
+        ok, why = Q.segment_usable(
+            "content", self._result("/template/wap2/css/d7s/images/pic_loading.gif"),
+            source_type=2, rule="id.box@tag.img@src")
+        self.assertFalse(ok)
+        self.assertIn("占位图", why)
+
+    def test_chapter_images_placeholder_container_is_not_usable(self):
+        ok, why = Q.segment_usable(
+            "content", self._result("\n　　正在准备章节图片\n　　请稍候\n"),
+            source_type=2, rule="#chapter-images@html")
+        self.assertFalse(ok)
+        self.assertIn("占位容器", why)
+
+    def test_real_images_are_usable(self):
+        text = '<img src="https://cdn/1.jpg">\n<img src="https://cdn/2.jpg">'
+        ok, why = Q.segment_usable("content", self._result(text), source_type=2,
+                                   rule="id.box@tag.img@src")
+        self.assertTrue(ok, why)
+
+    def test_omitted_source_type_keeps_old_behavior(self):
+        """不给 source_type：退回旧行为（只判 verdict）——老调用方零影响。"""
+        self.assertTrue(Q.segment_usable("content", self._result(""))[0])
+
+
+class SegmentTocOffSiteTests(unittest.TestCase):
+    """toc 段：章节链接大多指向站外 = 选到了推荐位，不是本书目录。"""
+
+    @staticmethod
+    def _result(chapters):
+        return {"steps": [{"name": "toc", "verdict": "pass",
+                           "structured": {"chapters": chapters,
+                                          "chapter_list": chapters,
+                                          "total": len(chapters)}}]}
+
+    def test_off_site_chapters_are_not_usable(self):
+        chapters = [{"chapter_name": "x",
+                     "chapter_url": "https://www.ttkan.co/novel/chapters/a"}] * 3
+        ok, why = Q.segment_usable("toc", self._result(chapters), "https://cn.bzmanga.com")
+        self.assertFalse(ok)
+        self.assertIn("站外", why)
+
+    def test_same_site_chapters_are_usable(self):
+        chapters = [{"chapter_name": "x",
+                     "chapter_url": "https://cn.bzmanga.com/user/page_direct?comic_id=abc"}] * 3
+        ok, why = Q.segment_usable("toc", self._result(chapters), "https://cn.bzmanga.com")
+        self.assertTrue(ok, why)
+
+
 class ContentSourceTypeTests(unittest.TestCase):
     def test_text_source_empty_rule_is_fail(self):
         j = content_judge(0, [], rule="")

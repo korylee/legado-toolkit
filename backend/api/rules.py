@@ -2,6 +2,9 @@
 """规则试跑接口：按完整链路回放 source。"""
 
 import asyncio
+import json
+import pathlib
+import urllib.parse
 
 from typing import Any, Dict, Optional
 
@@ -16,28 +19,13 @@ from backend.schemas import (
     AppHostRequest,
     CandidatesRequest,
     CandidateVerifyRequest,
+    GenerateSourceRequest,
     JvmDebugRequest,
     OutlineRequest,
     RuleTryRequest,
-    SuggestRuleRequest,
 )
 
 router = APIRouter()
-
-
-def _debug_cache_or_400(cache: Any) -> str:
-    """调试入口共用的缓存策略校验（原来三处各写一遍）。
-
-    枚举严格比，**不静默退回默认**：用户选了「忽略缓存重抓」却因为拼错而
-    每次都联网，界面上分辨不出来。
-    """
-    from core.fetch import CACHE_MODES
-
-    cache = str(cache or "")
-    if cache not in CACHE_MODES:
-        raise HTTPException(400, "未知的缓存策略：%s（只能是 %s）"
-                                 % (cache, " / ".join(CACHE_MODES)))
-    return cache
 
 
 def _debug_timeout_or_400(timeout: Optional[int], stage: str = "") -> int:
@@ -81,10 +69,23 @@ def _debug_key(body, source: Dict[str, Any], keyword: str) -> str:
     """请求 → App 的调试 key。``key`` 非空时原样用（手工覆盖口）；否则由
     ``target`` + ``query`` 语义化拼装——App 的 key 语法只在 `core.debug_keys`
     一份，前端不再各抄一遍。发现页回落用的 ``exploreUrl`` 从 source 原文取
-    （与调试 tag 同一原则：不做任何规范化）；非字符串（数组形态）视为没配。"""
-    from core.debug_keys import build_key
+    （与调试 tag 同一原则：不做任何规范化）；非字符串（数组形态）视为没配。
+
+    ``render=True`` 时走**强制渲染形态**（`:func:`core.debug_keys.render_key``）：
+    它仍是本机引擎（jvm 通道）的调试，只是 key 上多了 ``,{"webView":true}``——
+    不另造通道（本机渲染就是 jvm 渲染）。``query`` 必须是那一步的 URL 原文。
+    """
+    from core.debug_keys import build_key, render_key, step_for_target
 
     explicit = str(body.key or "").strip()
+    if bool(getattr(body, "render", False)):
+        if explicit:
+            raise HTTPException(400, "render 与 key 只能选一个：render 由 URL 拼渲染 key")
+        try:
+            return render_key(step_for_target(str(body.target or "")),
+                              str(body.query or ""))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
     if explicit:
         return explicit
     raw_explore = source.get("exploreUrl")
@@ -113,14 +114,16 @@ async def jvm_debug(body: JvmDebugRequest):
     from core import settings_store
     from core.jvm_env import readiness
 
-    cache = _debug_cache_or_400(body.cache)
     if int(body.timeout or 0) <= 0 and body.timeout is not None:
         raise HTTPException(400, "timeout 必须是正数")
     timeout = _debug_timeout_or_400(body.timeout, str(body.target or ""))
-    # 代理：走**全局设置**（`network.proxy`）——它同时用于这次调试与我们的补抓。
-    # 界面上配了代理却只走一半（我们走、App 不走）是查不出来的不一致：两边都「正常」，
-    # 只有用户能看出网络出口不一样（十-3）
-    from core.settings_store import resolve_proxy
+    # 代理：**按源判据**（`core.proxy_policy`），不是「配了就一律用」。
+    # 无条件套全局代理踩过两次（都是生成链）：直连可达的源经代理反而取不到；
+    # 代理是死端口时（2026-11-05 实测 127.0.0.1:7890 CLOSED）**所有**引擎请求
+    # 都 `ConnectException`，整条链一次都跑不起来——而来源只是用户在设置里留着
+    # 一个代理。调试这条路现在与生成链同一份判据：需翻墙 **且** 端口可连才走。
+    from core.proxy_policy import proxy_for_source
+
     jvm_conf = settings_store.load().get("jvm", {})
     readiness_result = readiness(
         jvm_conf.get("app_repo", ""), jvm_conf.get("android_sdk_dir", ""))
@@ -128,8 +131,9 @@ async def jvm_debug(body: JvmDebugRequest):
     keyword = str(jvm_conf.get("keyword") or settings_store.DEFAULTS["jvm"]["keyword"])
     key = _debug_key(body, dict(body.source or {}), keyword)
     payload = debug_payload(dict(body.source or {}), key=key, timeout=timeout,
-                            cookie=body.cookie or "", cache=cache,
-                            proxy=resolve_proxy(), readiness=readiness_result,
+                            cookie=body.cookie or "",
+                            proxy=proxy_for_source(dict(body.source or {})),
+                            readiness=readiness_result,
                             target=body.target, query=body.query,
                             key_override=bool(str(body.key or "").strip()))
     # JVM 与批量校验共用一条 lane：批量占用时调试排在下一块之前；已有调试/刷新冲突才返回 409。
@@ -161,7 +165,6 @@ async def app_debug(body: AppDebugRequest):
     host = str(body.host or "").strip()
     if not host:
         raise HTTPException(400, "缺少 App 的 IP（App 通知栏里有）")
-    cache = _debug_cache_or_400(body.cache)
     # key 在推送**之前**拼好：入参不合法就快速 400——不能先把源推进 App
     # 才发现 key 拼不出来（推送会改 App 里的数据，失败要留给真正的失败）
     jvm_conf = settings_store.load().get("jvm", {})
@@ -183,7 +186,7 @@ async def app_debug(body: AppDebugRequest):
         # 「等多久」不一样而没人知道，是查不出来的不一致（AGENTS #8）
         return await asyncio.to_thread(
             run_app_debug, host, tag, key,
-            body.port or None, settings_store.debug_chain_timeout(), source, cache=cache,
+            body.port or None, settings_store.debug_chain_timeout(), source,
         )
     except Exception as e:
         raise HTTPException(400, "连 App 调试失败: %s: %s" % (type(e).__name__, e))
@@ -240,7 +243,6 @@ async def verify_candidate_rule(body: CandidateVerifyRequest):
     from core.repair.suggest import verify_candidate
 
     timeout = _debug_timeout_or_400(body.timeout, str(body.target or ""))
-    cache = _debug_cache_or_400(body.cache)
 
     source = dict(body.source or {})
     _require_source_url(source)
@@ -248,11 +250,13 @@ async def verify_candidate_rule(body: CandidateVerifyRequest):
     jvm_conf = settings_store.load().get("jvm", {})
     readiness_result = readiness(
         jvm_conf.get("app_repo", ""), jvm_conf.get("android_sdk_dir", ""))
-    proxy = settings_store.resolve_proxy()
+    from core.proxy_policy import proxy_for_source
+
+    proxy = proxy_for_source(source)
 
     def run_candidate(src, key, run_timeout):
         return run_jvm_debug(src, key=key, timeout=run_timeout,
-                              cookie=body.cookie or "", cache=cache, proxy=proxy,
+                              cookie=body.cookie or "", proxy=proxy,
                               readiness_result=readiness_result)
 
     try:
@@ -266,36 +270,6 @@ async def verify_candidate_rule(body: CandidateVerifyRequest):
                             (type(exc).__name__, exc))
 
 
-@router.post("/suggest-rule")
-async def suggest_rule(body: SuggestRuleRequest):
-    """让 AI 给某一步提候选规则。**只提议，不做本地判定**（AGENTS #3）。
-
-    **这是个花钱的动作，只能由用户显式触发**（同 `/app-push` 那条边界）：
-    前端只在一颗按钮的点击回调里调它，任何流程都不得自动调用。
-    免费的那部分（`dry_run=true`：程序按候选样本先挑一遍 + 登录墙判断）不在此列，
-    它不发任何模型请求，可以在换步骤时自动跑。
-
-    「没配模型」「模型输出不是 JSON」都**不是 HTTP 错误**：结果体里带 `llm`
-    三态（ok / off / error / dry_run）与 `error` 文案，前端就地说明。做成 4xx/5xx
-    只会让抽屉里冒出一个没有上下文的红 toast，而这几种情况用户都能自己处理。
-    """
-    from core.repair.suggest import suggest
-
-    if not (body.html or "").strip():
-        # 没页面就没有可分析的东西，这是调用方的错（抽屉该把按钮禁掉）
-        raise HTTPException(400, "这一步没有页面 HTML，先抓到页面再让 AI 提议")
-    try:
-        return await suggest({
-            "html": body.html, "step": body.step, "rule": body.rule,
-            "step_label": body.step_label, "want_label": body.want_label,
-            "field": body.field, "focus": body.focus, "source_type": body.source_type,
-            "replay_note": body.replay_note, "app_values": body.app_values,
-            "diagnosis": body.diagnosis, "candidates": body.candidates,
-            "kind": body.kind,
-            "enabled_cookie_jar": body.enabled_cookie_jar,
-        }, dry_run=body.dry_run)
-    except Exception as e:
-        raise HTTPException(400, "AI 提议失败: %s: %s" % (type(e).__name__, e))
 
 
 @router.post("/candidates")
@@ -353,7 +327,7 @@ async def rule_outline(body: OutlineRequest, st=Depends(get_store)):
         debug_materials.debug_step_material(job, body.job_id, body.step))
     if not can_fill_dom(kind):
         raise HTTPException(
-            400, "这一步的材料是页面脚本的输出，不是 DOM——先去掉脚本再重调本步"
+            400, "这一步的材料是页面脚本的输出，不是 DOM——先去掉脚本再单步调试"
                  "（webJs 规则或 URL 里的 js 选项；去掉后渲染出的页面会作为材料回来）")
     # 多取一行用来判截断：够了就说明后面还有（与 dom_outline 的预算语义共用一份实现）
     text = await asyncio.to_thread(dom_outline, html, DISPLAY_OUTLINE_LINES + 1)
@@ -366,13 +340,74 @@ async def rule_outline(body: OutlineRequest, st=Depends(get_store)):
     }
 
 
+#: 找「最近一次调试」时最多看几条任务行。调试链路已经按源地址抽好（`source_url_raw`），
+#: 所以这是在**轻量行**上筛，不解析 `result_json`——只有命中的那一条才去取全量。
+_LAST_DEBUG_SCAN = 50
+#: 返回的页面元数据条数上限（一份调试结果按 `page_id` 去重后天然 ≤ MAX_PAGES）
+_LAST_DEBUG_PAGES = 8
+
+
+@router.get("/last-debug")
+def last_debug(source_url: str = "", st=Depends(get_store)):
+    """某个源**最近一次成功的调试**：页面材料与各步的地址。
+
+    编辑页要用它做三件事：快验（`rule-try` 要 `job_id`）、AI 补全、以及从**正文页**
+    而不是搜索页起跑。这三件在编辑页都没有来源——材料挂在调试任务行上，而编辑页
+    从来没有任务号。这个端点就是把那个缺口补上：**不给它，编辑页只能再跑一次全链**。
+
+    只回**元数据**：`pages[].html` 一份就可能上百 KB，且前端要的是「有哪些页面、
+    什么地址、什么时候抓的」。要页面正文有别的端点（材料栏自己取）。
+    """
+    from core.loader import _normalize_url
+
+    want = _normalize_url(source_url)
+    if not want:
+        raise HTTPException(400, "缺少 source_url")
+    for row in st.list_jobs(kind="jvm_debug", statuses=("done",), limit=_LAST_DEBUG_SCAN):
+        if _normalize_url(str(row.get("source_url_raw") or "")) != want:
+            continue
+        job = st.get_job(str(row.get("id") or ""))
+        if not job:
+            continue
+        try:
+            result = json.loads(job.get("result_json") or "{}")
+        except ValueError:
+            continue
+        if not isinstance(result, dict):
+            continue
+        pages = [
+            {"page_id": str(p.get("id") or ""), "url": str(p.get("url") or ""),
+             "fetched_at": str(p.get("fetched_at") or ""),
+             "origin": str(p.get("origin") or ""),
+             "material_kind": str(p.get("material_kind") or ""),
+             "len": p.get("len")}
+            for p in (result.get("pages") or [])[:_LAST_DEBUG_PAGES]
+            if isinstance(p, dict)
+        ]
+        steps = [
+            {"name": str(s.get("name") or ""), "page_id": str(s.get("page_id") or ""),
+             "url": str(s.get("url") or ""), "verdict": str(s.get("verdict") or "")}
+            for s in (result.get("steps") or [])
+            if isinstance(s, dict)
+        ]
+        # done 不等于拿到了材料：失败/握手错误的调试任务同样 done，pages 会是空。
+        # 拿它当「最近一次」会把更早一次真材料遮住，编辑页据此又说「先跑一次」（AGENTS #4）。
+        if not pages:
+            continue
+        return {"job_id": str(row.get("id") or ""),
+                "at": str(row.get("updated_at") or row.get("created_at") or ""),
+                "pages": pages, "steps": steps}
+    # 没找到不是错：编辑页据此提示「先跑一次调试」，不该弹一个红色错误
+    return {"job_id": "", "at": "", "pages": [], "steps": []}
+
+
 @router.post("/rule-try")
 async def rule_try(body: RuleTryRequest, st=Depends(get_store)):
     """轻量验证：拿这一步的整页 HTML 直跑一条规则（不跑调试链），秒级返回。
 
     编排判据一份在 `core.rule_try`（daemon 优先、Gradle 回落，形状闸门在后端）；
     它只回答「这条规则选不选得中」，**不替代整步验收**（AGENTS #3）——
-    写入草稿后仍要点「重调本步验证」。
+    写入草稿后仍要点「单步调试验证」。
     """
     job = st.get_job(body.job_id)
     source = debug_materials.job_source(job)
@@ -383,14 +418,23 @@ async def rule_try(body: RuleTryRequest, st=Depends(get_store)):
     # 闸与执行都收在 `core.rule_try`（一份判据，两个调用方：这里与 `agent_loop._try`）：
     # `refusal_code` 不跑引擎、便宜；`fast_verify` 才真跑。页面脚本那一路吃 `runtime`
     # 里的 `page_vars`（侧车采的形状），没有它就给「答不了」而不是跑出一句假的取不到。
-    from core.rule_try import fast_verify, refusal_code, refusal_result
+    from core.rule_try import (fast_verify, refusal_code, refusal_result,
+                              unfaithful_after_run)
 
     why = refusal_code(body.step, body.field or "", kind, body.rule, runtime, source)
     if why:
         return refusal_result(why)
-    return await asyncio.to_thread(
+    out = await asyncio.to_thread(
         fast_verify, source, body.step, body.field or "", html, base_url,
         body.rule, kind, runtime)
+    # **跑完仍取到空**时再判一次：层是 L3/L4 说明目标只在运行时/接口里，
+    # 这份静态材料读不到它——那时的「取到空」不是「规则没选中」（判据在 core.rule_try）。
+    # 放在这里是因为它要读 `pages[].page_layer`，那是任务行上的事实，不是引擎的返回值。
+    from core.page_layer import material_verdict
+
+    layer = debug_materials.debug_step_layer(job, body.job_id, body.step)
+    after = unfaithful_after_run(out, material_verdict(layer, kind))
+    return refusal_result(after) if after else out
 
 
 @router.post("/agent-loop")
@@ -399,29 +443,67 @@ async def agent_loop(body: AutofillRunRequest, st=Depends(get_store)):
 
     免费段（:func:`core.autofill.autofill_detail`）不发模型请求、不动引擎，秒级返回；
     AI 段（:func:`core.agent_loop.run_loop`）花模型调用，**只能由用户显式点**
-    （同 `/suggest-rule` 的边界）。两条路都从任务行取材料，前端只报引用。
+    （同 `/app-push` 那条花钱的边界）。两条路都从任务行取材料，前端只报引用。
 
-    验收仍是「重调本步验证」（AGENTS #3）：rule_try 只回答「选不选得中」。
+    验收仍是「单步调试验证」（AGENTS #3）：rule_try 只回答「选不选得中」。
     """
     job = st.get_job(body.job_id)
-    html, base_url, _result, kind, structured, _runtime = (
-        debug_materials.debug_step_material(job, body.job_id, body.step))
     if not body.use_ai:
         # 免费段是纯计算（不发请求、不调模型），秒级返回，不值得起一个任务
+        html, base_url, _result, kind, structured, _runtime = (
+            debug_materials.debug_step_material(job, body.job_id, body.step))
         from core.autofill import autofill_detail
         return await asyncio.to_thread(autofill_detail, html, structured,
                                        step=body.step, material_kind=kind)
-    # AI 段是**一次任务**（``kind="agent_loop"``）：一轮补全 = 若干次模型调用 +
-    # 若干次 rule_try，几十秒到几分钟。同步请求的等待期界面上没有任何产物（进度是
-    # 假的：响应回来才更新），刷新一次就丢；进 jobs 表之后逐字段事件写进事件账本、
-    # 模型调用原文落 ``llm.jsonl``，取消/重挂/TTL 全部沿用既有那套。
-    # 材料在 debug 任务行里，任务体自己按 job_id 取（payload 里不放几十万字符的页面）。
-    # `fields` 为空 = **整段补全**：字段清单从 FILL_SPECS 推（判据一份），调用方不必
-    # 抄一份字段表——抄出来的必然与 `segment_fields` 漂。
-    from core.autofill import segment_fields
-
-    fields = list(body.fields or []) or segment_fields(body.step)
+    # AI 段的材料由任务体自己取（含「这一步没有页面材料」时的修复分支，判据也在那）——
+    # 这里不先取：握手那类错误从没有页面开始，提交层照旧判材料就永远 400 在闸外
+    # （实测 2026-10-30 发发漫画：搜索段死于 TLS，点「AI 补全」连任务都提交不了）。
+    # 材料在 debug 任务行里，任务体按 job_id 取（payload 里不放几十万字符的页面）。
+    # `fields` 为空 = **整段补全**：字段清单由任务体的 `plan_stage` 按
+    # `propose_fields(required_only=True)` 裁（判据一份）；这里不要把 `segment_fields`
+    # 全表塞进去——可选字段会把模型问垮，也会让 tocUrl 这类导航元数据被乱补。
+    fields = list(body.fields or [])
     return {"job_id": runner.submit(
         "agent_loop",
         {"debug_job_id": body.job_id, "step": body.step,
-         "fields": fields})}
+         "fields": fields, "keyword": body.keyword})}
+
+@router.post("/generate-source", status_code=202)
+async def generate_source(body: GenerateSourceRequest):
+    """**一键生成源**：给搜索页地址，四段逐步补全与验收（``kind="generate_source"``）。
+
+    与 `/agent-loop` 的分工：那边补**一步**（要先把 debug 任务跑出来），这边从零跑
+    **四段**（搜索 → 详情 → 目录 → 正文），任一段验收不过就停在那里并交回原因。
+
+    立刻返回任务号：四段串起来几十秒到几分钟，过程走
+    ``GET /api/jobs/{id}/stream``（事件里带 ``stage``），终态在 ``detail`` 的
+    ``result_json``（含每段结论与长出来的源）。
+    """
+    from core.fetch import extract_keyword
+
+    url = str(body.url or "").strip()
+    if not url.lower().startswith(("http://", "https://")):
+        raise HTTPException(400, "url 要以 http:// 或 https:// 开头")
+    site = str(body.site_url or "").strip()
+    if not site:
+        parts = urllib.parse.urlsplit(url)
+        site = "%s://%s" % (parts.scheme, parts.netloc)
+    source = {
+        "bookSourceUrl": site,
+        "bookSourceName": str(body.book_source_name or "").strip() or site,
+        "bookSourceType": int(body.book_source_type or 0),
+        "bookSourceGroup": "", "enabled": True,
+        "searchUrl": "", "ruleSearch": {}, "ruleBookInfo": {},
+        "ruleToc": {}, "ruleContent": {},
+    }
+    try:
+        job_id = runner.submit("generate_source", {
+            "url": url,
+            "keyword": str(body.keyword or "").strip() or extract_keyword(url),
+            "source": source,
+            "timeout": int(body.timeout or 120),
+        }, lane="jvm", lane_kind="debug")
+    except runner.JvmLaneBusyError as exc:
+        raise HTTPException(409, str(exc))
+    return {"job_id": job_id, "kind": "generate_source",
+            "events": "/api/jobs/%s/stream" % job_id}
