@@ -997,6 +997,8 @@ onUnmounted(() => {
           >任务</el-button
         >
       </el-badge>
+      <el-button link :icon="Setting" aria-label="设置" title="设置"
+                 @click="settingsVisible = true" />
     </div>
 
     <!-- 桌面：筛选一行、操作一行。显式分行，不靠 flex-wrap 决定断点 -->
@@ -1042,9 +1044,6 @@ onUnmounted(() => {
         >
         <el-button size="small" :icon="MagicStick" @click="tidyVisible = true"
           >整理源</el-button
-        >
-        <el-button size="small" :icon="Setting" @click="settingsVisible = true"
-          >设置</el-button
         >
       </div>
     </div>
@@ -1157,16 +1156,6 @@ onUnmounted(() => {
           "
         >
           整理源
-        </el-button>
-        <el-button
-          size="small"
-          :icon="Setting"
-          @click="
-            toolsOpen = false;
-            settingsVisible = true;
-          "
-        >
-          设置
         </el-button>
       </div>
     </div>
