@@ -753,9 +753,14 @@ def _apply_layer_guard(
 
 
 def _with_webview(toc: dict) -> tuple:
-    """给正文页 URL 配上 `webView` 选项（已经带过就不重复加）。返回 `(toc, 这次加了吗)`。"""
-    urls = toc.get("chapterUrl") or ""
-    if urls and "webView" not in urls:
-        toc["chapterUrl"] = urls + ',{"webView":true}'
-        return toc, True
-    return toc, False
+    """给正文页 URL 配上 `webView` 选项（已有则 noop/并入）。返回 `(toc, 这次改了吗)`。"""
+    from core.urls import ensure_option
+
+    urls = str(toc.get("chapterUrl") or "")
+    if not urls:
+        return toc, False
+    after, state, why = ensure_option(urls, "webView", True)
+    if why or state == "already":
+        return toc, False
+    toc["chapterUrl"] = after
+    return toc, True

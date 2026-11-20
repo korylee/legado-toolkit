@@ -136,10 +136,10 @@ class _RunCase(unittest.TestCase):
         self._patch("default_launcher", lambda notes, **kw: jvm_debug._run_launcher)
         self.launcher_calls = []
 
-    def _fetch_pages(self, steps, source, proxy="", cache="auto", engine_html=None):
+    def _fetch_pages(self, steps, source, proxy="", engine_html=None):
         # 签名要跟真实现走（多一个 `engine_html`）——**漏了不会报错**：`run_jvm_debug`
         # 把补抓的异常吞掉（那是有意的：证据失败不带走判定），于是这里会静默变成空页
-        self._patched_pages.append(cache)
+        self._patched_pages.append(steps)
         return [{"id": "detail", "html": "<html></html>"}]
 
     def _patch(self, name, value):
@@ -550,13 +550,7 @@ class RunJvmDebugTests(_RunCase):
         self.assertTrue(any("快速启动没走成" in n for n in notes), notes)
         self.assertTrue(r["steps"][0]["has_notes"])
 
-    def test_cache_mode_is_forwarded_to_page_fetch(self) -> None:
-        self._patch("_run_launcher", self._fake_launcher(
-            events=self._fixture_events(), meta={"code": 0}))
-        self._run(cache="refresh")
-        self.assertEqual(self._patched_pages, ["refresh"])
-
-    def test_no_launch_note_when_the_default_path_is_clean(self) -> None:
+def test_no_launch_note_when_the_default_path_is_clean(self) -> None:
         """正常走常驻时**不许**多出一行附注：那是噪音，而且会让「抽屉里带黄点」
         失去意义（黄点必须等价于「这一步真有问题」）。"""
         def fake_default(notes, **kwargs):
@@ -642,7 +636,7 @@ class EndpointTests(_RunCase):
 
     def test_endpoint_submits_a_debug_job_with_the_params(self) -> None:
         r = self._call(target="toc", query="++https://a.test/t", timeout=90,
-                       cookie="a=1", cache="only")
+                       cookie="a=1")
         self.assertEqual(r["job_id"], "debug-job")
         self.assertEqual(self.seen["kind"], "jvm_debug")
         self.assertEqual(self.seen["key"], "++https://a.test/t")
@@ -651,8 +645,25 @@ class EndpointTests(_RunCase):
         self.assertFalse(self.seen["key_override"])
         self.assertEqual(self.seen["timeout"], 90)
         self.assertEqual(self.seen["cookie"], "a=1")
-        self.assertEqual(self.seen["cache"], "only")
         self.assertIsNotNone(self.seen["readiness"])
+
+    def test_render_builds_a_webview_key_from_the_url(self) -> None:
+        """本机渲染＝jvm 通道的渲染形态：key 由 URL 拼上 `,{"webView":true}`。"""
+        self._call(target="content", query="https://a.test/1.html", render=True)
+        self.assertEqual(self.seen["key"],
+                         '--https://a.test/1.html,{"webView":true}')
+        self.assertFalse(self.seen["key_override"])
+
+    def test_render_without_url_is_400(self) -> None:
+        with self.assertRaises(HTTPException) as ctx:
+            self._call(target="content", render=True)
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn("渲染", ctx.exception.detail)
+
+    def test_render_and_key_are_mutually_exclusive(self) -> None:
+        with self.assertRaises(HTTPException) as ctx:
+            self._call(target="content", query="https://a.test/1", key="--x", render=True)
+        self.assertEqual(ctx.exception.status_code, 400)
 
     def test_busy_jvm_lane_returns_conflict_instead_of_queueing_debug(self) -> None:
         message = "校验引擎正忙，本次调试未排队，请稍后重试"
@@ -662,11 +673,6 @@ class EndpointTests(_RunCase):
                 self._call(target="search", query="词")
         self.assertEqual(ctx.exception.status_code, 409)
         self.assertEqual(ctx.exception.detail, message)
-
-    def test_unknown_cache_is_400(self) -> None:
-        with self.assertRaises(HTTPException) as ctx:
-            self._call(cache="whatever")
-        self.assertEqual(ctx.exception.status_code, 400)
 
     def test_non_positive_timeout_is_400(self) -> None:
         with self.assertRaises(HTTPException) as ctx:

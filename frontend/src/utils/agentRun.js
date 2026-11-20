@@ -2,8 +2,8 @@
 //
 // 后端只给码与事实（`core/agent_loop` 的 `ai_family` / `ai_try` / `ai_accepted` /
 // `ai_failed` / `ai_family_failed` / `ai_done`），这里负责说成人话并归并成一行一字段。
-// 两处读者：AI 补全弹窗（逐字段四态）与写回工作台的输入框。过程行与落框原来都散在
-// DebugWorkbench 里，弹窗要第二份时就会被抄成两份——分歧正好落在不报错的那一侧。
+// 两处读者：AI 补全弹窗（逐字段四态）与规则页签的字段行（写回输入框）。抄成两份的后果
+// 不是报错，是分歧正好落在不报错的那一侧。
 // 带扩展名是刻意的：本件被 `agentRun.test.js` 直接用 `node --test` 加载，Node 的
 // ESM 解析不补扩展名（Vite 两种都认）——省掉它，测试会死在 import 解析而不是断言。
 import { RULE_FIELD_DEFS, AUTOFILL_RULE_FIELDS, STEP_LABELS } from "./steps.js";
@@ -32,8 +32,8 @@ export function fieldLabelOf(field) {
 //: 由 `blocked_next()` 取出；逐项比对钉在 `tests/test_jvm_debug_contract.py`）。
 //: 文案在消费侧，后端只出码（AGENTS #24④）。
 export const NEXT_STEP_TEXT = {
-  render_first: "先取渲染材料（这一步要浏览器跑过才有内容）",
-  drop_script: "先去掉页面脚本再重调本步（要看结构得让 DOM 回来）",
+  render_first: "先取渲染材料（要浏览器跑过才有内容）",
+  drop_script: "先去掉页面脚本（要看结构得让 DOM 回来）",
 };
 
 /** 后端字段键 → 写入草稿的规则字段路径（`name` → `ruleBookInfo.name`）。 */
@@ -52,48 +52,49 @@ export function autofillKeyOf(step, ruleField) {
  * 只认 `core/agent_loop` 真会发的码；认不出的原样透出，不伪装成已知项。
  * `tone` 与 jobTimeline 同域：info | warn | error。
  */
-export function agentEventLine(ev = {}) {
-  const kind = String((ev && ev.kind) || "");
-  switch (kind) {
-    case "ai_started": {
-      const fields = (ev.fields || []).map(fieldLabelOf).join("、");
-      const step = STEP_LABELS[ev.step] || ev.step || "";
-      const where = step ? `（${step}）` : "";
-      return fields
-        ? { text: `AI 补全开始${where}：${fields}`, tone: "info" }
+
+function agentStateLine(ev) {
+  const data = (ev.data && typeof ev.data === "object") ? ev.data : {};
+  const entity = String(ev.entity || "");
+  const to = String(ev.to || "");
+  const field = ev.field || data.field || "";
+  const step = ev.stage || data.step || "";
+  if (entity === "ai_call") {
+    if (to === "running") {
+      const fields = (data.fields || []).map(fieldLabelOf).join("、");
+      const where = step ? `（${STEP_LABELS[step] || step}）` : "";
+      return fields ? { text: `AI 补全开始${where}：${fields}`, tone: "info" }
         : { text: `AI 补全开始${where}：这一步全部字段`, tone: "info" };
     }
-    case "ai_family": {
-      const fields = (ev.fields || []).map(fieldLabelOf).join("、");
-      return { text: `正在提议：${fields}`, tone: "info" };
+    if (to === "done") {
+      const parts = [`写入 ${data.written ?? "?"} 条`, `模型 ${data.model_calls ?? "?"} 次`,
+        `快验 ${data.rule_tries ?? "?"} 次`];
+      return { text: `AI 补全结束：${parts.join(" · ")}`, tone: data.stop ? "warn" : "info" };
     }
-    case "ai_family_failed":
-      return { text: `模型调用失败：${ev.reason || "原因未记录"}`, tone: "error" };
-    case "ai_try": {
-      const who = fieldLabelOf(ev.field);
-      const count = Number(ev.count || 0);
-      return ev.ok
-        ? { text: `${who}：这条规则取到 ${count} 条`, tone: "info" }
-        : { text: `${who}：这条规则取不到（${ev.error || "原因未记录"}）`, tone: "warn" };
-    }
-    case "ai_accepted":
-      return { text: `${fieldLabelOf(ev.field)}：已写入`, tone: "info" };
-    case "ai_blocked": {
-      // 材料不够，没花钱让模型猜：说清下一步（码→词只在消费侧）
-      const next = NEXT_STEP_TEXT[ev.reason_code] || "";
-      return { text: `${fieldLabelOf(ev.field)}：${next || "材料还不够"}`, tone: "warn" };
-    }
-    case "ai_failed":
-      return { text: `${fieldLabelOf(ev.field)}：没有可用的提议（${ev.reason || "原因未记录"}）`,
-        tone: "error" };
-    case "ai_done": {
-      const parts = [`写入 ${ev.written ?? "?"} 条`, `模型 ${ev.model_calls ?? "?"} 次`,
-        `验证 ${ev.rule_tries ?? "?"} 次`];
-      return { text: `AI 补全结束：${parts.join(" · ")}`, tone: ev.stop ? "warn" : "info" };
-    }
-    default:
-      return { text: kind, tone: "info" };
+    if (to === "failed") return { text: `模型调用失败：${data.reason || "原因未记录"}`, tone: "error" };
   }
+  if (entity === "candidate") {
+    const who = fieldLabelOf(field);
+    if (to === "tried") {
+      const count = Number(data.count || 0);
+      return data.ok ? { text: `${who}：这条规则取到 ${count} 条`, tone: "info" }
+        : { text: `${who}：这条规则取不到（${data.error || "原因未记录"}）`, tone: "warn" };
+    }
+    if (to === "accepted") return { text: `${who}：已写入`, tone: "info" };
+    if (to === "blocked") {
+      const next = NEXT_STEP_TEXT[ev.reason_code] || "";
+      return { text: `${who}：${next || "材料还不够"}`, tone: "warn" };
+    }
+    if (to === "derived") return { text: `${who}：已按 webJs 输出派生规则`, tone: "info" };
+    if (to === "skipped") return { text: `${who}：候选跳过${data.reason ? "：" + data.reason : ""}`, tone: "warn" };
+    if (to === "weak") return { text: `${who}：证据不足`, tone: "warn" };
+  }
+  return { text: `${entity}.${to}`, tone: "info" };
+}
+
+export function agentEventLine(ev = {}) {
+  if (ev && ev.entity) return agentStateLine(ev);
+  return { text: String((ev && ev.kind) || ""), tone: "info" };
 }
 
 /** 一轮的事件账本 → 逐字段状态（`{field, label, state, tries, count, error, rule}`）。
@@ -105,20 +106,15 @@ export function agentEventLine(ev = {}) {
  *   failed    `ai_failed`，或者 `ai_try` 过但没被接受——都是「这条取不到」；
  *   need_material  结果是「材料不够」：不是取不到，是**先要做一步**（给的是动作）；
  *   proposed  有 `ai_try` 但还没有结论；
- *   pending   一个事件都没提到——还没轮到它。
+ *   pending   一个事件都没提到——待补全。
  * 没有事件的字段不编状态：`fields` 由调用方给（首屏要显示全部字段），没人提过就是
  * pending，而不是从「没有失败」推出来的 accepted。
  */
 //: 逐字段四态的取词与配色（**唯一一份**）：明细弹窗与工作台里的内联过程条都读它。
 //: 状态码由 `foldAgentFields` 产出，这里是给用户看的那一层。
-export const STATE_TEXT = {
-  accepted: "已写入",
-  pending_engine: "待引擎验收",
-  need_material: "先取材料",
-  failed: "取不到",
-  proposed: "验证中",
-  pending: "还没轮到",
-};
+import { FIELD_STATE_TEXT } from "./statusCatalog.js";
+
+export const STATE_TEXT = FIELD_STATE_TEXT;
 //: Element Plus 的 el-tag 只认 primary|success|info|warning|danger 五档；
 //: 「验证中」没有语义词，落 info（中性）；「待引擎验收」与「先取材料」用 warning——
 //: 前者规则落了但结论没出，后者不是失败而是下一步动作。
@@ -148,32 +144,53 @@ export function foldAgentFields(events, fields) {
     }
     return byField.get(key);
   };
-  for (const ev of Array.isArray(events) ? events : []) {
-    if (!ev || !String(ev.kind || "").startsWith("ai_")) continue;
-    const target = row(ev.field);
-    if (!target) continue;
-    if (ev.kind === "ai_try") {
-      target.tries += 1;
-      if (ev.ok) {
-        target.count = Number(ev.count || 0);
-        // 自查取到了，但还没被接受：可能是后面那条候选
-        if (target.state === "pending") target.state = "proposed";
-      } else {
-        target.error = String(ev.error || "");
+  for (let ev of Array.isArray(events) ? events : []) {
+    if (!ev) continue;
+    const data = (ev.data && typeof ev.data === "object") ? ev.data : {};
+    const entity = String(ev.entity || "");
+    const to = String(ev.to || "");
+    if (entity === "candidate") {
+      const target = row(ev.field || data.field);
+      if (!target) continue;
+      if (to === "tried") {
+        target.tries += 1;
+        if (data.ok) {
+          target.count = Number(data.count || 0);
+          if (target.state === "pending") target.state = "proposed";
+        } else {
+          target.error = String(data.error || "");
+        }
+      } else if (to === "accepted") {
+        target.state = data.pending_engine ? "pending_engine" : "accepted";
+        target.rule = String(data.rule || target.rule);
+        target.count = Number(data.count || target.count || 0);
+        target.error = "";
       }
-    } else if (ev.kind === "ai_accepted") {
-      // 快验答不了这条（材料 × 规则形态不匹配）：规则落了，但还没被引擎验收——
-      // 标 accepted 会让界面说「已写入」（像是验过了），那是方向相反的结论（D1）
-      target.state = ev.pending_engine ? "pending_engine" : "accepted";
-      target.rule = String(ev.rule || target.rule);
-      target.count = Number(ev.count || target.count || 0);
-      target.error = "";
-    } else if (ev.kind === "ai_failed") {
-      target.state = "failed";
-      target.error = String(ev.reason || "");
+      continue;
     }
   }
   return [...byField.values()];
+}
+
+
+/** 事件行 + 结果体外层合并：事件里没有 candidate 的字段（尤其 content 由 @js:result 派生）
+ * 仍要显示结果体里的规则/结论，不能因为「流里有事件」就把结果体整份丢掉。 */
+export function mergeResultRows(events, result, fields) {
+  const rows = foldAgentFields(events, fields);
+  if (!result) return rows;
+  const resultRows = resultAgentFields(result, fields);
+  const byField = new Map(rows.map((r) => [r.field, r]));
+  for (const rr of resultRows) {
+    const target = byField.get(rr.field);
+    if (!target) continue;
+    if (target.state === "pending" || target.state === "proposed") {
+      target.state = rr.state;
+      target.rule = rr.rule;
+      target.count = rr.count;
+      target.error = rr.error;
+    }
+  }
+  return rows;
 }
 
 /** 结果体兜底：事件漏了（流接晚了）也要给出同样的四态，外加**再补哪些字段**。
@@ -184,7 +201,11 @@ export function foldAgentFields(events, fields) {
  * 规则文本也带出来——调用方据此把验过的提议落进草稿。
  */
 export function resultAgentFields(result, fields) {
-  const out = foldAgentFields([], fields);
+  const given = Array.isArray(fields) ? fields : [];
+  const fromResult = ((result && result.fields) || [])
+    .map((row) => String((row && row.field) || ""))
+    .filter(Boolean);
+  const out = foldAgentFields([], Array.from(new Set([...given.map(String), ...fromResult])));
   const index = new Map(out.map((r) => [r.field, r]));
   for (const row of (result && result.fields) || []) {
     const target = index.get(String(row.field || ""));

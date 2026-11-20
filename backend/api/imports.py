@@ -72,7 +72,7 @@ async def _public_https_target(value: str):
         raise HTTPException(400, "链接域名无法解析：%s" % exc) from exc
     addresses = []
     for family, _socktype, _proto, _canonname, sockaddr in records:
-        address = sockaddr[0].split("%", 1)[0]
+        address = str(sockaddr[0]).split("%", 1)[0]
         try:
             ip = ipaddress.ip_address(address)
         except ValueError as exc:

@@ -85,7 +85,7 @@ def summarize_transitions(prev: Dict[str, Dict[str, Any]],
     changed_items: List[Dict[str, str]] = []
     for it in items:
         url = _normalize_url(str(it.get("url") or ""))
-        health = it.get("health")
+        health = str(it.get("health") or "")
         old = (prev.get(url) or {}).get("health")
         if old is None:
             # 之前没有校验记录，这次有了结论 → 首次，不进 changed

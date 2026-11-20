@@ -5,8 +5,7 @@
 做什么」，别处只消费它的输出。
 
 **中文句子不在这里**：这里只出**码**与**动作种类**，取词在消费侧；两侧逐项比对由
-`tests/test_agent_plan.py` 钉住（消费侧退场期间钉的是后端自洽，重接见 TODO
-`agent-evidence-budget`）。
+`tests/test_agent_plan.py` 钉住。
 
 两条本地约定：`GAP_CODES` 的**元组顺序就是优先级**（只取第一个，其余进 `deferred_gaps`）；
 **没给的事实不当成假**（读不到 ≠ 没有，AGENTS #12），每条判据都先确认那个事实真的在上下文里。
@@ -194,13 +193,24 @@ def _fix_for(
     return None
 
 
-def _probe_for(code: str, channel: str) -> Optional[Dict[str, Any]]:
-    """取证动作：本机引擎拿不到材料时换到 App 再观测一次。
+def _probe_for(code: str, channel: str,
+               capabilities: Optional[Mapping[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """取证动作：本机引擎拿不到材料时怎么再观测一次。
+
+    **本机渲染是 jvm 通道的一种形态**（key 上挂 `{"webView":true}`，见
+    `core.debug_keys.render_key`），不是新通道：所以能力位有 ``webview_runtime``
+    时优先给 ``{"kind":"jvm","render":True}``；App 只在它不可用时作为补充通道
+    （``app_debug``），这也是 App 逐步退场的落点。两者都不具备就不给动作——
+    按钮点了没用等于骗人，原因码由调用方标 ``no_probe_channel``。
 
     真机已是最后一条通道，所以 `channel == "app"` 时不再给 probe——再给就只剩换回来。
     """
+    caps = capabilities if isinstance(capabilities, Mapping) else {}
     if channel == "jvm" and code in _PROBE_GAPS:
-        return {"kind": "app"}
+        if caps.get("webview_runtime"):
+            return {"kind": "jvm", "render": True}
+        if caps.get("app_debug"):
+            return {"kind": "app"}
     return None
 
 
@@ -264,6 +274,11 @@ def build_plan(
     channel = str(context.get("channel") or "")
     route = routed if isinstance(routed, Mapping) else _route(context, model_available)
     target = _mapping(context.get("target"))
+    probe = _probe_for(gap["code"], channel, context.get("capabilities")) if gap else None
+    probe_reason = ""
+    if gap and probe is None and channel == "jvm" and gap["code"] in _PROBE_GAPS:
+        # 两条取证通道都不具备：不给点了没用的按钮，把原因交给界面取词（AGENTS #4）。
+        probe_reason = "no_probe_channel"
     return {
         "layer": layer,
         "target": {
@@ -273,7 +288,8 @@ def build_plan(
         "gap": gap,
         "deferred_gaps": gaps[1:],
         "fix": _fix_for(gap["code"], layer, context) if gap else None,
-        "probe": _probe_for(gap["code"], channel) if gap else None,
+        "probe": probe,
+        "probe_reason": probe_reason,
         "ai": ai_slot(context, layer),
         "action": str(route.get("action") or ""),
         "reason_code": str(route.get("reason_code") or ""),

@@ -531,39 +531,6 @@ class PageCacheTests(CacheIsolatedTestCase):
         self.assertIs(ok.cached, False)
         self.assertEqual(len(self.calls), 2)
 
-    def test_cache_only_never_touches_the_network(self):
-        with patch("urllib.request.urlopen") as uo:
-            with self.assertRaises(F.CacheMiss):
-                F.fetch_ex("https://a.com/x", cache=F.CACHE_ONLY)
-        self.assertFalse(uo.called, "只读缓存必须一个请求都不发")
-
-    def test_cache_only_serves_cached_copy(self):
-        self._fetch("https://a.com/x")
-        with patch("urllib.request.urlopen") as uo:
-            hit = F.fetch_ex("https://a.com/x", cache=F.CACHE_ONLY)
-        self.assertIs(hit.cached, True)
-        self.assertFalse(uo.called)
-
-    def test_refresh_bypasses_and_refills(self):
-        first = self._fetch("https://a.com/x")
-        fresh = self._fetch("https://a.com/x", cache=F.CACHE_REFRESH)
-        self.assertIs(fresh.cached, False)
-        self.assertEqual(len(self.calls), 2)
-        # 重抓的那份要**写回去**：否则「忽略缓存」变成「这一页从此不再缓存」。
-        # 断言内容而不只是 cached 标志——旧条目还在缓存里时，标志看上去也是对的
-        again = self._fetch("https://a.com/x")
-        self.assertIs(again.cached, True)
-        self.assertNotEqual(again.html, first.html)
-        self.assertEqual(again.html, fresh.html)
-        self.assertEqual(len(self.calls), 2)
-
-    def test_unknown_mode_raises_instead_of_falling_back(self):
-        """拼错/未知的策略必须显式报错：静默退回默认等于「用户以为不联网、其实在联网」。"""
-        with patch("urllib.request.urlopen") as uo:
-            with self.assertRaises(ValueError):
-                F.fetch_ex("https://a.com/x", cache="cached")
-        self.assertFalse(uo.called)
-
     def test_fetch_wrapper_still_returns_plain_html(self):
         """既有 13 个调用点读的是字符串——包装层不能把它们变成 Fetched。"""
         with patch("urllib.request.urlopen", side_effect=self._fake_urlopen()):
@@ -594,16 +561,6 @@ class PageCacheTests(CacheIsolatedTestCase):
 #        → test_expired_entry_is_refetched 红
 #  M7  超上限页面改成「截断后缓存」
 #        → test_oversized_page_is_not_cached 红
-#  M8  CACHE_ONLY 的 miss 分支从 raise 改成 pass（退回联网）
-#        → test_cache_only_never_touches_the_network 红
-#  M9  CACHE_REFRESH 抓完直接返回、不回填
-#        → test_refresh_bypasses_and_refills 红
-#
-#  接线（改的是别的模块，把 cache 那一层摘掉）：
-#  M10 fetch_debug_pages 不把 cache 透传给 fetch_ex
-#        → test_app_debug.test_cache_mode_reaches_fetch 红
-#  M11 fetch_debug_pages 不再单独接 CacheMiss（并与抓取失败合流）
-#        → test_app_debug.test_cache_miss_is_noted_as_such 红
 #  M12 quality.new_page 不把 fetched_at / cached 写进页面字典
 #        → test_app_debug.TestFetchPages.test_pages_have_the_judgement_shape 红
 #          （用例断言页面字典必带这两个键）

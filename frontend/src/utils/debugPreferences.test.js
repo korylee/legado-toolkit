@@ -23,10 +23,8 @@ test("调试偏好钉住存储键和默认值", () => {
 
   assert.equal(DEBUG_PREFERENCES_STORAGE_KEY, "legado.debugPreferences.v1");
   assert.deepEqual(readDebugPreferences("https://example.com/source"), {
-    target: "search",
     query: "书名",
     channel: "jvm",
-    cacheMode: "auto",
   });
 
   delete globalThis.localStorage;

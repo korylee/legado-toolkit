@@ -13,7 +13,8 @@ from fastapi import HTTPException
 
 from backend.api.rules import rule_candidates
 from backend.schemas import CandidatesRequest
-from core.candidates import KINDS, find_candidates
+from core.candidates import KINDS, find_candidates, intersection_selector
+from core.html import make_soup
 
 HTML = """
 <div class="list">
@@ -104,6 +105,76 @@ class CandidatesRouteTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as ctx:
             self._call(html="   ", kind="link")
         self.assertEqual(ctx.exception.status_code, 400)
+
+
+class IntersectionTests(unittest.TestCase):
+    """列表交集（移植自 `legado-source-generator`）：两条同类条目 → 容器选择器。
+
+    它补的是现有启发式的弱点：后者按「父节点下有几条同形子元素」猜、只取第一个
+    class、用后代空格，实测常产出 `.row .col-xs-4` 这类栅格工具类规则。
+    **只增不替**：原规则的候选必须还在。
+    """
+
+    LIST = ("<div class=\"container\"><ul id=\"listbody\" class=\"col_3_1\">"
+            + "".join("<li class=\"item\"><a href=\"/b/%d.html\">%d</a></li>" % (i, i)
+                      for i in range(1, 13))
+            + "</ul></div>")
+
+    def test_selector_reproduces_the_container(self):
+        soup = make_soup(self.LIST)
+        items = soup.select("#listbody > li")
+        rule, why = intersection_selector(items[0], items[1], soup)
+        self.assertTrue(rule, why)
+        self.assertEqual(len(soup.select(rule)), len(items))
+
+    def test_list_candidates_keep_old_and_rank_exact_container_first(self):
+        cands = find_candidates(self.LIST, "list")
+        rules = {c["rule"] for c in cands}
+        self.assertIn(".col_3_1 .item", rules, "原启发式的候选不许被替换掉")
+        self.assertTrue(any("#listbody" in r and ">" in r for r in rules),
+                        "交集选择器要带祖先锚点与子代组合：%s" % sorted(rules))
+        self.assertTrue(cands)
+        self.assertIn("#listbody", cands[0]["rule"], "精确来源要排第一：%s" % cands[0]["rule"])
+
+    def test_semantic_class_precedes_utility_class(self):
+        """工具类表达样式不表达结构：排在语义类后面，而不是占首位。"""
+        html = ("<div class=\"wrapper\">"
+                + "".join("<div class=\"w-full card\"><a>x</a></div>" for _ in range(3))
+                + "</div>")
+        soup = make_soup(html)
+        cards = soup.select("div.card")
+        rule, why = intersection_selector(cards[0], cards[1], soup)
+        self.assertTrue(rule, why)
+        self.assertLess(rule.index(".card"), rule.index(".w-full"), rule)
+
+    def test_unsafe_class_is_not_written_into_the_selector(self):
+        """`md:grid-cols-6` 这类带冒号的 Tailwind 变体写进 CSS，Legado 的 jsoup 不保证认。"""
+        html = ("<div class=\"box\">"
+                + "".join("<div class=\"cardlist md:grid-cols-6\"><a>x</a></div>"
+                          for _ in range(3))
+                + "</div>")
+        soup = make_soup(html)
+        items = soup.select("div.cardlist")
+        rule, why = intersection_selector(items[0], items[1], soup)
+        self.assertTrue(rule, why)
+        self.assertIn("cardlist", rule)
+        self.assertNotIn(":", rule, "带冒号的 class 不许进选择器：%s" % rule)
+
+    def test_heuristic_also_skips_unsafe_class(self):
+        """启发式与交集走**同一道** class 过滤：合法类在前、非法类不许出现。"""
+        html = ("<div class=\"md:grid-cols-6 cardlist\">"
+                + "".join("<div class=\"item\"><a href=\"/b/%d.html\">x</a></div>" % i
+                          for i in range(3))
+                + "</div>")
+        rules = {c["rule"] for c in find_candidates(html, "list")}
+        self.assertIn(".cardlist .item", rules)
+        self.assertFalse([r for r in rules if ":" in r], rules)
+
+    def test_inline_tag_candidates_are_dropped(self):
+        """末段是 `br` 这类行内标签的候选：引擎跑不动/选错，直接不进候选。"""
+        html = "<div class=\"content\"><br><br><br></div>"
+        rules = {c["rule"] for c in find_candidates(html, "list")}
+        self.assertFalse([r for r in rules if r.endswith("br")], rules)
 
 
 if __name__ == "__main__":

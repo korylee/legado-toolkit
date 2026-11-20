@@ -18,6 +18,7 @@ from backend.jobs import agent_loop_job
 from tests.support import (
     fake_rule_try,
     fake_suggest,
+    job_store,
     one_step_job,
 )
 
@@ -50,7 +51,7 @@ class AgentLoopJobTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def _run(self, payload=None):
-        with mock.patch("core.repair.suggest.suggest_many", _patch_suggest()), \
+        with mock.patch("core.repair.suggest.suggest", _patch_suggest()), \
              mock.patch("core.rule_try.rule_try", _patch_try()):
             return asyncio.run(agent_loop_job.run_agent_loop_job(
                 "job1", _store(),
@@ -67,12 +68,12 @@ class AgentLoopJobTests(unittest.TestCase):
     def test_process_events_are_written_per_field(self):
         """逐字段过程落事件账本：界面吃流才有真进度（不是「响应回来才知道」）。"""
         self._run()
-        kinds = [e["kind"] for e in self._events()]
-        self.assertIn("ai_started", kinds)
-        self.assertIn("ai_family", kinds)
-        self.assertIn("ai_accepted", kinds)
-        accepted = [e for e in self._events() if e["kind"] == "ai_accepted"]
-        self.assertTrue(all(e.get("field") and e.get("rule") for e in accepted),
+        pairs = [(e.get("entity"), e.get("to")) for e in self._events()]
+        self.assertIn(("ai_call", "running"), pairs)
+        self.assertIn(("candidate", "accepted"), pairs)
+        accepted = [e for e in self._events()
+                    if e.get("entity") == "candidate" and e.get("to") == "accepted"]
+        self.assertTrue(all(e.get("field") and e.get("data", {}).get("rule") for e in accepted),
                         "每一条落地都要带字段与规则——界面靠它逐行写进输入框")
 
     def test_llm_ledger_keeps_input_and_output(self):
@@ -102,14 +103,113 @@ class AgentLoopJobTests(unittest.TestCase):
         # `rule_try` 也要打桩（同 `_run`）：**免费段那次「引擎真跑」**会走
         # `core.rule_try` → `ensure()` —— 机器上没有热着的 daemon 时它会**真起一个**
         # （28s + 三个 JVM ≈1.2GB，实测；有热 daemon 时又变成复用，结论随机器而变）。
-        with mock.patch("core.repair.suggest.suggest_many", fake_off), \
+        with mock.patch("core.repair.suggest.suggest", fake_off), \
              mock.patch("core.rule_try.rule_try", _patch_try()):
             out = asyncio.run(agent_loop_job.run_agent_loop_job(
                 "job1", _store(),
                 {"debug_job_id": "dbg1", "step": "bookUrl", "fields": []}))
         self.assertIn("没有可用的模型", out["budget"]["model_stop"])
-        stopped = [e for e in self._events() if e["kind"] == "ai_family_failed"]
+        stopped = [e for e in self._events()
+                   if e.get("entity") == "ai_call" and e.get("to") == "failed"]
         self.assertTrue(stopped, "整段停了要说得出为什么")
+
+
+class NoMaterialWebviewFixTests(unittest.TestCase):
+    """没页面材料 + `steps[].fixable` 命中白名单：AI 补全先做**确定性修复**。
+
+    钉的是 2026-10-30 发发漫画那趟：站点 WAF 重置引擎的 TLS 握手，搜索段连页面都没有，
+    「AI 补全」原本只剩一句「这一步没有页面材料」。修复=加渲染声明并整链复核（与生成链
+    同一件），**复核不过不落改动、全程不调模型**；没有 `fixable` 键的旧任务维持原报错。
+    """
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.run_dir = self.tmp / "fix-job1"
+        patcher = mock.patch.object(agent_loop_job, "run_dir_of",
+                                    lambda _job_id: self.run_dir)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _store(self, step_row):
+        return job_store(steps=[step_row], pages=[])
+
+    def _events(self):
+        if not (self.run_dir / "events.jsonl").exists():
+            return []
+        raw = (self.run_dir / "events.jsonl").read_text(encoding="utf-8")
+        return [json.loads(line) for line in raw.splitlines() if line.strip()]
+
+    def test_fixable_failure_lands_webview_without_model(self):
+        st = self._store({"name": "search", "page_id": "", "url": "",
+                          "verdict": "fail", "fixable": True})
+        patched = {"bookSourceUrl": "https://x",
+                   "searchUrl": 'https://x/s?q=k,{"webView":true}'}
+        suggest_calls = []
+
+        async def no_model(ctx):
+            suggest_calls.append(ctx)
+            return {"llm": "ok", "fields": {}}
+
+        def fake_apply(source, step, **kw):
+            self.assertEqual(step, "search")
+            self.assertEqual(kw.get("keyword"), "我",
+                             "复核关键词要一路走到 _verify_inputs（单步调试没有别的来源）")
+            return {"ok": True, "path": "searchUrl", "before": "https://x/s?q=k",
+                    "after": patched["searchUrl"], "shape": "literal",
+                    "source": patched}
+
+        with mock.patch("core.repair.suggest.suggest", no_model), \
+             mock.patch.object(agent_loop_job, "_apply_and_verify_webview", fake_apply):
+            out = asyncio.run(agent_loop_job.run_agent_loop_job(
+                "job1", st, {"debug_job_id": "dbg1", "step": "search",
+                             "fields": [], "keyword": "我"}))
+        self.assertTrue(out["fixed"])
+        self.assertEqual(out["fields"], [])
+        self.assertEqual(out["source"], patched)
+        self.assertEqual(suggest_calls, [], "修复是确定改动，不许花模型调用")
+        pairs = [(e.get("entity"), e.get("to")) for e in self._events()]
+        self.assertIn(("material", "webview_applied"), pairs)
+        self.assertNotIn(("ai_call", "running"), pairs, "没进补全环就不该有补全的开场事件")
+
+    def test_old_task_without_fixable_key_keeps_the_gate(self):
+        """旧任务结果没有 `fixable` 键 = 不可修：维持共件那句「没有页面材料」。"""
+        from fastapi import HTTPException
+
+        st = self._store({"name": "search", "page_id": "", "url": "", "verdict": "fail"})
+
+        def boom(*_a, **_k):
+            raise AssertionError("不可修不该落任何改动")
+
+        with mock.patch.object(agent_loop_job, "_apply_and_verify_webview", boom):
+            with self.assertRaises(HTTPException) as raised:
+                asyncio.run(agent_loop_job.run_agent_loop_job(
+                    "job1", st,
+                    {"debug_job_id": "dbg1", "step": "search", "fields": []}))
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertIn("没有页面材料", str(raised.exception.detail))
+
+
+class HandlerRegistrationTests(unittest.TestCase):
+    """`kind="agent_loop"` 必须注册的是**那个协程**，不是别人。
+
+    这条是补的，因为踩过：把辅助函数插到 `@runner.register(...)` 和真正的 job 之间，
+    装饰器就落到了辅助函数上——任务一跑 `await HANDLERS[kind](...)`，拿到的是
+    辅助函数的**返回值**（一个 str），报 `'str' object can't be awaited`。
+    而当时所有用例都直接调 `run_agent_loop_job`，**绕过了 HANDLERS**，所以全绿。
+    """
+
+    def test_handler_is_the_async_job(self):
+        import inspect
+
+        from backend.jobs import runner
+        from backend.jobs import agent_loop_job
+
+        handler = runner.HANDLERS.get("agent_loop")
+        self.assertIs(handler, agent_loop_job.run_agent_loop_job,
+                      "HANDLERS['agent_loop'] 不是那个 job 函数——装饰器被别的函数拿走了")
+        self.assertTrue(inspect.iscoroutinefunction(handler),
+                        "job 必须是协程函数，否则 `await HANDLERS[kind](...)` 会失败")
 
 
 if __name__ == "__main__":

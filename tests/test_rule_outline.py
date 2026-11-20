@@ -31,6 +31,39 @@ def _call(store, step="bookUrl"):
         OutlineRequest(job_id="j1", step=step), st=store))
 
 
+class DeepOutlineTests(unittest.TestCase):
+    """深嵌套页（Nuxt 壳 + 列表）里，列表条目和条目里的链接都要进大纲。
+
+    实测 2026-11-08 包子：搜索/书页的列表在 7~9 层，`MAX_DEPTH=6` 时大纲只到父容器，
+    模型据此拒答「没有列表」；折叠成 `×N` 后条目里的 `a@href` 也看不见。
+    """
+
+    HTML = ('<html><body><div id="__nuxt"><div id="__layout"><div id="layout">'
+            '<div class="wrap"><div class="l-content"><div class="box">'
+            '<div class="chapter-items">'
+            + "".join('<div class="item"><a class="item-a" href="/c/%d">第%d话</a></div>'
+                      % (i, i) for i in range(3))
+            + '</div></div></div></div></div></div></div></body></html>')
+
+    def test_deep_list_visible_with_item_link(self):
+        from core.repair.evidence import dom_outline
+
+        out = dom_outline(self.HTML)
+        self.assertIn("chapter-items", out)
+        self.assertIn("/c/0", out, "折叠条目后仍要给出条目里的链接，模型才能写 chapter_url")
+
+    def test_char_budget_marks_unexpanded(self):
+        """按字符预算截断时要显式标注：模型不能把「没列出来」当成「不存在」。"""
+        from core.repair.evidence import dom_outline
+
+        html = "".join('<div class="c%d"><span>%d</span></div>' % (i, i)
+                       for i in range(300))
+        out = dom_outline(html, max_lines=0, max_chars=800)
+        self.assertIn("预算用尽", out)
+        # 判据是 800：留一点固定余量给「预算用尽」行与根节点，别放到 3000 等于没钉
+        self.assertLessEqual(len(out), 900)
+
+
 class RuleOutlineTests(unittest.TestCase):
 
     def test_returns_indented_outline(self):
@@ -81,6 +114,39 @@ class RuleOutlineTests(unittest.TestCase):
             _call(store, step="content")
         self.assertIn("页面脚本", str(ctx.exception.detail))
         self.assertIn("js 选项", str(ctx.exception.detail), "要给出能执行的那一步")
+
+
+class SiblingFoldTests(unittest.TestCase):
+    """同构兄弟折叠：**深层结构不同就不该折**，同形卡片仍要折。
+
+    两个相邻 `div.l-content`（推荐 / 章节）自身与第一层都同形（都包着 `.l-box`），
+    按层数截断的旧判据会把**章节块当重复折掉**，toc 段因此收不到章节候选。
+    """
+
+    def test_different_deep_structure_not_folded(self):
+        from core.repair.evidence import dom_outline
+
+        html = ('<html><body><div id="layout">'
+                # 推荐块：h3 + .recommend
+                '<div class="l-content"><div class="l-box"><h3>猜你喜欢</h3>'
+                '<div class="recommend"><a href="/other/9">别的书</a></div></div></div>'
+                # 章节块：.section-title + .chapters（深层结构不同）
+                '<div class="l-content"><div class="l-box"><div class="section-title">最新章节</div>'
+                '<div class="chapters"><a class="item" href="/c/1">第1话</a></div></div></div>'
+                '</div></body></html>')
+        out = dom_outline(html)
+        self.assertIn("section-title", out, "章节块不能被当成推荐块的重复折掉")
+        self.assertIn("/c/1", out, "章节链接要进大纲，模型才能写 chapter_url")
+
+    def test_identical_cards_still_fold(self):
+        from core.repair.evidence import dom_outline
+
+        html = ("<html><body><div class='list'>"
+                + "".join('<div class="card"><a class="k" href="/p/%d">条目%d</a></div>'
+                          % (i, i) for i in range(6))
+                + "</div></body></html>")
+        out = dom_outline(html)
+        self.assertIn("×6 同构", out, "真正同形的重复卡片仍要折成一行，避免大纲膨胀")
 
 
 if __name__ == "__main__":

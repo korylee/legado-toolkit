@@ -11,6 +11,9 @@ test("gapLine speaks one sentence per gap code, unknown codes show raw", () => {
   assert.equal(line.code, "render_missing");
   assert.match(line.text, /AI 补全/);
   assert.doesNotMatch(line.text, /webView/);
+  // 句子里的对象是**当前步骤名**（调用侧注入）：不写「这一步」这类代词
+  assert.match(gapLine({ gap: { code: "stale" } }, { stepLabel: "正文" }).text, /调试正文/);
+  assert.match(gapLine({ gap: { code: "stale" } }).text, /该步/);
   // 没有缺口 → 不说话
   assert.equal(gapLine({ gap: null }), null);
   assert.equal(gapLine({}), null);

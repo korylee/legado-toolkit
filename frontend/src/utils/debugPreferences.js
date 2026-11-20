@@ -32,10 +32,8 @@ export function writeDebugPreferences(url, prefs) {
   try {
     const all = readAll();
     all[key] = {
-      target: String(prefs.target || "search"),
       query: String(prefs.query || ""),
       channel: String(prefs.channel || "jvm"),
-      cacheMode: String(prefs.cacheMode || "auto"),
     };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
   } catch (e) { /* 隐私模式或存储不可用时不影响调试 */ }

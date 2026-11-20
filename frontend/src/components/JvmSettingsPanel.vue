@@ -60,7 +60,27 @@
         </div>
       </el-form-item>
       <el-form-item label="网络代理">
-        <el-input v-model="conf.proxy" placeholder="留空表示直连" clearable :disabled="saving" />
+        <!-- 一行常驻：策略 → 状态 → 地址 → 测试。
+             顺序按「读它时先问什么」排：用不用代理（策略）→ 能不能用（状态）→ 配的是什么（地址）。
+             状态段**只在测过之后才出现**（未测就不占位）；不可用时它自己变红并把原始
+             错误摆在里面——不另起一行，也不藏进悬停里。
+             不写「连不上」这类口头描述：`可用/不可用` 是状态，「测试成功/失败」是一次操作的结果。 -->
+        <div class="proxy-row">
+          <el-radio-group v-model="conf.proxy_mode" size="small" :disabled="saving">
+            <el-radio-button value="auto">自动</el-radio-button>
+            <el-radio-button value="off">关闭</el-radio-button>
+          </el-radio-group>
+          <span v-if="proxyState.kind" class="proxy-state" :class="proxyState.kind"
+                :title="proxyState.tip">
+            <i class="dot" :class="proxyState.kind === 'ok' ? 'ok' : 'err'"></i>
+            {{ proxyState.text }}
+          </span>
+          <el-input v-model="conf.proxy" placeholder="http://host:port，留空表示直连"
+                    :disabled="saving || conf.proxy_mode === 'off'" />
+          <el-button size="small" :loading="testing"
+                     :disabled="saving || conf.proxy_mode === 'off' || !conf.proxy"
+                     @click="testProxy">测试</el-button>
+        </div>
       </el-form-item>
     </el-form>
 
@@ -109,10 +129,13 @@
 <script setup>
 import { ref, reactive, computed, onMounted } from "vue";
 import { ElMessage } from "element-plus";
-import { getSettings, patchSettings } from "../api/settings";
+import { getSettings, patchSettings, testProxyPort } from "../api/settings";
 import { jvmReadiness, jvmDaemonStatus, stopJvmDaemon, pickJvmAppRepo, pickJvmAndroidSdk } from "../api/jvm.js";
 
-const conf = reactive({ app_repo: "", android_sdk_dir: "", proxy: "" });
+const conf = reactive({ app_repo: "", android_sdk_dir: "", proxy: "", proxy_mode: "auto" });
+//: 代理测试的**事实**：kind=ok 可用（给耗时）/ kind=bad 不可用（原样给错误）
+const testing = ref(false);
+const proxyState = ref({ kind: "", text: "", tip: "" });
 const readiness = ref(null);
 const checking = ref(false);
 const picking = ref(false);
@@ -146,6 +169,7 @@ onMounted(async () => {
     conf.app_repo = (s.values.jvm || {}).app_repo || "";
     conf.android_sdk_dir = (s.values.jvm || {}).android_sdk_dir || "";
     conf.proxy = (s.values.network || {}).proxy || "";
+    conf.proxy_mode = (s.values.network || {}).proxy_mode || "auto";
   } catch (e) { /* 设置接口挂起时仍允许用户填写配置 */ }
   await runReadiness();
   await loadDaemonStatus();
@@ -193,20 +217,50 @@ async function runReadiness() {
 async function save() {
   saving.value = true;
   try {
-    const s = await patchSettings({ jvm: { app_repo: conf.app_repo, android_sdk_dir: conf.android_sdk_dir }, network: { proxy: conf.proxy } });
+    const s = await patchSettings({ jvm: { app_repo: conf.app_repo, android_sdk_dir: conf.android_sdk_dir },
+      network: { proxy: conf.proxy, proxy_mode: conf.proxy_mode } });
     conf.app_repo = (s.values.jvm || {}).app_repo || "";
     conf.android_sdk_dir = (s.values.jvm || {}).android_sdk_dir || "";
     conf.proxy = (s.values.network || {}).proxy || "";
+    conf.proxy_mode = (s.values.network || {}).proxy_mode || "auto";
     await runReadiness();
     ElMessage.success("已保存并完成环境检查");
   } catch (e) { ElMessage.error("保存失败：" + e); }
   finally { saving.value = false; }
 }
+/** 测代理端口：只测 TCP，不协商 CONNECT（见后端 `/settings/proxy-test`）
+ *  行内只留**状态词**（详情撑长会把这一行挤变形）；明细统一进 tooltip：
+ *  代理地址 + 原始异常那一行（「端口没开」与「代理在后没应答」只有原文分得开）。 */
+async function testProxy() {
+  if (!conf.proxy || testing.value) return;
+  testing.value = true;
+  const where = `代理 ${conf.proxy}`;
+  try {
+    const r = await testProxyPort();
+    proxyState.value = r.available
+      ? { kind: "ok", text: `可用 · ${r.elapsed_ms} ms`, tip: where }
+      : { kind: "bad", text: "不可用", tip: `${where}\n${r.detail || ""}`.trim() };
+  } catch (e) {
+    proxyState.value = { kind: "bad", text: "不可用",
+                         tip: `${where}\n${String((e && e.message) || e)}` };
+  } finally { testing.value = false; }
+}
+
 async function saveAndCheck() { await save(); }
 </script>
 
 <style scoped>
 .jvm-panel { padding-bottom: 8px; }
+/* 代理一行：策略 / 状态 / 地址 / 测试。地址吃掉剩余宽度，其余按内容宽 */
+.proxy-row { display: flex; align-items: center; gap: 8px; width: 100%; flex-wrap: wrap; }
+.proxy-row .el-input { flex: 1 1 220px; min-width: 0; }
+/* 状态段只在测过之后出现，且**只有状态词**（明细在 tooltip）——行内永远不长，也就不会撑变形 */
+.proxy-state {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 12px; line-height: 1.4; white-space: nowrap;
+}
+.proxy-state.ok { color: var(--el-color-success); }
+.proxy-state.bad { color: var(--el-color-danger); }
 .env-compact { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px; margin-bottom: 14px; border: 1px solid var(--el-border-color-lighter); border-left: 3px solid var(--el-color-info); border-radius: 6px; background: var(--el-fill-color-lighter); }
 .env-compact.is-ok { border-left-color: var(--el-color-success); }
 .env-compact.is-error { border-left-color: var(--el-color-danger); }

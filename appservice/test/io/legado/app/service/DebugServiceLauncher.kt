@@ -27,7 +27,8 @@ import io.legado.app.probe.WindowsPathAssetManagerShadow
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(application = android.app.Application::class, sdk = [35],
-    shadows = [WindowsPathAssetManagerShadow::class, ShadowBackstageWebView::class])
+    shadows = [WindowsPathAssetManagerShadow::class, ShadowBackstageWebView::class,
+        ShadowSourceVerification::class])
 class DebugServiceLauncher {
 
     @Test

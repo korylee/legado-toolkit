@@ -1,8 +1,8 @@
 // 一轮 AI 补全（`kind="agent_loop"`）的观测与收尾——**唯一一份**。
 //
-// 原来这一套写死在 DebugWorkbench 里：提交任务 → 吃观测流逐字段处理 → 结束时取结果体
-// 写回输入框。AI 补全弹窗要同一个任务的状态与逐字段四态，只能靠这份共享件——
-// 抄一份的后果不是报错，是「弹窗说补上了 2 个，输入框只落了 1 个」。
+// 提交任务 → 吃观测流逐字段处理 → 结束时取结果体写回输入框。AI 补全弹窗要同一个任务的
+// 状态与逐字段四态，读的就是这一份——抄一份的后果不是报错，是「弹窗说补上了 2 个，
+// 输入框只落了 1 个」。
 //
 // 分工（照抄工作台已经踩出来的三条纪律）：
 //   - 观测只走 `useJobs().watchJob`（引用计数共享一条 SSE），本件**不开定时器**；
@@ -32,8 +32,7 @@ import {
 } from "./agentRunState.js";
 import {
   agentBudgetNotes,
-  foldAgentFields,
-  resultAgentFields,
+  mergeResultRows,
   ruleFieldOf,
 } from "../utils/agentRun";
 
@@ -54,12 +53,9 @@ const events = computed(() => {
 
 /** 逐字段四态：事件优先；事件还没到（或流接晚了）时用结果体兜底。 */
 const rows = computed(() => {
-  const fromEvents = foldAgentFields(events.value, fields.value);
-  // 事件一条都没有而结果体已经到了（流接晚了 / 刷新后重开）：用结果体兜底
-  if (result.value && !events.value.length) {
-    return resultAgentFields(result.value, fields.value);
-  }
-  return fromEvents;
+  // 事件里的 candidate 与结果体合流：content 由 @js:result 派生时没有 candidate 事件，
+  // 只看事件会让它永远停在「待补全」，而结果体里已经有规则。
+  return mergeResultRows(events.value, result.value, fields.value);
 });
 
 /** 任务行（状态徽章、进度）：流帧优先，其次详情；两处都没有就是空对象。 */
@@ -73,11 +69,12 @@ const job = computed(() => {
  *  就永远显示不了字段。 */
 function adoptStartedFields() {
   for (const ev of events.value) {
-    if (String((ev && ev.kind) || "") !== "ai_started") continue;
-    const got = (ev.fields || []).map(String);
+    if (String(ev.entity || "") !== "ai_call" || String(ev.to || "") !== "running") continue;
+    const data = (ev.data && typeof ev.data === "object") ? ev.data : {};
+    const got = (data.fields || []).map(String);
     if (got.length && !fields.value.length) fields.value = got;
-    if (!step.value && ev.step) step.value = String(ev.step);
-    if (ev.debug_job_id && !debugJobId.value) debugJobId.value = String(ev.debug_job_id);
+    if (!step.value && ev.stage) step.value = String(ev.stage);
+    if (data.debug_job_id && !debugJobId.value) debugJobId.value = String(data.debug_job_id);
     break;
   }
 }
@@ -161,9 +158,10 @@ export function useAgentRun() {
     const seq = ev && ev.seq;
     if (!seq || seen.has(seq)) return;
     seen.add(seq);
-    if (String((ev && ev.kind) || "") !== "ai_done") return;
-    summary.value = `写入 ${ev.written} 条 · 模型 ${ev.model_calls} 次 · 验证 ${ev.rule_tries} 次`;
-    if (ev.stop) error.value = String(ev.stop);
+    if (String(ev.entity || "") !== "ai_call" || String(ev.to || "") !== "done") return;
+    const data = (ev.data && typeof ev.data === "object") ? ev.data : {};
+    summary.value = `写入 ${data.written} 条 · 模型 ${data.model_calls} 次 · 快验 ${data.rule_tries} 次`;
+    if (data.stop) error.value = String(data.stop);
   }
 
   /** 盯住这次任务直到终态；返回结果体（失败/取消给 `null`，原因在 `error`）。
@@ -212,11 +210,14 @@ export function useAgentRun() {
 
   /** 提交一轮补全。`only` = 只补这些字段（后端 FILL_SPECS 蛇形键；空 = 整组）。
    *
+   * `keyword` = UI「调试选项」里此刻的关键词：单步调试的任务行没有它，而落
+   * webView 改动的整链复核要从搜索起跑——不带这份，正文/目录步的复核必失败。
+   *
    * **拿到任务号就返回**，不等整轮跑完：调用方要拿它去开弹窗；这一轮的进展由
    * `track` 继续推（`running` / `rows` 随事件走）。等整轮结束再返回，弹窗就要等到
    * 分钟后才出现——那时它已经没什么好看的了。
    */
-  async function submit({ debugJobId: parent, step: stepName, only, allFields }) {
+  async function submit({ debugJobId: parent, step: stepName, only, allFields, keyword = "" }) {
     reset();
     step.value = String(stepName || "");
     debugJobId.value = String(parent || "");
@@ -228,6 +229,7 @@ export function useAgentRun() {
         job_id: String(parent || ""),
         step: stepName,
         use_ai: true,
+        keyword: String(keyword || ""),
         ...(Array.isArray(only) && only.length ? { fields: only.map(String) } : {}),
       });
     } catch (e) {

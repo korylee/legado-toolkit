@@ -24,12 +24,10 @@ from typing import Any, Dict, Optional
 from fastapi.concurrency import run_in_threadpool
 
 from backend.jobs import run_events, runner
-from core.paths import data_dir
+from core.paths import data_dir, job_run_dir
 
 #: 事件 tail 的采样间隔：引擎逐条 flush，0.3 秒足够快，又不至于把盘读穿。
 _TAIL_INTERVAL_SEC = 0.3
-
-_RUNS_DIR = "runs"
 
 
 def run_dir_of(job_id: str) -> pathlib.Path:
@@ -38,7 +36,7 @@ def run_dir_of(job_id: str) -> pathlib.Path:
     与批量校验不同：批量校验的运行目录在提交时就冻结进了 payload（导出清单那一步决定的），
     调试是按任务号现算——两处都只回答"这次运行的材料在哪"，没有第三份。
     """
-    return pathlib.Path(data_dir()) / "app_probe" / _RUNS_DIR / ("debug-" + str(job_id))
+    return job_run_dir("debug", job_id, data_dir())
 
 
 def _event_line(raw: str) -> Optional[Dict[str, Any]]:
@@ -96,7 +94,7 @@ class _EventTail:
             fields = _event_line(raw)
             if fields is None:
                 continue
-            run_events.append_event(self.run_dir, "debug", **fields)
+            run_events.append_state(self.run_dir, "debug", "line", **fields)
 
 
 @runner.register("jvm_debug")
@@ -109,9 +107,7 @@ async def run_jvm_debug_job(job_id: str, st: Any, payload: Dict[str, Any]) -> Di
     # 拿到 lane 之后的第一件事：相位从 queued（等引擎）推进到 starting（已交给引擎线程）——
     # 运行条据此换一次词，与旧 `_ACTIVE_RUNS` 登记的两个相位同义
     runner.update_phase(job_id, "starting")
-    run_events.append_event(run_dir, "debug_started",
-                            key=str(payload.get("key") or ""),
-                            source_url=str((payload.get("source") or {}).get("bookSourceUrl") or ""))
+    run_events.append_state(run_dir, 'debug', 'running', key=str(payload.get("key") or ""), source_url=str((payload.get("source") or {}).get("bookSourceUrl") or ""))
     tail = _EventTail(run_dir / "debug.ndjson", run_dir)
     tail.start()
     started = time.monotonic()
@@ -124,7 +120,6 @@ async def run_jvm_debug_job(job_id: str, st: Any, payload: Dict[str, Any]) -> Di
             payload.get("key") or "",
             int(payload.get("timeout") or 0),
             str(payload.get("cookie") or ""),
-            str(payload.get("cache") or "auto"),
             str(payload.get("proxy") or ""),
             run_dir=run_dir,
             keep_run_dir=True,
@@ -136,29 +131,36 @@ async def run_jvm_debug_job(job_id: str, st: Any, payload: Dict[str, Any]) -> Di
         # （批次那条链同样写 `cancelled`）
         tail.join()
         tail.drain()
-        run_events.append_event(run_dir, "cancelled")
+        run_events.append_state(run_dir, 'job', 'cancelled')
         raise
     finally:
         tail.join()
         tail.drain()
     cost = round(time.monotonic() - started, 1)
-    ok = not str(result.get("error") or "")
+    code = result.get("code")
+    error = str(result.get("error") or "").strip()
+    if code not in (None, 0) and not error:
+        # 2/3/4/5 都是引擎侧没跑成（零事件/超时/入参/截断）；不能把 code=3 的
+        # 部分结果写成 done，否则任务行、状态条、时间线三处语义不一致。
+        error = "本机调试：%s" % (str(result.get("code_text") or "引擎返回码 %s" % code))
+        result["error"] = error
+    ok = not error
     # 终态事件只落盘（读它的地方是 job_timeline）：返回体是结果，账本是过程
-    run_events.append_event(run_dir, "done" if ok else "failed",
-                            code=result.get("code"),
+    run_events.append_state(run_dir, "job", "done" if ok else "failed",
+                            code=code,
                             cost_sec=cost,
-                            reason=str(result.get("error") or "")[:300])
+                            reason=error[:300])
     return result
 
 
 def debug_payload(body_source: Dict[str, Any], *, key: str, timeout: int, cookie: str = "",
-                  cache: str = "auto", proxy: str = "",
+                  proxy: str = "",
                   readiness: Optional[Dict[str, Any]] = None,
                   target: str = "search", query: str = "",
                   key_override: bool = False) -> Dict[str, Any]:
     """提交时的 payload（**唯一一份**）：保留重挂任务所需的运行条件。"""
     return {"source": body_source, "key": key, "timeout": int(timeout),
-            "cookie": cookie, "cache": cache, "proxy": proxy,
+            "cookie": cookie, "proxy": proxy,
             "target": str(target), "query": str(query),
             "key_override": bool(key_override),
             "readiness": readiness or {}}

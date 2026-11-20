@@ -21,8 +21,8 @@ export const STEP_LABELS = {
 //: 一个能力位**只在「没有」时才写**（缺省 = 有）：
 //:   fact   这行有没有实测值。`none` 的行**不渲染**那一格——补一个「还没有实测值」
 //:          的空格子，读起来像「引擎取不到」，其实是这行压根不是取值规则。
-//: 「这行能不能行内验证」**不在这里**：判据是字段族 + 材料 × 规则形态，合在后端
-//: `core.material`（前端只在 `DebugWorkbench` 镜像一张小表灰按钮）。
+//: 「这行能不能行内验证」**不在这里**：判据在 `core.rule_try` / `core.material`，
+//: 前端只按后端返回的原因码取词。
 //: `key` 是 AI 补全那一侧认字段用的名字（`core.autofill.FILL_SPECS` 的蛇形键）：
 //: 没有它的行，AI 补全弹窗就拿不到这个字段的中文名。它只影响取词，不影响写入落点
 //: （落点表 `AUTOFILL_RULE_FIELDS` 自己带完整路径；写源用的是 `field`）。
@@ -45,9 +45,9 @@ export const RULE_FIELD_DEFS = [
   { step: "toc", field: "ruleToc.chapterList", group: "ruleToc", key: "chapterList", label: "目录 · chapterList", placeholder: "class.chapter@tag.a" },
   { step: "toc", field: "ruleToc.chapterName", group: "ruleToc", key: "chapterName", label: "目录 · 章节名", placeholder: "tag.a@text" },
   { step: "toc", field: "ruleToc.chapterUrl", group: "ruleToc", key: "chapterUrl", label: "目录 · 章节链接", placeholder: "tag.a@href" },
-  // 正文**给行内快验**（D6：按事实判，不是一刀切）：材料与规则形态对不上时按钮根本不出现
-  // （判据在后端 `core.rule_try`，前端 `canFastVerify` 只为显隐）；快验只回答取没取到，
-  // 正文可用性一律以「重调本步」的 verdict 为准。
+  // 正文**给行内快验**（D6：按事实判，不是一刀切）：材料与规则形态对不上时后端回原因码
+  // （判据在 `core.rule_try`）；快验只回答取没取到，
+  // 正文可用性一律以调试正文的 verdict 为准。
   { step: "content", field: "ruleContent.content", group: "ruleContent", key: "content", label: "正文 · content", placeholder: "id.content@text" },
   // 分页：单条时串行跟随、多条时并发抓取（上游 BookContent.kt），所以它取的是一**组**链接——
   // 组规则拿单值口径去验会说反。它**不在** `FILL_SPECS` 里（后端按字段族判的那道闸看不见

@@ -1,32 +1,34 @@
-<!-- 书源工作区壳：自绘顶栏（关闭 / 模式 / 源身份 / 保存动作）+ 两个模式视图。
+<!-- 书源工作区壳：自绘顶栏（关闭 / 源身份 / 保存动作 / 调试选项）+ 工作台。
      加载、保存、脏守卫都收在这一层——历史上编辑弹窗与调试工作台各养了一条保存
-     路径和一份脏跟踪，口径一漂，同一次编辑在两侧会得出不同的「未保存」。 -->
+     路径和一份脏跟踪，口径一漂，同一次编辑在两侧会得出不同的「未保存」。
+     **只有一屏**：编辑与调试是同一次编辑（顶栏「调试选项」收的是这次运行要什么）。 -->
 <script setup>
-import { computed, defineAsyncComponent, inject, ref, watch } from "vue";
-import { Close } from "@element-plus/icons-vue";
+import { computed, inject, ref, watch } from "vue";
+import { Close, QuestionFilled } from "@element-plus/icons-vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { getDetail, saveSource, sourceExists } from "../api/sources";
 import { lastDebug } from "../api/rules";
 import { ensureTagMeta, splitSystemUser } from "../utils/tags";
 import { normalizeForSave } from "../utils/sourceSave";
 import { useDebugSession } from "../composables/useDebugSession";
+import { useJvmWarm } from "../composables/useJvmWarm";
 import { SOURCE_WORKSPACE_KEY } from "../composables/useSourceWorkspace";
+import DebugOptions from "./DebugOptions.vue";
+import GrammarList from "./GrammarList.vue";
 import SourceEditDialog from "./SourceEditDialog.vue";
 
-const DebugWorkbenchView = defineAsyncComponent(
-  () => import("../views/DebugWorkbenchView.vue"),
-);
 const workspace = inject(SOURCE_WORKSPACE_KEY);
 if (!workspace)
   throw new Error("SourceWorkspaceDrawer must be mounted under MainLayout");
-const { resetDebugState, loadEnvironment, result: debugResult, runId } = useDebugSession();
+const {
+  resetDebugState, loadEnvironment, setActiveSourceUrl,
+  result: debugResult, runId, running,
+} = useDebugSession();
 
 const state = workspace.state;
-const canDebug = workspace.canDebug;
 const saving = ref(false);
+const { warmEngine } = useJvmWarm();
 
-const editorVisible = computed(() => state.visible && state.mode === "edit");
-const debugVisible = computed(() => state.visible && state.mode === "debug");
 const sourceName = computed(
   () => state.source?.bookSourceName || (state.loading ? "加载中…" : "新建源"),
 );
@@ -34,22 +36,19 @@ const sourceUrl = computed(
   () => String(state.source?.bookSourceUrl || state.sourceUrl || ""),
 );
 
-function selectMode(mode) {
-  if (mode === "debug" && !canDebug.value) {
-    ElMessage.warning("请先填写并保存书源 URL，再进入调试");
-    return;
-  }
-  workspace.setMode(mode);
-}
+//: 这次运行的参数（通道 / 关键词 / 缓存策略）按源记：切源就把那一条的偏好取回来。
+//: 由壳统一喂入口地址——它知道草稿换成了哪个源（编辑页改地址也算）
+watch(sourceUrl, (url) => setActiveSourceUrl(url), { immediate: true });
 
 // 打开时复位调试会话、预热引擎环境、把详情拉进草稿。只在 visible 的
-// false→true 跳变上做：模式来回切不清会话——结果是否作数由
-// resultRevision 对 draftRevision 判（调试页里那条「规则已修改」提示）
+// false→true 跳变上做——关掉再打开算新的一次会话（结果是否作数由
+// resultRevision 对 draftRevision 判，规则页签里那条「规则已修改」提示）
 watch(
   () => state.visible,
   (visible, old) => {
     if (!visible || old) return;
     resetDebugState();
+    void warmEngine();
     void loadEnvironment();
     void ensureLoaded();
     void loadDebugMaterial();
@@ -69,11 +68,19 @@ watch(
 
 // 调试跑完 → 把材料留给编辑页。**在这一层做**：工作台只关心自己那一屏，
 // 而「这份材料之后要被编辑页的快验/AI 用」是工作区级的事（谁拥有状态谁负责写）。
-watch([debugResult, runId], ([r, id]) => {
-  if (!r || !id) return;
+// 两道闸都是 2026-10-30 实测补的：① 在跑时 `runId` 已切到新任务而 `debugResult` 还是
+// 上一轮的——拼出来的「新任务号 + 旧材料」会让证据栏拿新任务号去取还没写盘的明细，
+// 把空结果缓存钉死（右栏永远「还没有材料」）；② 中断/失败的运行不产生材料，
+// 上一份留着照常能用，不许被清成空。
+watch([debugResult, runId, running], ([r, id, busy]) => {
+  if (!r || busy) return;
+  if (r.error && !(r.steps || []).length) return;
+  // 本机引擎靠任务号认材料；连 App 走设备 WS、没有任务行（runId 恒空），结果本身就是材料
+  if (!id && String(r.source || "") !== "app") return;
   workspace.setDebugMaterial({
-    jobId: String(id),
+    jobId: String(id || ""),
     at: nowStamp(),
+    source: String(r.source || ""),
     pages: r.pages || [],
     steps: r.steps || [],
   });
@@ -218,15 +225,6 @@ async function save() {
         aria-label="关闭"
         @click="requestCloseGuarded"
       />
-      <el-radio-group
-        class="ws-mode"
-        size="small"
-        :model-value="state.mode"
-        @update:model-value="selectMode"
-      >
-        <el-radio-button value="edit">编辑</el-radio-button>
-        <el-radio-button value="debug" :disabled="!canDebug">调试</el-radio-button>
-      </el-radio-group>
       <div class="ws-identity">
         <b>{{ sourceName }}</b>
         <span v-if="sourceUrl" class="mono muted ws-url" :title="sourceUrl">{{
@@ -234,6 +232,21 @@ async function save() {
         }}</span>
       </div>
       <div class="ws-actions">
+        <!-- 规则语法速查：**参考件**，所以是中性色的问号图标，不是警告黄（黄色在这套界面里
+             已经指「有附注 / 疑点」）。它原来在编辑页自己占一行，放头部少一行 -->
+        <el-popover placement="bottom-end" :width="360" trigger="click">
+          <template #reference>
+            <el-button class="ws-help" :icon="QuestionFilled" text
+                       aria-label="规则语法速查" title="规则语法速查" />
+          </template>
+          <div class="ws-help-body"><GrammarList /></div>
+        </el-popover>
+        <el-popover placement="bottom-end" :width="300" trigger="click">
+          <template #reference>
+            <el-button size="small" plain>调试选项…</el-button>
+          </template>
+          <DebugOptions />
+        </el-popover>
         <el-tag v-if="workspace.dirty.value" size="small" type="warning"
           >有未保存修改</el-tag
         >
@@ -253,14 +266,7 @@ async function save() {
     </div>
 
     <div v-loading="state.loading" class="ws-body">
-      <SourceEditDialog v-if="editorVisible" />
-      <DebugWorkbenchView
-        v-if="debugVisible"
-        :initial-source="state.source"
-        :source-url="state.sourceUrl"
-        :initial-step="state.initialStep"
-        :initial-query="state.initialQuery"
-      />
+      <SourceEditDialog v-if="state.visible" />
     </div>
   </el-drawer>
 </template>
@@ -283,9 +289,6 @@ async function save() {
   background: var(--app-surface);
 }
 .ws-close {
-  flex: 0 0 auto;
-}
-.ws-mode {
   flex: 0 0 auto;
 }
 .ws-identity {
@@ -312,6 +315,14 @@ async function save() {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+.ws-help {
+  flex: 0 0 auto;
+}
+/* 弹出内容 teleport 到 body，样式只能写在非 scoped 块里（AGENTS #15） */
+.ws-help-body {
+  max-height: 62vh;
+  overflow-y: auto;
 }
 .ws-body {
   flex: 1 1 auto;

@@ -2,12 +2,26 @@
 """任务明细接口的稳定形状。"""
 
 import json
+import pathlib
+import shutil
+import tempfile
 import unittest
+from unittest import mock
 
 from backend.api.jobs import _job_detail, _job_row
+from backend.jobs import jvm_debug_job, run_events
 
 
 class JobDetailShapeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        """调试的步骤条是按**运行目录里的事件账本**现算的，而那个目录按任务号现算在
+        ``data_dir()`` 下：不打到临时盘，读的就是真库那份。"""
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="job_detail_"))
+        self.addCleanup(shutil.rmtree, str(self.tmp), ignore_errors=True)
+        patch = mock.patch.object(jvm_debug_job, "data_dir", lambda: self.tmp / "data")
+        patch.start()
+        self.addCleanup(patch.stop)
+
     @staticmethod
     def _job(result):
         return {
@@ -18,12 +32,33 @@ class JobDetailShapeTests(unittest.TestCase):
             "result_json": json.dumps(result, ensure_ascii=False),
         }
 
+    def _write_debug_events(self, job_id: str, *texts) -> None:
+        run_dir = jvm_debug_job.run_dir_of(job_id)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        with (run_dir / run_events.EVENTS_NAME).open("a", encoding="utf-8") as f:
+            for text in texts:
+                f.write(json.dumps({"kind": "debug", "t": 0.1, "text": text},
+                                   ensure_ascii=False) + "\n")
+
+    @staticmethod
+    def _debug_job(job_id: str, **over) -> dict:
+        return {
+            "id": job_id, "kind": "jvm_debug", "status": "running",
+            "payload": json.dumps({
+                "target": "search", "query": "斗破苍穹",
+                "key_override": False,
+                "source": {"bookSourceUrl": "https://www.52shuku.net/"},
+            }, ensure_ascii=False),
+            "result_json": "",
+            **over,
+        }
+
     def test_jvm_debug_detail_projects_persisted_run_input_only(self):
         job = {
             **self._job({}),
             "kind": "jvm_debug",
             "payload": json.dumps({
-                "target": "toc", "query": "++https://a.example/t", "cache": "only",
+                "target": "toc", "query": "++https://a.example/t",
                 "key_override": False,
                 "source": {"bookSourceUrl": "https://a.example"},
                 "cookie": "secret-cookie",
@@ -32,7 +67,9 @@ class JobDetailShapeTests(unittest.TestCase):
         detail = _job_detail(job)
         self.assertEqual(detail["debug_input"], {
             "available": True, "target": "toc",
-            "query": "++https://a.example/t", "cache": "only",
+            "query": "++https://a.example/t",
+            # 这次没走代理（payload 里没有 proxy）：明细据此不挂「系统代理」标签
+            "proxy": False,
         })
         self.assertNotIn("payload", detail)
         self.assertNotIn("cookie", detail)
@@ -43,7 +80,7 @@ class JobDetailShapeTests(unittest.TestCase):
             **self._job({}),
             "kind": "jvm_debug",
             "payload": json.dumps({
-                "target": "search", "query": "unused", "cache": "auto",
+                "target": "search", "query": "unused",
                 "key_override": True, "key": "++https://a.example/t",
             }, ensure_ascii=False),
         }
@@ -54,6 +91,29 @@ class JobDetailShapeTests(unittest.TestCase):
     def test_old_jvm_debug_job_reports_run_input_unavailable(self):
         detail = _job_detail({**self._job({}), "kind": "jvm_debug"})
         self.assertEqual(detail["debug_input"], {"available": False})
+
+    def test_jvm_debug_detail_projects_steps_and_raw_source_url(self):
+        """步骤条在**跑的时候就要有**（``result_json`` 还没写），所以它是拿运行目录里
+        的引擎原文现算的，且只投影四键——``values`` / ``matched_html`` 那些页面材料
+        不该每开一次详情就整包传一遍。"""
+        self._write_debug_events(
+            "j1",
+            "[00:00.020] ⇒开始搜索关键字:斗破苍穹",
+            "[00:10.163] ︽搜索页解析完成",
+            "[00:12.781] io.legado.app.exception.ContentEmptyException: 内容为空",
+        )
+        detail = _job_detail(self._debug_job("j1"))
+        self.assertEqual(detail["source_url_raw"], "https://www.52shuku.net/")
+        self.assertEqual(detail["steps"], [
+            {"name": "search", "verdict": "fail", "has_notes": False,
+             "reason": "io.legado.app.exception.ContentEmptyException: 内容为空"},
+        ])
+
+    def test_debug_steps_are_empty_without_a_run_dir(self):
+        """任务行比运行目录活得久（清场 / TTL）：没有目录就是空数组，不许把明细接口带崩。"""
+        detail = _job_detail(self._debug_job("gone"))
+        self.assertEqual(detail["steps"], [])
+        self.assertEqual(detail["source_url_raw"], "https://www.52shuku.net/")
 
     def test_check_result_is_reduced_to_summary(self):
         detail = _job_detail(self._job({

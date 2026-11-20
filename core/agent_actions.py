@@ -27,10 +27,10 @@ ACTIONS = (
     "autofill_propose",
 )
 
-#: 每个动作的**预算类**——每轮 Agent 循环的计数维度
-#: （``agent-evidence-budget`` 的协议位：字段从第一天就在，实现以后接）。
+#: 每个动作的**预算类**——每轮 Agent 循环的计数维度。
 #: free 不计数；evidence 消耗取证次数（打真实引擎 / 读证据）；
-#: model_call 发模型请求（花钱的动作只能由用户显式触发，见 ``/suggest-rule``）。
+#: model_call 发模型请求（花钱的动作只能由用户显式触发，见 ``/rules/agent-loop``
+#: 与 ``/rules/generate-source``）。
 #: ``rule_try`` 是 free 但**限次**（RULE_TRY_PER_TURN）：daemon 路径不发网络、
 #: 不调模型，可 Agent 自查用；拿它刷页面等于变相取证，超限要转 evidence。
 ACTION_BUDGET = {
@@ -64,7 +64,7 @@ def rule_try_budget(field_count: int) -> int:
     """
     return max(RULE_TRY_PER_TURN, int(field_count or 0) * RULE_TRY_PER_FIELD)
 
-#: 每轮模型调用的**下限**（agent-evidence-budget 的判据位：超限转用户动作）。
+#: 每轮模型调用的**下限**（超限转用户动作）。
 #: **口径是「一族一次」**：提议按取样类型分族（list / link / text / media），一族一次调用。
 #: 写死成 1 的后果是「点一次 AI 补全只有 text 那族被提议」——用户看到的是「点了没反应」。
 #:

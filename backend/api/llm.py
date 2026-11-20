@@ -11,11 +11,6 @@ from core import llm_store
 router = APIRouter()
 
 
-@router.get("/presets")
-def presets():
-    return llm_store.PRESETS
-
-
 @router.get("/status")
 def status():
     return llm_store.status()

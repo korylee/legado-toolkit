@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
 import json
 import time
-from typing import Any, Dict, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 
 from backend.deps import get_store
-from backend.jobs import runner
+from backend.jobs import run_events, runner
 from backend.schemas import JobCreate
-from core.store import ACTIVE_JOB_STATUSES, JOBS_TTL_DAYS
+from core.store import ACTIVE_JOB_STATUSES, JOBS_TTL_DAYS, TERMINAL_JOB_STATUSES
 
 router = APIRouter()
 
@@ -99,7 +99,7 @@ def _check_summary(parsed: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         changed_items = []
     dist = parsed.get("dist") if isinstance(parsed.get("dist"), dict) else {}
     checked = _num(parsed.get("checked"))
-    ok = _num(dist.get("ok"))
+    ok = _num(dist.get("ok") if isinstance(dist, dict) else None)
     return {
         "checked": parsed.get("checked", 0),
         #: 通过 / 未通过在这里算好：详情与列表读同一份。让前端各减一次，
@@ -202,6 +202,8 @@ def _job_row(job: Dict[str, Any]) -> Dict[str, Any]:
         "kind": job.get("kind", ""),
         "status": job.get("status", ""),
         "phase": job.get("phase", ""),
+        #: 进度数字的语义（`count` 等量计数 / `step` 流水线段 / '' 未标=按 count）
+        "progress_kind": job.get("progress_kind", ""),
         "progress": job.get("progress", 0),
         "total": job.get("total", 0),
         "retry_of": job.get("retry_of", ""),
@@ -215,22 +217,26 @@ def _job_row(job: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _debug_run_input(job: Dict[str, Any]) -> Dict[str, Any]:
-    """只投影刷新后摘要所需的调试条件，不回传完整 payload。"""
+def _job_payload(job: Dict[str, Any]) -> Dict[str, Any]:
+    """任务行的 payload（存的是字符串就解析；不是对象或解析不了给空字典，不抛）。"""
     payload = job.get("payload")
     if isinstance(payload, str):
         try:
             payload = json.loads(payload)
         except ValueError:
             payload = None
-    if not isinstance(payload, dict):
+    return payload if isinstance(payload, dict) else {}
+
+
+def _debug_run_input(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """只投影刷新后摘要所需的调试条件，不回传完整 payload。"""
+    if not payload:
         return {"available": False}
     target = payload.get("target")
     query = payload.get("query")
-    cache = payload.get("cache")
     key_override = payload.get("key_override")
-    if (not all(isinstance(value, str) for value in (target, query, cache))
-            or not isinstance(key_override, bool)):
+    if not (isinstance(target, str) and isinstance(query, str)
+            and isinstance(key_override, bool)):
         return {"available": False}
     if key_override:
         key = payload.get("key")
@@ -241,8 +247,63 @@ def _debug_run_input(job: Dict[str, Any]) -> Dict[str, Any]:
         "available": True,
         "target": _bounded_text(target, 80),
         "query": query[:1000],
-        "cache": _bounded_text(cache, 40),
+        #: 这一跑**实际走了代理**（payload 里那个，提交时就定了）。
+        #: 走了才挂标签；没走就不显示——「配了代理」不等于「这次用了」。
+        "proxy": bool(str(payload.get("proxy") or "").strip()),
     }
+
+
+def _debug_source_url_raw(payload: Dict[str, Any]) -> str:
+    """这次调试用的**导入原文** ``bookSourceUrl``（照发原文、不归一——AGENTS #5：
+    要归一是拿它当 key 去关联的调用点的事，明细里要先看清「这次跑的到底是哪份源」）。
+
+    从 payload 取而不是读 ``job["source_url_raw"]``：那一列是 ``Store`` 轻量行的
+    ``json_extract`` 别名（``_JOB_LIGHT_COLUMNS``），明细这条链走的是 ``get_job``
+    的整行，**没有那个键**——读它恒为空（AGENTS #12）。同一个 JSON 路径只在这里再走一次，
+    与 SQL 那侧同形。
+    """
+    source = payload.get("source")
+    if not isinstance(source, dict):
+        return ""
+    return str(source.get("bookSourceUrl") or "")
+
+
+def _debug_steps(job_id: str) -> List[Dict[str, Any]]:
+    """步骤条的数据：``[{name, verdict, has_notes, reason}]``。
+
+    **在跑与终态同一个算法**——不读 ``result_json``（在跑时它还没写），而是拿运行目录
+    ``events.jsonl`` 里 ``kind == "debug"`` 的引擎原文现算，判定仍是
+    ``core/app_debug.build_steps`` 那一份（AGENTS #25：观测只有一条读法，界面不自己取数）。
+    只投影这四键：``values`` / ``matched_html`` / ``structured`` 是上百 KB 的页面材料，
+    明细弹窗要它们得走材料接口，不该每开一次详情就整包传一遍。
+
+    目录或账本缺失给**空数组**：任务行比运行目录活得久（清场/TTL），那时步骤条空着，
+    而不是整个明细接口报错。
+    """
+    from backend.jobs.jvm_debug_job import run_dir_of
+    from core.app_debug import build_steps
+
+    try:
+        lines = (run_dir_of(job_id) / run_events.EVENTS_NAME).read_text(
+            encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    events: List[Dict[str, Any]] = []
+    for line in lines:
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            ev = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(ev, dict) and ev.get("kind") == "debug":
+            events.append(ev)
+    return [{"name": str(s.get("name") or ""),
+             "verdict": str(s.get("verdict") or ""),
+             "has_notes": bool(s.get("has_notes")),
+             "reason": str(s.get("reason") or "")}
+            for s in build_steps(events)]
 
 
 def _job_detail(job: Dict[str, Any], raw: bool = False) -> Dict[str, Any]:
@@ -275,6 +336,7 @@ def _job_detail(job: Dict[str, Any], raw: bool = False) -> Dict[str, Any]:
         "retry_of": job.get("retry_of", ""),
         "status": job.get("status", ""),
         "phase": job.get("phase", "queued"),
+        "progress_kind": job.get("progress_kind", ""),
         "progress": job.get("progress", 0),
         "total": job.get("total", 0),
         "expires_at": job.get("expires_at", ""),
@@ -288,7 +350,17 @@ def _job_detail(job: Dict[str, Any], raw: bool = False) -> Dict[str, Any]:
         "result": parsed if (summary is None or raw) else None,
     }
     if job.get("kind") == "jvm_debug":
-        detail["debug_input"] = _debug_run_input(job)
+        payload = _job_payload(job)
+        detail["debug_input"] = _debug_run_input(payload)
+        detail["source_url_raw"] = _debug_source_url_raw(payload)
+        detail["steps"] = _debug_steps(str(job.get("id") or ""))
+    if job.get("kind") == "generate_source":
+        # 四段的**名字与顺序**：界面要画「第几段 / 共几段」并给每段配上名字。
+        # 段名只在后端 `generate_source_job.STAGES` 定义一次，前端不抄第二份
+        # （抄一份的后果不是报错，是加段时两边不同步）。
+        from backend.jobs.generate_source_job import STAGES
+
+        detail["stages"] = [s[0] for s in STAGES]
     if job.get("kind") == "jvm_run" and isinstance(parsed, dict):
         detail["skipped_rule_incomplete"] = int(parsed.get("skipped_rule_incomplete") or 0)
         detail.update(_chunk_detail_reports(parsed))
@@ -317,9 +389,7 @@ async def create_job(body: JobCreate):
 #: 「进行中」直接复用 store 的常量——它与列表默认窗口的 OR 分支必须是同一组值。
 _STATUS_SCOPES = {
     "active": ACTIVE_JOB_STATUSES,
-    "done": ("done",),
-    "failed": ("failed",),
-    "cancelled": ("cancelled",),
+    **{status: (status,) for status in TERMINAL_JOB_STATUSES},
 }
 
 #: 任务列表一次最多给多少条。**不暴露成查询参数**：列表要带结论摘要（服务端要解

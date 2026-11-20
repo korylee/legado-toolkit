@@ -146,6 +146,17 @@ class ShadowSourceVerification {
 
         lastMode.set(MODE_BROWSER)
         lastNote.set("")
+        // **过完验证要把浏览器的 cookie 收进 `CookieStore`**——与 `ShadowBackstageWebView`
+        // 渲染后那一步同一个动作（`SourceCookies.injectFromProfile`），理由也相同：
+        // Chromium 在**独立进程**里，它的 cookie jar 与引擎发请求用的 OkHttp jar 是两份
+        // （App 里 WebView 与 OkHttp 同进程、共用 `CookieStore`；我们这里靠人搬）。
+        // 不搬的话：这里刚过完的验证（如 `clearance`）只存在于浏览器，紧接着
+        // `loginCheckJs` 里的 `java.connect(url)` 走 OkHttp 仍是匿名的，
+        // 重取回来还是验证页。
+        // 取 cookie 用**落地地址**（验证常跳到另一台主机），存的键仍按上游用源 URL。
+        val inj = SourceCookies.injectFromProfile(
+            session, source?.getKey().orEmpty(), rendered.url.ifEmpty { url })
+        if (inj.len > 0) lastNote.set("过验证后注入 cookie ${inj.len} 字符")
         // App 的 `refetchAfterSuccess` 是"过验证后拿页面再请求一次"；我们手里就是渲染出来的
         // 那一页，直接交回去（`JsExtensions.startBrowserAwait` 要的正是 body）
         return rendered.url.ifEmpty { url } to rendered.body

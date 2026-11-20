@@ -9,14 +9,13 @@
 //   starting 已拿到许可，工作已交给引擎线程
 // 引擎里跑规则那一段**没有相位码**：到点接一句「引擎执行中」，照实转圈。
 // **不编进度、不做 ETA**——那一段的耗时只由引擎自己知道。
-//
-// 调试侧现在还能看到**正在跑哪一步**（引擎逐条 flush 的事件进了事件账本，见
-// `useDebugSession.liveEvents`），那是另一条线，不混进这一行状态词。
+// 想看这一轮的具体事件（正在跑哪一步）去壳顶 alert 的「明细」打开任务明细弹窗，不混进这一行状态词。
 
-//: 相位码 → 状态词。空码（不在途）不取词。
+//: 相位码 → 状态词：唯一词表在 statusCatalog。
+import { JOB_PHASE_TEXT } from "./statusCatalog.js";
 export const PHASE_LABELS = {
-  queued: "等待引擎空闲",
-  starting: "正在拉起引擎",
+  queued: JOB_PHASE_TEXT.queued,
+  starting: JOB_PHASE_TEXT.starting,
 };
 
 //: 引擎空闲之后那一段的说法。**它不在相位码里**：引擎里跑规则那一段，后端的观测口

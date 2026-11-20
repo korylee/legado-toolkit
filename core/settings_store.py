@@ -63,6 +63,10 @@ PROBE_DEPTH_CHOICES = (DEPTH_SEARCH, DEPTH_TOC, DEPTH_CONTENT)
 #: 回放的（1/2/3/4），这根是 App 真引擎跑到哪一段——两者编号独立，不要互相换算。
 #: 取值与 ``appservice`` 的 ``ValidateService.DEPTH_*`` 一一对应。
 JVM_DEPTHS = ("search", "toc", "content")
+#: 代理策略的两档：``auto`` = 代理可用且源需要才走；``off`` = 一律不走。
+#: 这是**用户选的策略**，不是「运行时发现不通就改主意」——走没走由它决定，
+#: 所以「这一次为什么没走代理」永远说得清。
+PROXY_MODES = ("auto", "off")
 
 #: 全局设置的**唯一权威来源**。前端不硬编码默认值——``GET /api/settings`` 把这份
 #: 原样下发（含 defaults），「恢复默认」直接用后端给的值，避免两处各存一份漂移
@@ -79,6 +83,8 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
         #: 上游还支持 socks4/5，但我们自己那条抓取链（`core/fetch.py`）只支持 http——
         #: 一个值两处用，就按两处都能用的那个来（socks 值在这儿等于给 App 用、给我们炸）。
         "proxy": "",
+        #: 见 ``PROXY_MODES``：``auto`` = 代理可用且源需要才走；``off`` = 一律不走
+        "proxy_mode": "auto",
     },
     #: **批量校验与调试的默认参数**，不是用户设置：`JvmSettingsPatch` 只收环境键
     #: （app_repo / android_sdk_dir / daemon_port），下面这些设置页没有控件——它们存在的
@@ -292,6 +298,10 @@ def _migrate_legacy(data: Dict[str, Any]) -> None:
 #: 默认值一律从 DEFAULTS 取，不在这里写第二遍字面量。
 _SPECS: Dict[tuple, Any] = {
     ("network", "proxy"): _to_app_proxy,
+    #: 代理策略只认 auto / off，其余一律回落默认（与 `jvm.depth` 同一写法）
+    ("network", "proxy_mode"): lambda v: (str(v).strip().lower()
+                                          if str(v).strip().lower() in PROXY_MODES
+                                          else DEFAULTS["network"]["proxy_mode"]),
     ("jvm", "app_repo"): _to_path,
     ("jvm", "android_sdk_dir"): _to_path,
     ("jvm", "keyword"): lambda v: (str(v).strip() or DEFAULTS["jvm"]["keyword"]),

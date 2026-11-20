@@ -64,6 +64,12 @@ export function debugResult(jobId, fetchDetail) {
         error: String((detail && detail.error) || body.error || ""),
       };
       remember(id, Promise.resolve(out));
+      // **「还没有结果」不许当「结果是空的」缓存住**（AGENTS #12）：调试刚提交时
+      // 材料行的任务号已经切到新任务，而明细里还没有 result——空形状一旦钉进 LRU，
+      // 跑完后再没人重取（键没变），右栏永远停在「还没有材料」（2026-10-30 实测）。
+      if (!out.steps.length && !out.pages.length && !out.source && !out.error) {
+        CACHE.delete(id);
+      }
       return out;
     })
     .catch((e) => {

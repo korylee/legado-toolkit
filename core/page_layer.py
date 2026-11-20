@@ -104,9 +104,8 @@ VERDICT_NEEDS_RENDER = "needs_render"
 VERDICT_BLOCKED = "blocked"
 VERDICT_UNKNOWN = "unknown"
 
-#: 目标**只在运行时/接口里**的那几层（原文里没有它）。L1 = 原文里就有；
-#: L2 = 容器在但空（内容由渲染补进去）；L3 = 加密负载；L4 = 接口取数。
-_TARGET_OUTSIDE_SOURCE_LAYERS = ("L2", "L3", "L4")
+#: L3 只表示发现加密或混淆痕迹，不足以判断目标是否在材料里。
+_TARGET_OUTSIDE_SOURCE_LAYERS = ("L2", "L4")
 
 
 def material_verdict(page_layer: Any, material_kind: str = "") -> str:
@@ -118,9 +117,8 @@ def material_verdict(page_layer: Any, material_kind: str = "") -> str:
       - ``blocked``       这份材料不是站点本身（拦截页 / 浏览器错误页）→ 别用它配规则；
       - ``unknown``       判不出来 → 照跑（同 `unfaithful_reason` 的「说不清就照跑」）。
 
-    **两个条件缺一不可**：层的结论（原文里没有目标）+ 材料还没渲染。少了第二个，
-    就会在渲染后的 DOM 上说「这里没有目标」——那段负载的证据写在 `<script>` 里，
-    渲染不会让它消失。
+    未渲染的 L3 只说明存在加密或混淆痕迹，不能断言目标在不在材料里。
+    渲染后的 DOM 则不再由原文的层结论判断。
     """
     from core.material import is_post_render
 
@@ -134,6 +132,14 @@ def material_verdict(page_layer: Any, material_kind: str = "") -> str:
         return VERDICT_READABLE
     if str(page_layer.get("layer") or "").upper() in _TARGET_OUTSIDE_SOURCE_LAYERS:
         return VERDICT_NEEDS_RENDER
+    if str(page_layer.get("layer") or "").upper() == "L3":
+        # L3 = 发现加密/混淆痕迹，本身不能断言目标在不在材料里（渲染后层仍是 L3）。
+        # 但**已有「目标不在这份材料」的事实**（`has_wanted is False`，例如正文容器是
+        # 空占位、一张真图都没有）时，就该先渲染再读——否则加密页永远不升级渲染，
+        # 模型只能对着空容器猜。
+        if page_layer.get("has_wanted") is False:
+            return VERDICT_NEEDS_RENDER
+        return VERDICT_UNKNOWN
     if str(page_layer.get("layer") or ""):
         return VERDICT_READABLE
     return VERDICT_UNKNOWN

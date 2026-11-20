@@ -22,21 +22,8 @@ import { getSettings } from "../api/settings";
 import { nextCompareState } from "../utils/debugCompare";
 import { readDebugPreferences, writeDebugPreferences } from "../utils/debugPreferences";
 
-// 目标与缓存档：UI 配置的唯一一份（弹框与工作台页共用）。hint 只回答「这格
-// 填什么」；详情/目录/正文留空会退回搜索入口，placeholder 写「可留空」就够
-export const DEBUG_TARGETS = [
-  { value: "search", label: "搜索", hint: "关键词，如 我的" },
-  { value: "explore", label: "发现", hint: "留空则用配置里的 exploreUrl" },
-  { value: "info", label: "详情", hint: "详情页 URL，可留空" },
-  { value: "toc", label: "目录", hint: "目录页 URL，可留空" },
-  { value: "content", label: "正文", hint: "正文页 URL，可留空" },
-];
-// 三个值对应 core.fetch 的 CACHE_*，后端按同一份枚举校验
-export const DEBUG_CACHE_MODES = [
-  { value: "auto", label: "用缓存" },
-  { value: "only", label: "只读缓存" },
-  { value: "refresh", label: "忽略缓存" },
-];
+// 缓存档：UI 配置的唯一一份（顶栏「调试选项」用）。三个值对应 core.fetch 的
+// CACHE_*，后端按同一份枚举校验
 // 「从此步重跑」的步骤名 → 调试目标。bookUrl 与「详情」是同一步的两个名字
 // （步骤名是后端 verify 链的词表，target 是调试入口的词表）。search 不在表里：
 // 搜索段重跑就是整链入口，调用方直接走常规启动。key 的拼装在后端
@@ -96,7 +83,7 @@ let waitStartedAt = 0;
 const lastRunAt = ref(null);
 const lastRunMs = ref(0);
 
-const { watchJob, frameOf, removeJob, jobById } = useJobs();
+const { watchJob, frameOf, removeJob, jobById, retainJob } = useJobs();
 
 function errorMessage(e) {
   if (e && e.message) return String(e.message);
@@ -184,16 +171,6 @@ async function resumeRunning() {
   }
 }
 
-//: 当前这次调试**正在产生**的过程事件（引擎逐条 flush 的那份，已经被搬进事件账本）。
-//: 与结果里的 `events` 同源同形（`{t, text}`），区别只是"现在就能看"——这正是
-//: 同步长轮询时代缺的那个产物：等待期不再是空等待。
-const liveEvents = computed(() => {
-  const frame = frameOf(runId.value);
-  return ((frame && frame.events) || [])
-    .filter((ev) => ev.kind === "debug")
-    .map((ev) => ({ ts: ev.t, text: ev.text }));
-});
-
 function beginWait() {
   running.value = true;
   elapsedMs.value = 0;
@@ -219,9 +196,9 @@ function endWait() {
 //: 调试通道：**默认本机引擎**（App 的源码跑在本机，不填 IP、不推送）。连 App 那条
 //: 留着——登录态、网络出口、WebView 都在手机上，那是它不可替代的地方
 const channel = ref("jvm");
-const target = ref("search");
+//: 关键词只在「跑整链」时有意义（那个入口固定从搜索起跑）。**没有「目标」这个状态**：
+//: 单步走 `STEP_TARGETS` 那一步的名字，用户不用选，也就漂不了（AGENTS #13）
 const query = ref("");
-const cacheMode = ref("auto");
 
 const activeSourceUrl = ref("");
 
@@ -229,19 +206,15 @@ function setActiveSourceUrl(url) {
   activeSourceUrl.value = String(url || "");
   const prefs = readDebugPreferences(activeSourceUrl.value);
   if (!prefs) return;
-  if (prefs.target) target.value = prefs.target;
   if (prefs.query !== undefined) query.value = prefs.query;
   if (prefs.channel) channel.value = prefs.channel;
-  if (prefs.cacheMode) cacheMode.value = prefs.cacheMode;
 }
 
-watch([target, query, channel, cacheMode], () => {
+watch([query, channel], () => {
   if (!activeSourceUrl.value) return;
   writeDebugPreferences(activeSourceUrl.value, {
-    target: target.value,
     query: query.value,
     channel: channel.value,
-    cacheMode: cacheMode.value,
   });
 });
 
@@ -413,7 +386,7 @@ function storeResult(value, revision = null) {
 
 function setResult(value, revision = null) {
   // 生成链路塞进来的首屏证据对应刚 commit 的那版草稿：不显式给 revision 会拿
-  // 到上一次运行的旧版次，调试页立刻误报「规则已修改」
+  // 到上一次运行的旧版次，规则页签立刻误报「规则已修改」
   return storeResult(value, revision);
 }
 
@@ -447,9 +420,12 @@ function resetDebugState() {
   // 主页徽标数着 1、任务抽屉又看不见（那边的列表 exclude 了 jvm_debug）、下次
   // 打开还会被 resumeRunning 重挂。
   runGeneration += 1;
-  if (runPending && runId.value) {
+  const detached = String(runId.value || "");
+  if (runPending && detached) {
     if (cancelPending) cancelPending();
-    removeJob(runId.value);
+    // 弹窗关掉不等于任务结束：继续用一条后台流刷新任务行，让主页状态条还能看到
+    // 「当前是什么任务、什么状态」；到终态自己收流（active 也会被 upsert 摘掉）。
+    retainJob(detached);
   }
   clearResult();
   clearPreflight();
@@ -462,7 +438,7 @@ function resetDebugState() {
  *
  * @param {Object}   p
  * @param {Object}   p.source      源对象（bookSourceUrl 必须是导入原文）
- * @param {string}   p.target      调试目标（DEBUG_TARGETS / STEP_TARGETS 的取值）
+ * @param {string}   p.target      调试目标（`STEP_TARGETS` 的取值）
  * @param {string}   p.query       用户输入（关键词或 URL 原文；key 由后端 core.debug_keys 拼装）
  * @param {Function} [p.confirmPush] 连 App 且要推送时的确认回调（返回是否同意）；
  *                                 不给就视为拒绝——推送必须过用户
@@ -474,7 +450,6 @@ async function executeRun({ source: runSource, target: runTarget, query: runQuer
   // 不应把「预检的是 A、实际跑的是 B」拼成一条结论。
   const runChannel = channel.value;
   const runHost = String(host.value || "").trim();
-  const runCacheMode = cacheMode.value;
   activeResultRevision = draftRevision;
   const runSourceSnapshot = runSource && typeof runSource === "object"
     ? JSON.parse(JSON.stringify(runSource))
@@ -493,7 +468,8 @@ async function executeRun({ source: runSource, target: runTarget, query: runQuer
   try {
     if (runChannel === "jvm") {
       const submitted = await jvmDebug({ source: runSourceSnapshot, target: runTarget,
-        query: runQuery, cache: runCacheMode, signal: abort?.signal });
+        query: runQuery,
+        signal: abort?.signal });
       const jobId = (submitted && submitted.job_id) || "";
       if (!jobId) {
         return storeIfCurrent({ error: "调试任务没有拿到任务号，请重试" });
@@ -514,7 +490,7 @@ async function executeRun({ source: runSource, target: runTarget, query: runQuer
     }
     const r = await appDebug({ source: runSourceSnapshot, target: runTarget,
       query: runQuery, host: runHost, port: 0, push: needPush,
-      cache: runCacheMode, signal: abort?.signal });
+      signal: abort?.signal });
     const stored = storeIfCurrent(r);
     if (stored && !stored.error) {
       preflightState.value = { state: "ready", error: "", detail: "" };
@@ -578,14 +554,11 @@ export function useDebugSession() {
     elapsedMs,
     runId,
     runStatus,
-    liveEvents,
     lastRunAt,
     lastRunMs,
     budget,
     channel,
-    target,
     query,
-    cacheMode,
     host,
     env,
     envLoading,

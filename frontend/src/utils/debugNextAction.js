@@ -1,34 +1,36 @@
 // 调试结果的下一步动作：把 verdict 与当前通道收敛成一个用户可执行动作。
 // 这里只决定动作，不重算规则结论；动态层的真机出口仍由 debugOutlets 负责。
 import { debugOutletFor } from "./debugOutlets.js";
+import { STEP_LABELS } from "./steps.js";
 
-const ACTIONS = {
-  fail: { kind: "workbench", label: "查看诊断" },
-  unknown: { kind: "workbench", label: "打开调试工作台" },
-};
+/** 当前步骤名（搜索 / 详情 / 目录 / 正文）：动作名不点对象，没人知道要跑的是哪一步。 */
+function stepWord(step) {
+  return STEP_LABELS[String((step || {}).name || "")] || "";
+}
+
+/** 「去看该步已有的证据」：只有一个去处（规则页签里那一步的右栏），所以只有一个动作 */
+function lookAction(word) {
+  return { kind: "workbench", label: word ? `看${word}的结果` : "看结果" };
+}
 
 /**
- * @param {Object} step
+ * @param {Object} step 结果体里的一步（`name` 决定动作名里的对象）
  * @param {string} channel jvm / app
  * @param {string} layer L1-L5 / ""
  * @param {boolean} stale 规则变更后结论是否过期
- * @param {boolean} inWorkbench 当前是否已经在调试工作台
  * @returns {{kind: string, label: string} | null}
  */
-export function nextDebugAction(step, {
-  channel = "", layer = "", stale = false, inWorkbench = false,
-} = {}) {
+export function nextDebugAction(step, { channel = "", layer = "", stale = false } = {}) {
   if (!step) return null;
-  if (stale) return { kind: "rerun", label: "重新调试本步" };
+  const word = stepWord(step);
+  if (stale) return { kind: "rerun", label: word ? `调试${word}` : "调试" };
   const verdict = step.verdict || (step.ok === false ? "fail" : "");
-  if (verdict === "pass") return step.has_notes
-    ? { kind: "workbench", label: "查看疑点" }
-    : null;
+  if (verdict === "pass") return step.has_notes ? lookAction(word) : null;
   if (verdict === "unknown") {
-    return debugOutletFor({ channel, verdict, layer })
-      || (inWorkbench ? { kind: "diagnosis", label: "查看诊断" } : ACTIONS.unknown);
+    return debugOutletFor({ channel, verdict, layer }) || lookAction(word);
   }
-  return ACTIONS[verdict] || null;
+  if (verdict === "fail") return lookAction(word);
+  return null;
 }
 
 export function firstNextDebugAction(steps, options = {}) {

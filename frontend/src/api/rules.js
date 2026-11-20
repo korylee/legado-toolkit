@@ -62,13 +62,17 @@ export const jvmDebug = ({
   timeout = null,
   cookie = "",
   cache = "auto",
+  replay = "",
   signal = null,
 }) =>
   api.post(
     "/rules/jvm-debug",
-    timeout == null
-      ? { source, target, query, cookie, cache }
-      : { source, target, query, timeout, cookie, cache },
+    {
+      source, target, query, cookie, cache,
+      ...(timeout == null ? {} : { timeout }),
+      // 回放：给产物名字就不拉引擎（见 `core.jvm_debug.replay_launcher`）
+      ...(replay ? { replay } : {}),
+    },
     signal ? { signal } : {},
   );
 
@@ -111,7 +115,7 @@ export const agentLoop = (body) =>
   api.post("/rules/agent-loop", body);
 
 // **一键生成源**：给一个带关键词的搜索页地址，四段（搜索 → 详情 → 目录 → 正文）
-// 逐步 AI 补全、每段落规则后重调验收，任一段不过就停在那里。
+// 逐步 AI 补全、每段落规则后重跑验收，任一段不过就停在那里。
 // 返回 {job_id}：四段串起来几十秒到几分钟，过程走那条观测流（事件里带 `stage`：
 // stage_started / stage_ai_started / stage_rules_applied / stage_verified /
 // stage_failed / stage_retry / generate_done），终态在 getJobDetail 的 result

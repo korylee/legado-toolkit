@@ -55,27 +55,17 @@ def _jvm_content_note(ok: Any, length: Any) -> str:
     return short_content_note(length)
 
 
-@router.get("", response_model=SourcePage)
-def list_sources(
-    type: Optional[int] = Query(None, description="0小说 1听书 2漫画 3下载"),
-    health: str = Query("", description="ok/dead/auth/gfw/pending/none"),
-    group: str = "",
-    tag: str = "",
-    q: str = "",
-    only_enabled: bool = False,
-    include_deleted: bool = False,
-    limit: int = Query(50, ge=1, le=500),
-    offset: int = Query(0, ge=0),
-    order: str = Query("id", description="id/name/verified/checked_at，前缀 - 表示倒序"),
-    st=Depends(get_store),
-):
-    # 服务端筛选 + 排序 + 分页：不要把 3700 行全量传给浏览器
-    total = st.count_query(source_type=type, group=group, health=health, q=q,
-                           only_enabled=only_enabled, include_deleted=include_deleted,
-                           user_tag=tag)
-    items = st.query(source_type=type, group=group, health=health, q=q,
-                     only_enabled=only_enabled, limit=limit, offset=offset, order=order,
-                     include_deleted=include_deleted, user_tag=tag)
+def _attach_jvm_fields(items: list[dict], st) -> None:
+    """给列表每行贴最近一批本机引擎结论（`jvm_*` / `check_error`），**原地修改**。
+
+    两条来源都保留：`checks.engine` 说这一行健康/星级是谁判的，这里的 `jvm_*` 是逐段
+    明细。超时归因优先取 meta 的 jvm_check（字段最全），没有再退回 checks 那一行——
+    529 条超时结论只落在 checks 里（实测 2026-09-20），只取前者界面上连「哪一段超时、
+    哪一边断的」都显示不出来（AGENTS #4）。
+
+    整个回填是**装饰性**的：任何异常都只留痕、不让 `GET /api/sources` 整页失败——
+    这些字段挂了，用户丢的是几列附注，不是书源列表本身。
+    """
     # 来源阶梯（S2）：给每行附上最近一批本机引擎结论（无则缺省）。
     # **`checks` 那边现在也由本机引擎写**（B1，2026-09-20）——两条路都留着出处：
     # `checks.engine` 说这一行的健康/星级是谁判的，这里的 `jvm_*` 是逐段明细。
@@ -120,6 +110,30 @@ def list_sources(
         import traceback
         traceback.print_exc()
         print(f"[list_sources] JVM 结论回填失败: {exc!r}", flush=True)
+
+
+@router.get("", response_model=SourcePage)
+def list_sources(
+    type: Optional[int] = Query(None, description="0小说 1听书 2漫画 3下载"),
+    health: str = Query("", description="ok/dead/auth/gfw/pending/none"),
+    group: str = "",
+    tag: str = "",
+    q: str = "",
+    only_enabled: bool = False,
+    include_deleted: bool = False,
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    order: str = Query("id", description="id/name/verified/checked_at，前缀 - 表示倒序"),
+    st=Depends(get_store),
+):
+    # 服务端筛选 + 排序 + 分页：不要把 3700 行全量传给浏览器
+    total = st.count_query(source_type=type, group=group, health=health, q=q,
+                           only_enabled=only_enabled, include_deleted=include_deleted,
+                           user_tag=tag)
+    items = st.query(source_type=type, group=group, health=health, q=q,
+                     only_enabled=only_enabled, limit=limit, offset=offset, order=order,
+                     include_deleted=include_deleted, user_tag=tag)
+    _attach_jvm_fields(items, st)
     return {"total": total, "items": items}
 
 

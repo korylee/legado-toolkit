@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
+
+from core.llm_store import DEFAULT_TIMEOUT
 
 
 class SourceOut(BaseModel):
@@ -152,6 +154,25 @@ class JvmRunRequest(BaseModel):
     params: Dict[str, Any] = Field(default_factory=dict)
 
 
+class GenerateSourceRequest(BaseModel):
+    """一键生成源：给一个搜索页地址，四段逐步补全与验收。
+
+    与 `JvmDebugRequest` 的区别是**只给地址与关键词**：源从空壳开始长出来，
+    而那条路要求先有一份源。`bookSourceUrl` 由地址的域名推（源的身份 = 站点根）。
+    """
+
+    #: 搜索页完整地址（带 query，如 `https://站/statics/search.aspx?key=绍宋`）
+    url: str
+    #: 关键词。留空时从 `url` 的 query 里取（判据在 `core.fetch.extract_keyword`）
+    keyword: str = ""
+    #: 站点根（`bookSourceUrl`）。留空按 `url` 的 scheme+netloc 推
+    site_url: str = ""
+    book_source_name: str = ""
+    #: 0=文本 1=听书 2=漫画 3=文件
+    book_source_type: int = 0
+    timeout: int = 120
+
+
 class JvmDebugRequest(BaseModel):
     """在本机引擎里跑一次调试（S5-A4）：不填 IP、不推送，直接出分段结果。
 
@@ -167,6 +188,10 @@ class JvmDebugRequest(BaseModel):
     target: str = "search"
     query: str = ""
     key: str = ""
+    #: 强制渲染形态（本机渲染）：仍是 jvm 通道，只是给 key 拼上 ``,{"webView":true}``
+    #: （`core.debug_keys.render_key`）。此时 ``query`` 必须是那一步的 URL 原文；
+    #: 与 ``key`` 互斥（两者都给要 400，不能静默二选一）
+    render: bool = False
     #: 这次调试的墙钟预算（秒）。**不给就按段取**：指定了具体步骤吃
     #: ``debug.stage_timeout[那一段]``，跑整链吃 ``debug.chain_timeout``（默认值只在
     #: `core/settings_store`，前端不再写死 60——它曾与桥的渲染上限同为 60 而互相
@@ -175,9 +200,6 @@ class JvmDebugRequest(BaseModel):
     #: 手工注入的一条 cookie（可选）。不给就按源 URL 从浏览器 profile 读——
     #: 登录墙的源要先在同一个 profile 里登录一次（`scripts/jvm_login.py`）
     cookie: str = ""
-    #: 页面缓存策略，只管**我们补抓的那几页**（A4 还没从 JVM 取回真实 HTML）；
-    #: 取值校验在路由里做（不合法要 400，不能静默退回默认）
-    cache: str = "auto"
 
 
 class AppDebugRequest(BaseModel):
@@ -200,10 +222,6 @@ class AppDebugRequest(BaseModel):
     #: 调试前先把源推送到 App。**会改动用户 App 里的书源数据**（新增或覆盖），
     #: 所以必须由用户显式触发，不要在流程里默认打开
     push: bool = False
-    #: 页面缓存策略（``core.fetch`` 的 ``CACHE_*``）。只管**我们补抓的那几页**：
-    #: auto 命中就用 / only 一页都不补抓 / refresh 忽略缓存重抓。
-    #: 取值校验在路由里做（不合法要 400，不能静默退回默认）
-    cache: str = "auto"
 
 
 class AppHostRequest(BaseModel):
@@ -227,41 +245,6 @@ class CandidatesRequest(BaseModel):
     limit: int = 6
 
 
-class SuggestRuleRequest(BaseModel):
-    """让 AI 给某一步提几条候选规则。
-
-    提示词拼装用的 ``step_label`` / ``want_label`` / ``field`` 由前端给——步骤与
-    字段的对应关系只在 `frontend/src/utils/ruleCandidates.js` 定义，这里不抄第二份。
-    """
-
-    html: str = ""
-    step: str = ""
-    rule: str = ""
-    step_label: str = ""
-    want_label: str = ""
-    field: str = ""
-    #: DOM 大纲的**起点**（Legado 规则的首段，如 `class.book-list`）。
-    #: 从命中容器起而不是从 `<html>` 起：深于 6 层的容器在大纲里根本到不了，
-    #: 而提示词又要求「class 必须真实存在于大纲里」。缺省时退回整篇
-    focus: str = ""
-    source_type: int = 0
-    #: 第 1 层算出的候选规则：**先让程序拿它们挑一遍**（免费），挑不出来才问模型。
-    #: 每条都是 `core.candidates` 的产物（带 `rule` / `samples` / `count`），
-    #: 免费那趟拿它自己报的样本与 App 实测值比对——**不在这里重跑规则**。
-    candidates: List[Dict[str, Any]] = []
-    #: 这一步要什么（`link` / `media` / `text` / `list`）：决定「页面上像 App 实测值的
-    #: 那些值」从哪一族里取（`core.candidates.sample_values`）
-    kind: str = ""
-    #: App 实测取到的值样本：既是给模型的锚点，也是「程序先挑」用来比对的基准
-    app_values: List[str] = []
-    #: 只跑免费的那一趟（本地挑选 + 登录墙判断），**一个模型请求都不发**
-    dry_run: bool = False
-    #: 源有没有声明 cookie jar——登录墙判定要用（「200 + 登录词」那一档以它为前提）
-    enabled_cookie_jar: bool = False
-    #: 当前规则的本地回放结论（前端算好的一句话，进提示词当「现在的表现」）
-    replay_note: str = ""
-    #: 前端诊断（第 0 层）那几行文字，直接透传给模型
-    diagnosis: List[str] = []
 
 
 class CandidateVerifyRequest(BaseModel):
@@ -276,43 +259,28 @@ class CandidateVerifyRequest(BaseModel):
     target: str = "search"
     query: str = ""
     timeout: Optional[int] = None
-    cookie: str = ""
-    cache: str = "auto"
 
 
 class LLMProfileIn(BaseModel):
+    """一套模型配置：与 ``core.llm_store`` 的五个字段一一对应。
+
+    ``base_url`` / ``model`` 必填——没有协议无关的默认地址，猜出来只会发错地方。
+    """
+
     id: str = ""
-    name: str = ""
-    provider: str = "openai-compatible"
-    adapter: str = "openai-compatible"
-    base_url: str = ""
+    protocol: Literal["openai", "responses", "anthropic"] = "openai"
+    base_url: str = Field(min_length=1)
     api_key: str = ""
-    api_key_env: str = ""
-    model: str = ""
-    temperature: float = 0.2
-    timeout: float = 90
-    max_tokens: int = 0
-    extra_headers: Dict[str, Any] = Field(default_factory=dict)
-    extra_body: Dict[str, Any] = Field(default_factory=dict)
-    enabled: bool = True
-    sort_order: int = 0
+    model: str = Field(min_length=1)
+    timeout: float = DEFAULT_TIMEOUT
 
 
 class LLMProfilePatch(BaseModel):
-    name: Optional[str] = None
-    provider: Optional[str] = None
-    adapter: Optional[str] = None
-    base_url: Optional[str] = None
+    protocol: Optional[Literal["openai", "responses", "anthropic"]] = None
+    base_url: Optional[str] = Field(default=None, min_length=1)
     api_key: Optional[str] = None
-    api_key_env: Optional[str] = None
-    model: Optional[str] = None
-    temperature: Optional[float] = None
+    model: Optional[str] = Field(default=None, min_length=1)
     timeout: Optional[float] = None
-    max_tokens: Optional[int] = None
-    extra_headers: Optional[Dict[str, Any]] = None
-    extra_body: Optional[Dict[str, Any]] = None
-    enabled: Optional[bool] = None
-    sort_order: Optional[int] = None
 
 
 
@@ -343,6 +311,9 @@ class NetworkSettingsPatch(BaseModel):
     """
 
     proxy: Optional[str] = None
+    #: 代理策略：``auto`` = 代理可用且源需要才走；``off`` = 一律不走。
+    #: 收敛（只认这两个值、其余回落 ``auto``）交给 ``settings_store.coerce``
+    proxy_mode: Optional[str] = None
 
 
 class DebugSettingsPatch(BaseModel):
@@ -448,6 +419,10 @@ class AgentPlanRequest(BaseModel):
     capabilities: Dict[str, bool] = Field(default_factory=dict)
     runtime: Dict[str, Any] = Field(default_factory=dict)
     network: List[Dict[str, Any]] = Field(default_factory=list)
+    #: 这一步的页面撞过本机未覆盖的 WebView 能力（`webviewUnsupportedForStep` 的结论）。
+    #: **必须在这里声明**：少了它，前端带上来的这条事实会被模型忽略，判据永远走不到
+    #: 「换通道取证」那一档（服务端静默丢事实）
+    webview_unsupported: bool = False
     model_available: bool = False
 
 
@@ -462,11 +437,16 @@ class AutofillRunRequest(BaseModel):
     step: str = "bookUrl"
     #: AI 段开关：false 只出免费段（不发模型请求），true 才进 Agent 循环。
     #: **默认 false**：花钱动作必须由调用方显式传 true（用户点击触发，与
-    #: `/suggest-rule` 的边界一致）——省略 = 不花钱，不许「忘传就花钱」。
+    #: `/app-push` 那条花钱的边界一致）——省略 = 不花钱，不许「忘传就花钱」。
     use_ai: bool = False
     #: 只提议这些字段（FILL_SPECS 的蛇形键，如 ``["author"]``）。空 = 整组。
     #: 单字段「AI 重议」用：一颗按钮只影响一个字段的行。
     fields: Optional[List[str]] = None
+    #: 复核要重跑整链时**从搜索起跑用的关键词**。单步调试（如只跑正文）的任务行里
+    #: key 就是那一步的 URL，没有关键词——不带这份，正文/目录步的 webView 改动
+    #: 整链复核必失败（「没有可用的搜索关键词」），改动就永远落不进源。
+    #: 前端把「调试选项」里此刻的关键词带上（那是用户刚用过的真事实）。
+    keyword: str = ""
 
 
 class OutlineRequest(BaseModel):

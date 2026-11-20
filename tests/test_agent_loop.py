@@ -43,6 +43,44 @@ class AgentLoopTests(unittest.TestCase):
         # `core.agent_actions.rule_try_budget`）。
         self.assertFalse(out["budget"]["try_limit_reached"])
 
+    def test_rejected_examples_reach_model_prompt_on_retry(self):
+        prompts = []
+
+        class FakeClient:
+            enabled = True
+
+            async def chat(self, system, prompt, temperature=None):
+                prompts.append(prompt)
+                return '{"fields": []}'
+
+        rejected = [{"rule": "class.wrong@text", "count": 2,
+                     "samples": ["错误样本"]}]
+        with mock.patch("core.repair.llm.LLMClient", FakeClient), \
+             mock.patch("core.agent_loop._candidates_for_ai", return_value=[]):
+            for examples in (None, rejected):
+                asyncio.run(agent_loop.run_loop(
+                    HTML, {}, SOURCE, "http://x", "bookUrl", fields=["name"],
+                    rejected=examples))
+
+        self.assertEqual(len(prompts), 2)
+        self.assertNotIn("class.wrong@text", prompts[0])
+        self.assertIn("class.wrong@text", prompts[1])
+        self.assertIn("选中 2 条", prompts[1])
+        self.assertIn("错误样本", prompts[1])
+
+    def test_empty_model_candidates_preserve_field_reason(self):
+        class FakeClient:
+            enabled = True
+
+            async def chat(self, system, prompt, temperature=None):
+                return '{"fields":[{"field":"name","candidates":[],"reason":"缺少目标材料"}]}'
+
+        with mock.patch("core.repair.llm.LLMClient", FakeClient), \
+             mock.patch("core.agent_loop._candidates_for_ai", return_value=[]):
+            out = asyncio.run(agent_loop.run_loop(
+                HTML, {}, SOURCE, "http://x", "bookUrl", fields=["name"]))
+        self.assertEqual(out["fields"][0]["reason"], "缺少目标材料")
+
     def test_model_stop_reason_reaches_the_caller(self):
         """模型没配/失败：原因在 budget.model_stop 里，**不冒充「次数已用完」**
         （AGENTS #4：原因要一路走到用户眼前）；整段停了就不为后面的族再花钱。"""
@@ -104,11 +142,12 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual(rows["name"]["ai"]["rule"], "class.title@text")
         self.assertIn("候选头名", rows["name"]["ai"]["why"])
 
-    def test_try_budget_stops_and_flags(self):
-        """rule_try 预算尽：剩余行标未自查（try_result=None），budget 说触顶。
+    def test_try_budget_lands_pending_engine_instead_of_failing(self):
+        """rule_try 预算尽：**不是「验不过」**——规则照落、标 pending_engine，
+        原因码 `rule_try_budget`，budget 仍记触顶。
 
-        预算按**要提议的字段数**算（`core.agent_actions.rule_try_budget`），所以这里
-        钉的是那个函数而不是常量——patch 常量已经不改预算了。
+        「没验」不许冒充「验了不对」（AGENTS #4）：原先这里返回 None，上层把行写成
+        「轻量验证都没选中」，用户看不出是预算用完。
         """
         results = [{"ok": True, "values": ["v"], "count": 1, "error": ""}]
         with mock.patch("core.repair.suggest.suggest", _patch_suggest()), \
@@ -117,8 +156,13 @@ class AgentLoopTests(unittest.TestCase):
                 out = agent_loop.run_loop_sync(HTML, {}, SOURCE, "http://x",
                                                "bookUrl")
         self.assertTrue(out["budget"]["try_limit_reached"])
-        self.assertTrue(all(r.get("try_result") is None
-                            for r in out["fields"] if r.get("rule")))
+        rows = [r for r in out["fields"] if r.get("rule")]
+        self.assertTrue(rows)
+        self.assertTrue(all(r.get("pending_engine") for r in rows))
+        self.assertTrue(all(
+            (r.get("try_result") or {}).get("reason_code") == "rule_try_budget"
+            for r in rows))
+        self.assertFalse([r for r in out["fields"] if r.get("ai_failed")])
 
     def test_model_budget_never_drops_a_field_family(self):
         """预算按**实际族数**给：写死成 3 会把第四族静默砍掉。

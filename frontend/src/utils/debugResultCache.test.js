@@ -53,6 +53,20 @@ test("缓存有上限（LRU）：超出后最久没用的那份要重新取", as
   assert.equal(calls, 8);
 });
 
+test("明细里还没有 result 的那一帧不许钉住缓存：跑完后照样取得到", async () => {
+  resetDebugResultCache();
+  let calls = 0;
+  const fetchDetail = async () => {
+    calls += 1;
+    return calls === 1 ? { status: "running" } : DETAIL();
+  };
+  const early = await debugResult("job-late", fetchDetail);
+  assert.deepEqual(early.steps, [], "调试刚提交时结果体还没写盘：给空，但不谎称有");
+  const done = await debugResult("job-late", fetchDetail);
+  assert.equal(calls, 2, "空形状没被钉进 LRU，终态后重新取得到真结果");
+  assert.equal(done.steps.length, 1);
+});
+
 test("没有任务号不发请求；不同任务号各取各的", async () => {
   resetDebugResultCache();
   let calls = 0;

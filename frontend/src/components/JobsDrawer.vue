@@ -6,34 +6,30 @@
 // 挤在一个抽屉里时两边都难受——列表里在跑的任务进度是冻结的（只有被选中的那条会被
 // 轮询），而详情面板大半屏被 job_id / 执行方式这类八股字段占着。
 //
-// 现在：抽屉只做近期任务列表（在跑任务 + 最近保留期），过期任务由后端清理；点行按
-// **kind 分派**到两个明细弹窗之一（`utils/jobDetail`）：校验 / 调试走
-// `TaskDetailDialog`（在跑时是进度条、结束后是结果明细），AI 补全走
-// `AgentRunDialog`（逐字段四态 + 模型调用账）——后者塞进前者只会显示「没有可展示的结果」。
+// 现在：抽屉只做近期任务列表（在跑任务 + 最近保留期），过期任务由后端清理；点行开
+// **同一个明细弹窗**（`TaskDetailDialog`）——body 按 kind 分叉在弹窗自己那里，
+// 这里不再养第二个弹窗、也没有第二套分派。
 //
 // 列表的**结论摘要**（通过 / 未通过 / 相对上次变化）由后端投影给（见
 // `backend/api/jobs.py` 的 `_job_row`）：结果里有 items[:500]，不能进列表响应。
 import { ref, computed, watch, onMounted, onUnmounted } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { cancelJob as cancelJobApi, deleteJob as deleteJobApi, listJobs } from "../api/jobs";
+import { deleteJob as deleteJobApi, listJobs } from "../api/jobs";
 import {
   categoryKinds,
   JOB_CATEGORIES,
   jobCategoryOf,
-  jobCancelHint,
   jobCanCancel,
   jobIsInFlight,
   jobIsTerminal,
   jobKindLabel,
-  jobPhaseLabel,
-  jobStatusLabel,
   jobStatusType,
 } from "../utils/jobs";
+import { displayJobPhase, jobStatusText } from "../utils/statusCatalog.js";
+import { cancelJobWithConfirm } from "../composables/useJobCancel";
 import { useJobs } from "../composables/useJobs";
 import { useMobile } from "../composables/useMobile";
-import { openJobDetail } from "../utils/jobDetail";
 import TaskDetailDialog from "./TaskDetailDialog.vue";
-import AgentRunDialog from "./AgentRunDialog.vue";
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
@@ -53,8 +49,6 @@ const jobs = ref([]);
 const listLimit = ref(0);
 const isMobile = useMobile();
 const detailRef = ref(null);
-//: AI 补全的明细弹窗（按 kind 分派，见 openDetail / utils/jobDetail）
-const agentRef = ref(null);
 
 const STATUS_TYPES = ["running", "cancel_requested", "pending"];
 
@@ -145,19 +139,10 @@ async function load() {
   }
 }
 
-// 取消：与明细弹窗同一句后果说明——批量校验是**块级中止**，说成「立刻停止」会让人
-// 以为按钮失灵（详见 utils/jobs 的 jobCancelHint）
+// 取消：确认框与后果说明走唯一那份（`useJobCancel`）——批量校验是**块级中止**，
+// 说成「立刻停止」会让人以为按钮失灵（文案判据见 utils/jobs 的 jobCancelHint）
 async function cancelJob(row) {
-  try {
-    await ElMessageBox.confirm(jobCancelHint(row.kind), "取消任务", {
-      type: "warning", confirmButtonText: "取消任务", cancelButtonText: "返回",
-    });
-    await cancelJobApi(row.id);
-    ElMessage.success("已请求取消任务");
-    await load();
-  } catch (e) {
-    if (e !== "cancel" && e !== "close") ElMessage.error("取消任务失败：" + e.message);
-  }
+  if (await cancelJobWithConfirm(row.id, row.kind)) await load();
 }
 
 async function deleteJobRow(row) {
@@ -174,8 +159,8 @@ async function deleteJobRow(row) {
 }
 
 function openDetail(row) {
-  // 按 kind 分派：AI 补全有自己的明细弹窗（判据与两个 ref 在 utils/jobDetail）
-  openJobDetail(row && row.kind, row && row.id, { detailRef, agentRef });
+  // 所有 kind 走同一个明细弹窗（body 按 kind 分叉在弹窗自己那里）
+  if (row && row.id && detailRef.value) detailRef.value.open(row.id);
 }
 
 // 有在跑任务时把列表刷一遍：进度靠共享状态是活的，但**新出现的任务**（别处提交的）
@@ -242,7 +227,7 @@ defineExpose({ refresh: load });
       <div v-for="row in rows" :key="row.id" class="job-card" @click="openDetail(row)">
         <div class="job-card-head">
           <el-tag size="small" :type="jobStatusType(row.status)">
-            {{ jobStatusLabel(row.status) }}
+            {{ jobStatusText(row.status) }}
           </el-tag>
           <span class="job-card-kind">{{ jobKindLabel(row.kind) }}</span>
           <span class="grow" />
@@ -254,7 +239,7 @@ defineExpose({ refresh: load });
           <span class="muted">{{ row.progress }} / {{ row.total || "?" }}</span>
           <span v-if="summaryText(row)">{{ summaryText(row) }}</span>
           <span v-else-if="row.error" class="job-error" :title="row.error">{{ row.error }}</span>
-          <span v-else class="muted">{{ jobPhaseLabel(row.phase) }}</span>
+          <span v-else class="muted">{{ displayJobPhase(row) }}</span>
         </div>
       </div>
       <el-empty v-if="!loading && !rows.length" description="这段时间没有任务"
@@ -269,7 +254,7 @@ defineExpose({ refresh: load });
       <el-table-column label="状态" width="90" align="center">
         <template #default="{ row }">
           <el-tag size="small" :type="jobStatusType(row.status)">
-            {{ jobStatusLabel(row.status) }}
+            {{ jobStatusText(row.status) }}
           </el-tag>
         </template>
       </el-table-column>
@@ -292,7 +277,7 @@ defineExpose({ refresh: load });
         </template>
       </el-table-column>
       <el-table-column label="阶段" min-width="120">
-        <template #default="{ row }">{{ jobPhaseLabel(row.phase) }}</template>
+        <template #default="{ row }">{{ displayJobPhase(row) }}</template>
       </el-table-column>
       <el-table-column prop="created_at" label="提交时间" width="150" />
       <el-table-column label="操作" width="140" fixed="right" align="center">
@@ -321,7 +306,6 @@ defineExpose({ refresh: load });
     </p>
 
     <TaskDetailDialog ref="detailRef" @changed="load" />
-    <AgentRunDialog ref="agentRef" />
   </el-drawer>
 </template>
 

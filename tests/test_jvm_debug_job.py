@@ -75,11 +75,11 @@ class JvmDebugJobTests(unittest.TestCase):
             result = self._run_job()
         self.assertEqual(result["steps"][0]["name"], "search")
         events = _lines(self._run_dir("debug-1") / "events.jsonl")
-        self.assertEqual(events[0]["kind"], "debug_started")
-        self.assertEqual(events[-1]["kind"], "done")
-        steps = [e for e in events if e["kind"] == "debug"]
-        self.assertEqual(steps[0]["text"], "≡获取成功:搜索")
-        self.assertEqual(steps[0]["t"], 0.12)
+        self.assertEqual((events[0]["entity"], events[0]["to"]), ("debug", "running"))
+        self.assertEqual((events[-1]["entity"], events[-1]["to"]), ("job", "done"))
+        steps = [e for e in events if e.get("entity") == "debug" and e.get("to") == "line"]
+        self.assertEqual(steps[0]["data"]["text"], "≡获取成功:搜索")
+        self.assertEqual(steps[0]["data"]["t"], 0.12)
         # 拿到 lane 之后相位推进到 starting：运行条据此把「等引擎」换成「正在拉起引擎」
         with Store(self.db) as st:
             self.assertEqual(st.get_job_summary("debug-1")["phase"], "starting")
@@ -91,8 +91,20 @@ class JvmDebugJobTests(unittest.TestCase):
                                       "all_ok": False, "code": 1}):
             self._run_job("debug-2")
         last = _lines(self._run_dir("debug-2") / "events.jsonl")[-1]
-        self.assertEqual(last["kind"], "failed")
-        self.assertIn("本机引擎不可用", last["reason"])
+        self.assertEqual((last["entity"], last["to"]), ("job", "failed"))
+        self.assertIn("本机引擎不可用", last["data"].get("reason", ""))
+
+    def test_timeout_code_marks_terminal_failed_with_reason(self) -> None:
+        with mock.patch("core.jvm_debug.run_jvm_debug",
+                        return_value={"source": "jvm", "steps": [{"name": "search"}],
+                                      "pages": [], "all_ok": True,
+                                      "code": 3, "code_text": "超时（已收到的是部分结果）",
+                                      "error": "", "events": []}):
+            result = self._run_job("debug-timeout")
+        self.assertIn("超时", result.get("error", ""))
+        last = _lines(self._run_dir("debug-timeout") / "events.jsonl")[-1]
+        self.assertEqual((last["entity"], last["to"]), ("job", "failed"))
+        self.assertIn("超时", last["data"].get("reason", ""))
 
     def test_events_keep_the_engine_run_dir(self) -> None:
         """任务链**不清场**：时间线读的就是目录里的账本，清掉等于跑完看不见过程。"""

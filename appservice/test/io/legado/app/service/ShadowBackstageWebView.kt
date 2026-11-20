@@ -67,6 +67,9 @@ class ShadowBackstageWebView {
         val lastReason = AtomicReference("")
         /** 本次调试实际撞上的 WebView 能力边界；只记录不支持分支，不把源声明当结论。 */
         val webviewUnsupported = CopyOnWriteArrayList<Map<String, Any?>>()
+        /** 页面填数据填完了吗（图片地址指纹稳定）；`settleSamples` 是等待期采样次数。 */
+        val lastSettled = java.util.concurrent.atomic.AtomicBoolean(true)
+        val lastSettleSamples = AtomicInteger(1)
         val phase = AtomicReference("debug")
 
         private fun recordUnsupported(code: String, url: String) {
@@ -282,6 +285,10 @@ class ShadowBackstageWebView {
         lastNetworkEvents = r.networkEvents
         lastNetworkTypes = r.networkTypes
         lastNetworkDrops = r.networkDrops
+        // 页面**填完数据没**（`settled`）：false 意味着这次交回的 body 是替换中/填充中的
+        // 快照。要一路带到侧车 JSON，否则 Python 侧只能拿到材料、看不出它是半成品。
+        lastSettled.set(r.settled)
+        lastSettleSamples.set(r.settleSamples)
         if (probe) lastRuntimeShape = r.runtimeShape
         // A3：**渲染完顺手把这一页的 cookie 收进 `CookieStore`**——上游
         // `BackstageWebView.setCookie()` 就是这一步（`onPageFinished` → 取 WebView 的

@@ -127,40 +127,31 @@ def parse_source_header(raw: str) -> tuple:
 #
 # **与「结论缓存」是两件事**，名字与量级都必须分得开，否则会让人以为调了它就能
 # 少校验：
-#   本模块   **页面**：进程内、5 分钟、不落盘，与源是否已保存无关
+#   本模块   **页面**：进程内、30 分钟、不落盘，与源是否已保存无关
 #   checker  **结论**：落盘、14 / 7 / 1 天，按 fingerprint + probe_depth 比有效性
-PAGE_CACHE_TTL = 300  # 秒
+#: 页面去重的时间窗（秒）。一次批量校验常要跑几十分钟，同一个站的页在任务中途
+#: 被重复抓是最该省下的请求——所以给足 30 分钟（等于「一次运行内基本不过期」），
+#: 又不至于让一份页面在半天之后还当新页用。**只是一个常量**：不需要「任务内不过期」
+#: 那种全局开关，也就没有并发任务互相覆盖纪元的问题。
+PAGE_CACHE_TTL = 1800  # 秒
 PAGE_CACHE_MAX_PAGES = 200  # 按页数计的 LRU 上限
-PAGE_CACHE_MAX_BYTES = 1024 * 1024  # 单页上限；**超出的不缓存**（理由见 _cache_put）
+#: 单页上限。**超出的不缓存**（理由见 `_cache_put`）。
+#: 原来 1MB——正文页把 200 章拼起来很常见，超过就**每次都重抓**，恰是最耗时的
+#: 那几页。这是「缓存」这条路停掉之后仍要修的一处：它只是去重，不是策略。
+PAGE_CACHE_MAX_BYTES = 8 * 1024 * 1024
 #: 一个页面至少该有这么大。**低于它就当「没抓到页面」**（不是「没搜到结果」）——
 #: 实测反爬站回的是 2 字节的 `CN`；判据与理由见 `_too_small_to_be_a_page`。
 MIN_PAGE_BYTES = 200
 
-#: 每次抓取用哪种缓存策略（``fetch_ex(cache=...)``）
-CACHE_AUTO = "auto"  # 命中就用，缺失/过期就抓（默认）
-CACHE_ONLY = "only"  # **完全不发请求**，缺失就抛 CacheMiss
-CACHE_REFRESH = "refresh"  # 忽略已有缓存，重抓并回填
-CACHE_MODES = (CACHE_AUTO, CACHE_ONLY, CACHE_REFRESH)
-
 #: ``fetch_ex`` 的返回。``cached`` 为真表示这份来自缓存，``fetched_at`` 是它
 #: **实际被抓到**的时刻（命中缓存时不是现在）——页面证据要据此标出「你看到的
-#: 不是我刚抓的」，这是默认开着缓存时唯一的线索。
+#: 不是我刚抓的」。这是去重唯一需要露出来的线索。
 Fetched = collections.namedtuple("Fetched", "html cached fetched_at")
-
-
-class CacheMiss(Exception):
-    """只读缓存（``CACHE_ONLY``）下这一页不在缓存里。
-
-    **不是抓取失败**：「我们没去抓」和「抓不到」必须分开呈现，否则用户会把它读成
-    站点坏了。调用方要给它自己的话术（见 ``core/verify.py`` / ``core/app_debug.py``）。
-    """
 
 
 _page_cache: "collections.OrderedDict" = collections.OrderedDict()
 #: fetch 是同步函数，修复循环里会被多个线程同时调用（同文件头的「限速」一节）
 _page_cache_lock = threading.RLock()
-
-
 def _now_str() -> str:
     """缓存记录用的时间戳。格式与 ``core.store.now()`` 一致（都是给人看的），
     但**不 import store**——fetch 是抓取层，不该为一行时间格式把 SQLite 拖进来。"""
@@ -311,7 +302,6 @@ def fetch_ex(
     charset: str = "",
     proxy: str = "",
     source: Optional[Dict[str, Any]] = None,
-    cache: str = CACHE_AUTO,
     method: str = "GET",
     body: str = "",
 ) -> Fetched:
@@ -333,16 +323,11 @@ def fetch_ex(
       - ``source``：完整的书源 dict。传了才会遵守它自己声明的 ``concurrentRate``
         限速（见文件头的「限速」一节）。**调用方应当传**——不传不会报错，只是
         那条链路不受限速约束，而这是静默的。
-      - ``cache``：见上面的 ``CACHE_*``。**只缓存抓成功的**——失败页缓存下来
-        会让「站点恢复了」看不见（urllib 对 4xx/5xx 直接抛，失败根本走不到写入
-        那一步）。也不落盘：重启即失效，调试场景够用。
+
+    **去重是默认行为、不是选项**：同一份请求在 ``PAGE_CACHE_TTL`` 内不再联网
+    （``PAGE_CACHE_TTL``）。它**只缓存抓成功的**——失败页
+    缓存下来会让「站点恢复了」看不见（urllib 对 4xx/5xx 直接抛，走不到写入那一步）。
     """
-    if cache not in CACHE_MODES:
-        # 不认识的策略要显式报错，别静默退回默认：用户以为在「只读不联网」，
-        # 实际每次都在联网，而界面上看不出任何区别
-        raise ValueError(
-            "未知的缓存策略：%r（只能是 %s）" % (cache, " / ".join(CACHE_MODES))
-        )
     method = str(method or "GET").strip().upper()
     if method not in ("GET", "POST"):
         # 显式拒绝而不是当 GET 发：调用方以为发的是 PUT，实际是 GET，
@@ -389,16 +374,11 @@ def fetch_ex(
     url = urllib.parse.quote(url, safe=":/?#[]@!$&'()*+,;=%~")
 
     key = _cache_key(url, h, charset, proxy, method, body)
-    # 缓存查询放在**限速之前**：命中缓存根本没发请求，不该占掉一个限速名额
+    # 去重查询放在**限速之前**：命中缓存根本没发请求，不该占掉一个限速名额
     # （否则「快了」的收益会被源自己声明的间隔吃掉大半）
-    if cache != CACHE_REFRESH:
-        hit = _cache_get(key)
-        if hit is not None:
-            return Fetched(hit[0], True, hit[1])
-    if cache == CACHE_ONLY:
-        # **绝不偷偷去抓**：置位「只重解析不重抓」的用户以为看到的是缓存里的东西，
-        # 一旦这里退回联网，他看到的就是刚抓的——而这正是他要排除的
-        raise CacheMiss("本次只读缓存（不联网），这一页没有缓存：%s" % url)
+    hit = _cache_get(key)
+    if hit is not None:
+        return Fetched(hit[0], True, hit[1])
 
     # 遵守源自己声明的限速。紧挨着真正的网络调用放，别提到函数开头——
     # 那样参数校验失败也会白白占掉一个限速名额

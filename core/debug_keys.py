@@ -10,9 +10,11 @@ App 按这一串 when 分派：``isAbsUrl`` → 详情起步 / 含 ``::`` → �
 所以形态判据集中在这里、有测试钉着（tests/test_debug_keys.py），不再各语言抄一份。
 """
 
+from core.urls import ensure_option
+
 EXPLORE_PREFIX = "发现::"      # App 的分派判据是 contains("::")，不是这个前缀字面量
 
-#: 调试目标（界面词表，前端 DEBUG_TARGETS 与之同名）。错误信息逐字列出合法值，
+#: 调试目标（界面词表，前端 STEP_TARGETS 与之同名）。错误信息逐字列出合法值，
 #: 调用方原样透传给用户——别让它只看到「不合法」三个字
 TARGETS = ("search", "explore", "info", "toc", "content")
 
@@ -61,12 +63,14 @@ def build_key(target: str, query: str, explore_url: str = "", keyword: str = "")
 STEP_TARGET = {"search": "search", "explore": "explore", "bookUrl": "info",
                "toc": "toc", "content": "content"}
 
-#: URL 规则上的 **webView 选项**（上游 `AnalyzeUrl` 读它，写法与用户手填的完全一样）。
-#: 加上它以后这一次取数走 App 的后台 WebView（本机是它的真浏览器 shadow）——页面脚本
-#: 因此真的跑一遍：渲染后的 DOM、运行时对象形状、XHR 摘要都是那时才有的事实。
-#: 实测 2026-10-28 发发漫画正文页：不带它时 `#commicBox` 里只有 `pic_loading.gif`；
-#: 带上以后同一容器里是 34 张真图，引擎取到的正文从 357 字符变成 2000 字符。
-WEBVIEW_OPTION = '{"webView":true}'
+
+def step_for_target(target: str) -> str:
+    """调试目标词 → 步骤名（`STEP_TARGET` 的反查）。未知原样返回，交给 `render_key` 报错。"""
+    name = str(target or "")
+    for step, mapped in STEP_TARGET.items():
+        if mapped == name:
+            return step
+    return name
 
 
 def render_key(step: str, url: str) -> str:
@@ -83,11 +87,12 @@ def render_key(step: str, url: str) -> str:
     base = str(url or "").strip()
     if not base:
         raise ValueError("没有 URL 就渲染不了——那一步的结果里没有取到页面地址")
-    # 已经带过选项就以原样为准（用户/AI 自己加过）：再拼一次会出现两个 `,{...}`，
-    # 上游只认最后一个，反而把前面的选项吃掉
-    if ",{" in base:
-        return build_key(target, base)
-    return build_key(target, "%s,%s" % (base, WEBVIEW_OPTION))
+    # 选项语法只有一份（`core.urls.ensure_option`）：原来看到 `,{` 就原样返回，
+    # 于是「已有 method 选项但没有 webView」的地址**不会走渲染**——静默丢了渲染。
+    with_option, _state, why = ensure_option(base, "webView", True)
+    if why:
+        raise ValueError(why)
+    return build_key(target, with_option)
 
 
 def is_content_key(key: str) -> bool:

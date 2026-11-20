@@ -92,6 +92,13 @@ DEFAULT_IDLE_SEC = 1800
 #: 首次拉起要等 Gradle 配置 + 编译检查 + Robolectric + App 起来
 #: （实测 2026-10-18 本机：Kotlin 未变 33.9s；改了 Kotlin 要加上编译时间）
 DEFAULT_BOOT_TIMEOUT = 180
+
+#: 批量/生成开跑前遇到「daemon 忙」时的等待上界（秒）：拿回退代价当尺子——等多久不
+#: 超过直接回落一次 Gradle 的代价。实测 2026-10-06：忙 op 41.4s、Gradle 回退 28–44s，
+#: 写死 2s 必然白等；60s 下同场景 37.4s 等到空闲并复用。``prepare`` 的默认仍是 2s，
+#: 这个值只给「愿意等」的批量与生成链用。
+DAEMON_BUSY_WAIT_SEC = 60.0
+
 #: boot 看门狗杀完进程后等端口释放的秒数。Gradle daemon 是脱离 cmd 进程树的
 #: 常驻服务（`taskkill /T` 够不到），`--no-daemon` 之后整树可杀，这里只是收尾余量。
 _KILL_VERIFY_SEC = 10.0

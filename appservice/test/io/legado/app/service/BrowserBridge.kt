@@ -77,6 +77,13 @@ object BrowserBridge {
                       val sniffed: Boolean = false,
                       /** 嗅探时因上界被丢掉的请求条数（>0 = 可能有命中被漏，不许静默）。 */
                       val sniffDrops: Int = 0,
+                      /** 页面**填数据填完了吗**（图片地址指纹连续两次一致）。false = 在上界内
+                       *  一直在变，交回的 `body` 可能是替换中的快照——调用方要据此**如实说**，
+                       *  不要把它当成「这就是内容」。实测 2026-10-28：25 张图里 22 张还是
+                       *  `pic_loading.gif` 的那一份，就是这种快照。 */
+                      val settled: Boolean = true,
+                      /** 稳定等待期间采样了几次（诊断：1 = 第一次就一致，没白等）。 */
+                      val settleSamples: Int = 1,
                       /** 运行时形状采集（L3）：`runtimeProbe = true` 时在渲染完的页面上
                        *  多 evaluate 一个只读表达式，采 `params` 的**形状**（类型/键名/计数），
                        *  不采值——图片地址与密钥一律不进侧车。null = 没采（非正文页）；
@@ -290,7 +297,10 @@ object BrowserBridge {
                overrideUrlRegex: String? = null,
                /** L3 运行时形状采集：true 时页面稳定后多 evaluate 一个只读表达式（见
                 *  [RUNTIME_SHAPE_EXPR]），结果进 [Result.runtimeShape]。只有正文页传 true。 */
-               runtimeProbe: Boolean = false): Result {
+               runtimeProbe: Boolean = false,
+               /** 页面稳定窗口（毫秒）：渲染后图片地址指纹**连续两次一致**才算填完。
+                *  0 = 不等待（老行为）。上界到了如实交回手里这份，并说明它没稳定。 */
+               settleWaitMs: Long = SETTLE_WAIT_MS): Result {
         // 正则**先编译**：无效正则要显式失败，不能静默跳过（AGENTS #4）
         val sourceRe = sourceRegex?.takeIf { it.isNotBlank() }?.let {
             runCatching { Regex(it) }.getOrElse { e ->
@@ -504,6 +514,44 @@ object BrowserBridge {
                 return Result(false, reason = "browser_error: 浏览器自己报的错页（" +
                     finalUrl.take(60) + "），不是站点", url = finalUrl)
             }
+            // ---- 等页面**填完数据**（S6）：渲染完成 ≠ 内容到位 ----
+            // 这类站的正文图是 JS 一张张塞进容器的。实测 2026-10-28 发发漫画正文页：
+            // 一次渲染拿到 25 张图里 22 张还是 `pic_loading.gif`、3 张已换成真图，
+            // **两次张数都是 25**——计数类判据看不出来，只能比地址集合本身换没换。
+            // 做法：采样「图片地址指纹」，**连续两次一致**就算填完；上界到了就如实
+            // 交回手里这份并标记没稳定（AGENTS #4：不假装成功）。
+            // 正常页零代价：`document.images` 为空时第一次采样就一致。
+            var settled = true
+            var settleSamples = 1
+            if (settleWaitMs > 0 && !body.isNullOrEmpty()) {
+                var previous = runCatching {
+                    eval(ws, 920, PAGE_IMAGE_FINGERPRINT_EXPR, tapQueue, 3000)
+                }.getOrNull()
+                if (previous == null) {
+                    // 指纹求不出来（页面里没有 document 之类）：不替它判「稳定」，
+                    // 也不多等——如实说这一次没等到，调用方据此决定要不要再用
+                    settled = false
+                } else {
+                    val deadline = System.currentTimeMillis() + settleWaitMs
+                    settled = false
+                    while (System.currentTimeMillis() < deadline) {
+                        Thread.sleep(SETTLE_POLL_MS)
+                        val current = runCatching {
+                            eval(ws, 921, PAGE_IMAGE_FINGERPRINT_EXPR, tapQueue, 3000)
+                        }.getOrNull()
+                        settleSamples++
+                        if (current != null && current == previous) {
+                            settled = true
+                            break
+                        }
+                        previous = current ?: previous
+                    }
+                    if (settled) {
+                        // 稳定了再取一次整页：**手里这份可能是替换中的快照**
+                        body = eval(ws, 922, expr, tapQueue, timeoutMs) ?: body
+                    }
+                }
+            }
             return when {
                 !body.isNullOrEmpty() -> {
                     val capture = collectNetwork(ws, tapped.toList(), tapQueue, 5000)
@@ -521,6 +569,7 @@ object BrowserBridge {
                         }
                     } else null
                     Result(true, body = body, url = finalUrl,
+                        settled = settled, settleSamples = settleSamples,
                         network = capture.entries,
                         networkEvents = networkEventCount(tapped.toList()),
                         networkTypes = networkTypeCount(tapped.toList()),
@@ -541,6 +590,11 @@ object BrowserBridge {
 
     /** 挑战页最多等多久（毫秒）。实测 Cloudflare 的 JS 挑战在真浏览器里几秒内过掉。 */
     private const val CHALLENGE_WAIT_MS = 8000L
+    /** 渲染后等页面**填完数据**的上界（毫秒）。50 张图逐张换，实测几秒内完成；
+     *  给 10 秒余量，超了如实交回手里那份并标记没稳定——不假装成功（AGENTS #4）。 */
+    internal const val SETTLE_WAIT_MS = 10_000L
+    /** 两次采样之间的间隔（毫秒）。太小会白求值很多次，太大则错过「刚填完」那一刻。 */
+    private const val SETTLE_POLL_MS = 250L
 
     /**
      * **App 自己那一句**：上游判 Cloudflare 挑战用的就是这个表达式
@@ -577,6 +631,28 @@ object BrowserBridge {
      * 字段名与 Python 闸门（`core.app_debug.runtime_map`）逐词比对钉在
      * `tests/test_jvm_debug_contract.py::TestRuntimeParity`。
      */
+    /** 页面**图片地址指纹**：只读，返回一个短串。用来判「JS 还在往里填东西吗」。
+     *
+     *  为什么需要它：这类站的正文图是 JS 一张张塞进容器的。实测 2026-10-28 发发漫画
+     *  正文页：一次渲染拿到 25 张图里 22 张还是 `pic_loading.gif`、3 张已换成真图——
+     *  **渲染完成 ≠ 数据填入完成**，抓到的是替换进行中的快照。张数两次都是 25，所以
+     *  任何「计数类」判据（`has_wanted`、条数）都看不出来；只能比**地址集合本身**换没换。
+     *
+     *  判据不背词表：不需要知道「什么是占位图」，只问「这串还在变吗」。
+     */
+    internal val PAGE_IMAGE_FINGERPRINT_EXPR = """
+        (function () {
+          var out = [];
+          var imgs = document.images || [];
+          for (var i = 0; i < imgs.length; i++) {
+            var s = String(imgs[i].currentSrc || imgs[i].src || '');
+            if (s) out.push(s);
+          }
+          // 长度也进指纹：地址没换但图在增删同样是「还在填」
+          return imgs.length + '|' + out.join('|');
+        })()
+    """.trimIndent()
+
     internal val RUNTIME_SHAPE_EXPR = """
         JSON.stringify((function() {
           var out = {globals: [], globals_total: 0, globals_dropped: 0};

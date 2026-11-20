@@ -8,3 +8,5 @@ import { api } from "./client";
 
 export const getSettings = () => api.get("/settings");
 export const patchSettings = (body) => api.patch("/settings", body);
+//: 测代理端口（只测 TCP）：回 `{available, elapsed_ms, error}`
+export const testProxyPort = () => api.post("/settings/proxy-test", {});

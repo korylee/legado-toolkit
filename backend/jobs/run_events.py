@@ -36,22 +36,25 @@ LLM_NAME = "llm.jsonl"
 KEEP_ON_TRIM = (EVENTS_NAME, FAILURES_NAME, LLM_NAME, "attempts")
 
 
-def append_event(run_dir: Optional[pathlib.Path], event: str, /, **payload: Any) -> None:
-    """骨架事件追加到运行目录的 ``events.jsonl``。
+def append_state(run_dir: Optional[pathlib.Path], entity: str, to: str, /, **payload: Any) -> None:
+    """新事件入口：实体状态 + data（不再走旧事件名映射）。"""
+    from backend.jobs.event_model import ENTITY_STATES
 
-    一行一条、**坏行也占号**（消费端按行号增量读，见 ``backend/api/job_timeline``）。
-    事件是辅助证据：写不进去（OSError）不拦运行本身。
+    if to not in ENTITY_STATES.get(entity, frozenset()):
+        raise ValueError("未知事件状态：%s.%s" % (entity, to))
+    stage = str(payload.pop("stage", "") or "")
+    field = str(payload.pop("field", "") or "")
+    reason_code = str(payload.pop("reason_code", "") or "")
+    record = {"entity": entity, "to": to, "stage": stage, "field": field,
+              "reason_code": reason_code, "data": payload,
+              "ts": round(time.time(), 3)}
+    append_record(run_dir, record)
 
-    事件名是**位置专用参数**（``/``）：事件数据里本来就有叫 ``kind`` / ``fields``
-    的字段（提议族的取样类型、这一族要问哪些字段），形参若可被关键字命中，撞名会抛
-    「got multiple values for argument」——真踩过：兜底 except 把它吞了，界面上只
-    看到进度缺一段、账本里少一类行。
-    """
+
+def append_record(run_dir: Optional[pathlib.Path], record: Dict[str, Any]) -> None:
+    """低层写一条**已经是事件模型形状**的记录（行号即游标）。"""
     if run_dir is None:
         return
-    # ``kind`` / ``ts`` 是账本的**保留键**：放在最后展开，载荷里的同名键覆盖不掉它们
-    # （真踩过：AI 补全把取样类型也叫 kind，事件名当场被换成 "text"/"media"）
-    record = {**payload, "ts": round(time.time(), 3), "kind": event}
     with _LOCK:
         try:
             with open(pathlib.Path(run_dir) / EVENTS_NAME, "a", encoding="utf-8") as f:
@@ -79,6 +82,28 @@ def append_failure(run_dir: Optional[pathlib.Path], *, url: Any, name: Any, stat
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
         except OSError:
             pass
+
+
+def llm_record(record: Dict[str, Any], *, step: str,
+               debug_job_id: str = "") -> Dict[str, Any]:
+    """一次模型调用 → 账本的**唯一形状**（两个任务体共用，别各抄一份）。
+
+    键名统一叫 ``step``：成绩单按它把调用与段结论对上；两本账各叫一个名就永远对不上。
+    """
+    return {
+        "step": step,
+        "debug_job_id": debug_job_id,
+        "kind": str(record.get("kind") or ""),
+        "fields": list(record.get("fields") or []),
+        "llm": str(record.get("llm") or ""),
+        "model": str(record.get("model") or ""),
+        "usage": record.get("usage") or {},
+        "prompt_chars": len(str(record.get("prompt") or "")),
+        "prompt_hash": str(record.get("prompt_hash") or ""),
+        "prompt": str(record.get("prompt") or ""),
+        "response": str(record.get("response") or ""),
+        "error": str(record.get("error") or "")[:300],
+    }
 
 
 def append_llm_call(run_dir: Optional[pathlib.Path], record: Dict[str, Any]) -> None:

@@ -900,14 +900,15 @@ async function onTagsChanged() {
 }
 
 function openNew() {
-  workspace.open({ mode: "edit", origin: "list", source: null, sourceUrl: "" });
+  workspace.open({ origin: "list", source: null, sourceUrl: "" });
 }
 function openEdit(row) {
-  workspace.open({ mode: "edit", origin: "list", sourceUrl: row.source_url });
+  workspace.open({ origin: "list", sourceUrl: row.source_url });
 }
-// 调试直达：不离开列表上下文，统一由 MainLayout 挂载的 SourceWorkspace 承载
+// 调试直达：合并视图后与「编辑」打开的是同一个工作区（规则页签在同一个壳里）——
+// 这个入口留着只是因为列表页的按钮在这，两者行为已无差别
 function openDebugRoute(row) {
-  workspace.open({ sourceUrl: row.source_url, mode: "debug", origin: "list" });
+  workspace.open({ sourceUrl: row.source_url, origin: "list" });
 }
 
 onMounted(async () => {

@@ -45,8 +45,11 @@ class RenderKeyTests(unittest.TestCase):
         self.assertEqual(render_key("bookUrl", "https://x.com/b/1"),
                          'https://x.com/b/1,{"webView":true}')
 
-    def test_existing_options_are_not_doubled(self):
-        """已经带过选项就以原样为准：拼第二份会让上游只认最后一个，把前面的吃掉。"""
+    def test_existing_options_are_merged_not_doubled(self):
+        """已有选项要并进同一段：原来「见 `,{` 就原样返回」，带 method 的地址会静默丢掉渲染。"""
+        self.assertEqual(
+            render_key("content", 'https://x.com/1.html,{"method":"POST"}'),
+            '--https://x.com/1.html,{"method":"POST","webView":true}')
         already = 'https://x.com/1.html,{"webView":true}'
         self.assertEqual(render_key("content", already), "--" + already)
 
@@ -83,7 +86,7 @@ class UpgradeGateTests(unittest.TestCase):
             return rendered
 
         out = DM.upgraded_material(
-            _job(_result(layer="L3", url="https://x.com/1.html")), "j", "content",
+            _job(_result(layer="L2", url="https://x.com/1.html")), "j", "content",
             runner=fake_runner)
         self.assertEqual(seen["key"], '--https://x.com/1.html,{"webView":true}')
         self.assertEqual(out["html"], "<html>rendered</html>")
@@ -95,7 +98,7 @@ class UpgradeGateTests(unittest.TestCase):
         """升不了要留住原因：说成「材料没变化」等于让上游以为判据错了。"""
         # 那一步没有页面地址
         out = DM.upgraded_material(
-            _job(_result(layer="L3", url="")), "j", "content",
+            _job(_result(layer="L2", url="")), "j", "content",
             runner=lambda *a, **k: {})
         self.assertIn("渲染不了", out["skipped"])
         # 引擎那边失败
@@ -103,9 +106,49 @@ class UpgradeGateTests(unittest.TestCase):
             raise RuntimeError("浏览器起不来")
 
         out2 = DM.upgraded_material(
-            _job(_result(layer="L3", url="https://x.com/1.html")), "j", "content",
+            _job(_result(layer="L2", url="https://x.com/1.html")), "j", "content",
             runner=boom)
         self.assertIn("浏览器起不来", out2["skipped"])
+
+
+class RenderedRetryTests(unittest.TestCase):
+    """渲染是**偶发**会失败的（浏览器导航会抖）：试两次，两次都不成才交回原因。
+
+    实测 2026-10-29：同一次正文请求报
+    `browser_error: chrome-error://chromewebdata/`，重跑两次都好——一次抖动就把落点
+    整段丢掉，是这次踩到的坑。
+    """
+
+    FAILED = {"steps": [{"name": "content", "page_id": "chapter",
+                        "url": "https://x.com/1.html", "detail": "webview_render_failed"}],
+              "pages": [{"id": "chapter", "url": "https://x.com/1.html", "html": ""}],
+              "rendered": 0, "render_reason": "browser_error"}
+    RENDERED = {"steps": [{"name": "content", "page_id": "chapter",
+                           "url": "https://x.com/1.html", "structured": {}, "runtime": {}}],
+                "pages": [{"id": "chapter", "url": "https://x.com/1.html",
+                           "html": "<html>rendered</html>", "origin": "engine",
+                           "rendered": True, "render_js": False}],
+                "rendered": 1, "settled": True}
+
+    def test_second_attempt_wins_after_a_flaky_browser_error(self):
+        calls = []
+
+        def flaky(source, key, **kw):
+            calls.append(key)
+            return self.FAILED if len(calls) == 1 else self.RENDERED
+
+        out = DM.upgraded_material(
+            _job(_result(layer="L2", url="https://x.com/1.html")), "j", "content",
+            runner=flaky)
+        self.assertEqual(len(calls), 2, "一次抖动就放弃 → 落点整段丢掉")
+        self.assertEqual(out["kind"], MATERIAL_RENDERED_DOM)
+
+    def test_two_failures_keep_the_real_reason(self):
+        """两次都不成要说出**真原因**（浏览器报错页），不是「材料没变化」。"""
+        out = DM.upgraded_material(
+            _job(_result(layer="L2", url="https://x.com/1.html")), "j", "content",
+            runner=lambda *a, **k: self.FAILED)
+        self.assertIn("browser_error", out["skipped"])
 
 
 if __name__ == "__main__":

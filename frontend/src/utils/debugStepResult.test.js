@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { stepResult } from "./debugStepResult.js";
+import { stepResultView } from "./stepResultView.js";
 
 test("search shows observed total and first-book fields, not event-line count or search URL", () => {
   const actual = stepResult({ name: "search", verdict: "pass", url: "https://site/search?q=x", values: [
@@ -106,5 +107,103 @@ test("detail step exposes the fields BookInfo records; toc samples come from ◇
   ]);
   const toc = stepResult({ name: "toc", values: ["◇目录总数:108", "◇章节名称:第1页"] });
   assert.equal(toc.total, 108);
-  assert.equal(toc.fields.length, 0);
+  // 目录段的样本记在 `◇章节名称:` 这一行（`┌获取章节名称` 是正文段的）——旧口径读不到，
+  // 等于目录步在连 App 通道永远空白
+  assert.deepEqual(toc.fields, [{ label: "章节名", value: "第1页" }]);
+});
+
+test("list step renders first three + last with a gap row and a per-column tally", () => {
+  const items = Array.from({ length: 12 }, (_, i) => ({
+    name: `书${i + 1}`, author: `作者${i + 1}`, kind: "都市",
+    latest_chapter: `第${i + 1}章`, book_url: "",
+  }));
+  const view = stepResultView({
+    name: "search", verdict: "fail", reason: "详情链接为空",
+    structured: { total: 199, truncated: true, items },
+  });
+  // 条目表只摆原型那三列：书名 / 作者 / 详情链接
+  assert.deepEqual(view.subject.columns.map((c) => c.label), ["书名", "作者", "详情页"]);
+  assert.deepEqual(view.subject.rows.map((r) => r.name || r.__gap),
+    ["书1", "书2", "书3", 8, "书12"]);        // 中间的 8 条不列，但「末条」不许读成下一条
+  // 表尾量数的是引擎给的全部条目：那三条样本都有值，不代表这一列取到了
+  assert.deepEqual(view.columnTotals.map((c) => c.text), ["12", "12", "0"]);
+  assert.deepEqual(view.columnTotals.map((c) => c.bad), [false, false, true]);
+  assert.equal(view.foot, "前 3 条 + 末条 / 共 199 条");
+  assert.deepEqual(view.scale, { strong: "199 条", rest: "书目" });
+  assert.deepEqual(view.verdictTag, { label: "失败", type: "danger" });
+
+  // 正好 4 条时末条一样要摆（曾经把它吞掉：表体 3 行、表尾说 4 条）
+  const four = stepResultView({
+    name: "search", structured: { total: 4, items: items.slice(0, 4) },
+  });
+  assert.deepEqual(four.subject.rows.map((r) => r.name || r.__gap),
+    ["书1", "书2", "书3", "书4"]);
+});
+
+test("toc list goes by chapter name + link when the engine returns chapters", () => {
+  const view = stepResultView({
+    name: "toc", verdict: "pass",
+    structured: {
+      total: 199, truncated: true,
+      chapter_list: ["第1章", "第2章", "第3章", "第199章"],
+      chapters: [
+        { chapter_name: "第1章", chapter_url: "/c/1" },
+        { chapter_name: "第2章", chapter_url: "/c/2" },
+        { chapter_name: "第3章", chapter_url: "/c/3" },
+        { chapter_name: "第199章", chapter_url: "" },
+      ],
+    },
+  });
+  assert.deepEqual(view.subject.columns.map((c) => c.label), ["章节名", "链接"]);
+  assert.deepEqual(view.columnTotals.map((c) => c.text), ["4", "3"]);
+  assert.deepEqual(view.columnTotals.map((c) => c.bad), [false, false]);
+  assert.deepEqual(view.scale, { strong: "199 章", rest: "" });
+  assert.equal(view.foot, "前 3 条 + 末条 / 共 199 条");
+});
+
+test("detail step lists every field it should have, missing ones counted and marked", () => {
+  const structured = {
+    name: "甲书", author: "作者A", kind: "都市", word_count: "120万",
+    last_chapter: "第10章", intro: "", cover_url: "/img/a.jpg", toc_url: "/book/1",
+  };
+  const view = stepResultView({ name: "bookUrl", verdict: "pass", structured });
+  assert.equal(view.subject.kind, "pairs");
+  assert.equal(view.subject.items.length, 8);   // 含引擎给成空的那一格
+  assert.equal(view.subject.items.find((i) => i.key === "intro").value, "");
+  assert.deepEqual(view.totals, ["取到 7 / 8 个字段"]);
+  assert.deepEqual(view.scale, { strong: "7/8", rest: "字段" });
+
+  // 没有 structured（连 App 通道）：只有事件里记到的值，那时**不给分母**
+  const fallback = stepResultView({
+    name: "bookUrl", values: ["┌获取书名", "└甲"],
+  });
+  assert.deepEqual(fallback.subject.items, [{ key: "name", value: "甲" }]);
+  assert.deepEqual(fallback.totals, ["取到 1 个字段"]);
+  assert.equal(fallback.scale, null);
+});
+
+test("content step shows first and last paragraph, pages, and only tells what it observed", () => {
+  const view = stepResultView({
+    name: "content", verdict: "pass",
+    values: [
+      "┌获取正文内容", "└", "　　第一段正文", "第二段正文",
+      "┌获取正文下一页链接", "└https://s/2.html，https://s/3.html",
+      "◇本章总页数:3",
+    ],
+    structured: { content: "甲".repeat(8) },
+  });
+  assert.deepEqual(view.subject, { kind: "text", first: "第一段正文", last: "第二段正文" });
+  assert.deepEqual(view.scale, { strong: "3 页", rest: "11 字符" });
+  assert.deepEqual(view.totals, ["下一页 2 条", "引擎样本只到 8 字符"]);
+  assert.deepEqual(view.verdictTag, { label: "通过", type: "success" });
+
+  // 单行正文没有「末段」：那一行就不摆（判据在 utils，不留给渲染侧再判一次）
+  const single = stepResultView({ name: "content", values: ["┌获取正文内容", "└", "只有一段"] });
+  assert.deepEqual(single.subject, { kind: "text", first: "只有一段", last: "" });
+
+  // 没跑过的步骤不给判定芯片：「无法判定」会被读成「跑过但判不出来」
+  const untouched = stepResultView({ name: "content" });
+  assert.equal(untouched.verdictTag, null);
+  assert.equal(untouched.scale, null);
+  assert.deepEqual(untouched.totals, []);
 });

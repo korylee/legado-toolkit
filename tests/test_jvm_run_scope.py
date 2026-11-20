@@ -1107,7 +1107,7 @@ class EventTimelineTests(_Base):
 
     @staticmethod
     def _kinds(run_dir) -> list:
-        return [e["kind"] for e in EventTimelineTests._events(run_dir)]
+        return [f"{e.get('entity')}.{e.get('to')}" for e in EventTimelineTests._events(run_dir)]
 
     @staticmethod
     def _run_dir(payload) -> str:
@@ -1143,7 +1143,7 @@ class EventTimelineTests(_Base):
         events = self._events(self._run_dir(payload))
         queue = [e for e in events if e.get("stage") == "queue_wait"]
         self.assertEqual(1, len(queue), events)
-        self.assertGreaterEqual(queue[0]["cost_sec"], jvm_exec._QUEUE_NOTICE_MIN_SEC)
+        self.assertGreaterEqual(queue[0]["data"]["cost_sec"], jvm_exec._QUEUE_NOTICE_MIN_SEC)
 
     def test_batch_reports_engine_wait_while_daemon_busy(self) -> None:
         """等待引擎空闲要写进时间线，窗口用实测上界（2s 已证明必然白等）。"""
@@ -1160,11 +1160,13 @@ class EventTimelineTests(_Base):
                         side_effect=fake_prepare), \
             mock.patch("core.jvm_daemon.probe", return_value=None):
             payload, result = self._run_batch(self._QUIET)
-        self.assertEqual(jvm_exec._DAEMON_BUSY_WAIT_SEC, seen["busy_wait_sec"])
+        from core.jvm_daemon import DAEMON_BUSY_WAIT_SEC
+
+        self.assertEqual(DAEMON_BUSY_WAIT_SEC, seen["busy_wait_sec"])
         events = self._events(self._run_dir(payload))
-        waits = [e for e in events if e.get("kind") == "waiting_engine"]
+        waits = [e for e in events if e.get("entity") == "engine" and e.get("to") == "waiting"]
         self.assertEqual(1, len(waits), events)
-        self.assertEqual(10.0, waits[0]["elapsed_sec"])
+        self.assertEqual(10.0, waits[0]["data"].get("elapsed_sec"))
 
     def test_stalled_chunk_survives_successful_isolation(self) -> None:
         """停滞块的隔离重跑成功后，这一块必须算成功、余下块继续跑。
@@ -1224,7 +1226,7 @@ class EventTimelineTests(_Base):
         # 每块 1 条源：判死的那条也要作为结论留在文件里被读回，不能被整块丢掉
         self.assertEqual([1, 1, 1],
                          [r.get("count") for r in result["chunk_reports"]])
-        self.assertEqual("done", self._kinds(self._run_dir(payload))[-1])
+        self.assertEqual("job.done", self._kinds(self._run_dir(payload))[-1])
 
     def test_batch_without_manifest_is_rejected_with_reason(self) -> None:
         """无 manifest 的批量调用要给可读失败，而不是块线程里的 KeyError。"""
@@ -1242,9 +1244,9 @@ class EventTimelineTests(_Base):
         payload, result = self._run_batch(self._QUIET)
         self.assertTrue(result["ok"], result)
         self.assertEqual(self._kinds(self._run_dir(payload)),
-                         ["batch_started", "prepare", "chunk_started", "chunk_done",
-                          "chunk_started", "chunk_done", "chunk_started", "chunk_done",
-                          "done"])
+                         ["job.running", "engine.prepared", "chunk.running", "chunk.done",
+                          "chunk.running", "chunk.done", "chunk.running", "chunk.done",
+                          "job.done"])
 
     def test_busy_daemon_failure_events(self) -> None:
         """daemon busy：保留 prepare 原因，当前块失败并结束批次。"""
@@ -1266,8 +1268,8 @@ class EventTimelineTests(_Base):
             _payload, result = self._run_batch(self._BUSY3)
         self.assertFalse(result["ok"], result)
         self.assertEqual(self._kinds(_payload["manifest"]["run_dir"]),
-                         ["batch_started", "prepare", "chunk_started",
-                          "chunk_failed", "failed"])
+                         ["job.running", "engine.prepared", "chunk.running",
+                          "chunk.failed", "job.failed"])
         self.assertEqual(result["gradle_chunks"], 0)
 
     def test_resume_and_abort_events(self) -> None:
@@ -1316,8 +1318,8 @@ class EventTimelineTests(_Base):
                 "ev-job", Store(self.db), submitted["payload"]))
         run_dir = submitted["payload"]["manifest"]["run_dir"]
         self.assertEqual(self._kinds(run_dir),
-                         ["batch_started", "prepare", "chunk_started", "chunk_done",
-                          "chunk_started", "chunk_failed", "failed"])
+                         ["job.running", "engine.prepared", "chunk.running", "chunk.done",
+                          "chunk.running", "chunk.failed", "job.failed"])
         self.assertFalse(r1["ok"])
 
         retry_id = "ev-job-2"
@@ -1331,11 +1333,11 @@ class EventTimelineTests(_Base):
         self.assertTrue(r2["ok"], r2)
         # 执行块从共享目录恢复，观测账本按 job 隔离：新时间线用 resumed 表示跳过旧 DONE 块。
         self.assertEqual(self._kinds(run_dir),
-                         ["batch_started", "prepare", "chunk_started", "chunk_done",
-                          "chunk_started", "chunk_failed", "failed"])
+                         ["job.running", "engine.prepared", "chunk.running", "chunk.done",
+                          "chunk.running", "chunk.failed", "job.failed"])
         self.assertEqual(self._kinds(retry_timeline),
-                         ["batch_started", "resumed", "prepare", "chunk_started",
-                          "chunk_done", "done"])
+                         ["job.running", "job.resumed", "engine.prepared", "chunk.running",
+                          "chunk.done", "job.done"])
 
     def test_success_trim_keeps_the_two_accounts(self) -> None:
         """成功清场只清**执行产物**：DONE/results 留着会让「再次运行」跳过所有块。"""
@@ -1344,7 +1346,7 @@ class EventTimelineTests(_Base):
         (run_dir / "chunk-01" / "DONE").write_text("", encoding="utf-8")
         (run_dir / "chunk-01" / "results.jsonl").write_text("{}\n", encoding="utf-8")
         (run_dir / "sources.json").write_text("[]", encoding="utf-8")
-        jvm_exec._append_event(run_dir, "batch_started", chunks=1)
+        jvm_exec._append_state(run_dir, "job", "running", chunks=1)
         jvm_exec._record_failures(run_dir, [{"url": "https://b.com", "state": "error"}],
                                   "chunk-01")
 

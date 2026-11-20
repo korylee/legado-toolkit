@@ -29,11 +29,12 @@ from collections.abc import Callable
 from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 
+from core.debug_result import page_map
+
 from core.app_debug import (build_steps, engine_pages, fetch_debug_pages, matched_map,
                             network_entries, runtime_map, structured_map)
 from core.debug_keys import EXPLORE_PREFIX, is_content_key
-from core.fetch import CACHE_AUTO
-from core.paths import ARGS_PARTS, data_path
+from core.paths import ARGS_PARTS, data_path, job_run_dir
 from core import quality as Q
 from core.urls import split_url_options
 
@@ -260,7 +261,9 @@ def verify_generated(source: Dict[str, Any], keyword: str, detail_url: str = "",
     from core import settings_store
 
     src = dict(source or {})
-    proxy = settings_store.resolve_proxy()          # 全局唯一的代理出入口
+    from core.proxy_policy import proxy_for_source
+
+    proxy = proxy_for_source(src)      # 按源判据（`core.proxy_policy`），不是「配了就全走」
     key = (keyword if str(src.get("searchUrl") or "").strip()
            else (detail_url or str(src.get("bookSourceUrl") or "")))
     out = run_jvm_debug(src, key=key, timeout=timeout, proxy=proxy,
@@ -382,10 +385,18 @@ def page_from_engine(url: str, *, timeout: int = 60, render: bool = True,
     probe = {"bookSourceName": "取页探针", "bookSourceUrl": origin,
              "bookSourceType": 0, "exploreUrl": url}
     # 选项挂在**key 的 URL** 上：App 拿它当 mUrl 交给 AnalyzeUrl，那里才认 `,{...}`
-    key = EXPLORE_PREFIX + url + (',{"webView":true}' if render else "")
-    from core import settings_store
+    key_url = url
+    if render:
+        from core.urls import ensure_option
 
-    out = run_jvm_debug(probe, key=key, timeout=timeout, proxy=settings_store.resolve_proxy(),
+        after, _state, why = ensure_option(url, "webView", True)
+        if why:
+            raise RuntimeError("这一页的地址带了解不出的选项，没法挂 webView：%s" % why)
+        key_url = after
+    key = EXPLORE_PREFIX + key_url
+    from core.proxy_policy import proxy_for_source
+
+    out = run_jvm_debug(probe, key=key, timeout=timeout, proxy=proxy_for_source(probe),
                         out_path=data_path("app_probe", "engine_page.ndjson"))
     pages = [p for p in (out.get("pages") or []) if p.get("origin") == "engine"]
     hit = next((p for p in pages if str(p.get("url") or "") == url), None) or (pages[0] if pages else None)
@@ -486,7 +497,7 @@ def _reject_full_page_content(steps: Any, pages: Any) -> None:
     from core.app_debug import (FULL_PAGE_CONTENT_REASON, content_output,
                                 looks_like_full_page)
 
-    by_id = {str(p.get("id") or ""): p for p in (pages or []) if isinstance(p, dict)}
+    by_id = page_map({"pages": pages})
     for step in (steps or []):
         if not isinstance(step, dict) or step.get("name") != "content":
             continue
@@ -555,14 +566,13 @@ def _mark_placeholder(steps: Any) -> None:
             step["verdict"] = Q.VERDICT_UNKNOWN
             step["ok"] = False
             step["detail"] = ("正文规则为空：这次用临时占位规则只取页面材料，正文未验证"
-                              "（写好规则后重调本步）")
+                              "（写好规则后单步调试）")
 
 
 def run_jvm_debug(source: Dict[str, Any],
                   key: str = "我",
                   timeout: int = 60,
                   cookie: str = "",
-                  cache: str = CACHE_AUTO,
                   proxy: str = "",
                   out_path: str = "",
                   run_dir: Optional[pathlib.Path] = None,
@@ -610,8 +620,11 @@ def run_jvm_debug(source: Dict[str, Any],
         return out
     # Web 调试由路由在提交时生成 readiness；CLI/旧调用没有快照时才现场探测。
     # 这样排队后不会因为用户改了设置或 PATH 而换一套 JVM。
-    preflight = (_env_error(readiness_result) if readiness_result is not None
-                 else _env_error())
+    # **回放不过这一关**：它不拉起引擎，`launcher` 自己就是「引擎已跑完」的替身，
+    # 拿 App 源码目录 / SDK 去拦它只会把「本机能看界面」这件事拦掉。
+    preflight = ((None, dict(os.environ)) if launcher
+                 else (_env_error(readiness_result) if readiness_result is not None
+                       else _env_error()))
     if isinstance(preflight, tuple):
         env_err, env_snapshot = preflight
     else:  # 测试/CLI 覆盖旧的提示钩子时仍可直接替换
@@ -628,7 +641,7 @@ def run_jvm_debug(source: Dict[str, Any],
     owns_run_dir = not bool(out_path)
     if owns_run_dir:
         run_dir = pathlib.Path(run_dir) if run_dir else (
-            pathlib.Path(data_path("app_probe", "runs")) / ("debug-" + uuid4().hex))
+            job_run_dir("debug", uuid4().hex, data_path()))
         run_dir.mkdir(parents=True, exist_ok=True)
         ndjson_path = run_dir / "debug.ndjson"
         args_path = run_dir / "args.properties"
@@ -783,7 +796,7 @@ def run_jvm_debug(source: Dict[str, Any],
     try:
         # 引擎取回来的整页（侧车里的 `engine_html`，见 DebugService.EngineHtmlCollector）：
         # 有它就用它——**那是 App 手上的那份**，比我们另抓一遍真，而且不用再发请求
-        out["pages"] = fetch_debug_pages(steps, src, proxy=proxy, cache=cache,
+        out["pages"] = fetch_debug_pages(steps, src, proxy=proxy,
                                          engine_html=engine_pages(meta.get("engine_html")))
         _annotate_render(out["pages"], out)
         _reject_full_page_content(steps, out["pages"])

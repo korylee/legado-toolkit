@@ -1,5 +1,6 @@
 <script setup>
-// 执行时间线（jvm-batch-timeline）：像构建日志一样看批量校验。
+// 执行时间线（jvm-batch-timeline）：像构建日志一样看一次运行。批量校验看的是分块的进度，
+// 调试看的是引擎原文（jobKind=jvm_debug 那条 lane，见下 isRawLane）——同一份观测帧的两种渲染。
 //
 // **本组件不再自己取数**：事件、失败清单、终态都来自 `useJobs` 的那条流
 // （每个任务一条，引用计数共用；见 composables/useJobs.js）。原来的 2 秒轮询 +
@@ -16,6 +17,9 @@ import { executionModeLabel } from "../utils/jobs";
 const props = defineProps({
   jobId: { type: String, default: "" },
   status: { type: String, default: "" },
+  // 任务 kind：决定这条线用哪套词（校验的「共 N 条」与调试的原文线是两件事），
+  // jvm_debug 时线只摆引擎原文，不再摆本地时钟那一列
+  jobKind: { type: String, default: "" },
   // 任务级的执行方式（详情投影）。它决定这次会不会慢，所以摆在时间线头上，
   // 和逐块明细同一处——原来它收在「技术细节」折叠块的最底下，等于看不见
   executionMode: { type: String, default: "" },
@@ -37,15 +41,22 @@ onUnmounted(() => { if (stopWatch) stopWatch(); });
 
 const state = computed(() => frameOf(props.jobId) || emptyRun());
 const status = computed(() => (state.value.job || {}).status || props.status);
-//: 结果态默认收起来：那时用户要读的是变化清单，时间线是排查时才摊开的材料
+//: 收起只在开局按状态与「有没有错误行」定一次（判据见文件末尾的 watch）
 const collapsed = ref(false);
+//: 用户点过一次折叠/展开，之后新行与状态变化都不再替他改
+const touched = ref(false);
 const expanded = ref("");
 const listEl = ref(null);
 
-const lines = computed(() => (state.value.events || []).map((ev) => ({
-  seq: ev.seq, ts: ev.ts, kind: ev.kind, index: ev.index,
-  ...formatTimelineEvent(ev),
-})));
+const lines = computed(() => (state.value.events || []).map((ev) => {
+  const kind = (ev.entity === "chunk" && ev.to === "failed")
+    ? "chunk_failed" : (ev.kind || `${ev.entity}_${ev.to}`);
+  const index = (ev.data && ev.data.index != null) ? ev.data.index : ev.index;
+  return {
+    seq: ev.seq, ts: ev.ts, kind, index,
+    ...formatTimelineEvent(ev, { jobKind: props.jobKind }),
+  };
+}));
 //: 跟随最新（判据与调试的时间线共用一份，见 composables/useFollowScroll）
 const { following, onScroll, followLatest } = useFollowScroll(listEl, lines);
 const failures = computed(() => ({
@@ -53,6 +64,9 @@ const failures = computed(() => ({
   truncated: state.value.failuresTruncated,
   items: state.value.failures || [],
 }));
+//: 线里有没有坏消息：错误行（含调试的引擎原话异常行）或失败清单有条目
+const hasError = computed(() =>
+  lines.value.some((l) => l.tone === "error") || failures.value.items.length > 0);
 
 const hhmmss = (ts) => {
   if (!ts) return "--:--:--";
@@ -67,6 +81,8 @@ const logOf = (index) => {
   return report.gradle.stderr || report.gradle.stdout || "";
 };
 
+// 调试这条线摆的是引擎原文（自带相对秒），一行里出现两个时间没法读，所以不摆时间戳列
+const isRawLane = computed(() => props.jobKind === "jvm_debug");
 //: 执行方式的中文词（「Gradle 回退」是最要紧的那一档——它意味着这次会慢）
 const modeLabel = computed(() => executionModeLabel(props.executionMode));
 //: 渲染前先归组：块结构是模板与样式共用的判据（见 utils/jobTimeline 的 groupTimelineLines）
@@ -75,17 +91,30 @@ const failureTotal = computed(() => failures.value.total || 0);
 const notShown = computed(() =>
   Math.max(failureTotal.value - (failures.value.items || []).length, 0));
 
-//: 开局与终态都按状态收起：终态时主视线归结论（变化清单），展开时间线是排查动作
-watch(status, (value) => { collapsed.value = TERMINAL.includes(value); },
-      { immediate: true });
+/**
+ * 默认收起的判据：终态**且线里没有错误行**才收——有失败时这条线就是原因本身，弹窗里
+ * 没有第二处说它，收着等于要用户点一下才知道坏在哪。
+ * 判据要读错误行，而错误行可能比终态那一帧晚到（弹窗是事后呼出的：状态来自任务行，
+ * 事件还在流上爬），所以 watch 源带上 hasError；`touched` 保证这只持续到用户动手之前。
+ */
+watch([status, hasError], () => {
+  if (touched.value) return;
+  collapsed.value = TERMINAL.includes(status.value) && !hasError.value;
+}, { immediate: true });
+
+/** 折叠入口自己接一下：这是用户的第一次表态，之后机器不再改他的选择。 */
+function toggleCollapsed() {
+  touched.value = true;
+  collapsed.value = !collapsed.value;
+}
 </script>
 
 <template>
-  <div class="job-timeline" :class="{ 'is-collapsed': collapsed }">
+  <div class="job-timeline" :class="{ 'is-collapsed': collapsed, 'lane-raw': isRawLane }">
     <div class="job-timeline-head">
       <!-- 折叠入口是**按钮**：原来那个 span 键盘到不了、也没有焦点环 -->
       <button type="button" class="muted job-timeline-toggle" :aria-expanded="!collapsed"
-              @click="collapsed = !collapsed">
+              @click="toggleCollapsed">
         执行时间线<span class="job-timeline-chevron" :class="{ 'is-open': !collapsed }">▸</span>
         <span v-if="collapsed && lines.length">{{ lines.length }} 行</span>
       </button>
@@ -186,6 +215,11 @@ watch(status, (value) => { collapsed.value = TERMINAL.includes(value); },
   border-left: 2px solid var(--el-border-color-extra-light);
 }
 .job-timeline-ts { color: var(--el-text-color-secondary); }
+/* 调试那条线摆的是引擎原文，原文自己带 `[mm:ss.SSS]` 相对秒：再摆一列本地时钟就是
+   一行两个时间，读不出该看哪个（相对秒才看得出「哪一段慢」）。藏列的同时把网格
+   降成两列，别留一个空槽。 */
+.job-timeline.lane-raw .job-timeline-line { grid-template-columns: 1fr auto; }
+.job-timeline.lane-raw .job-timeline-ts { display: none; }
 .job-timeline-log-toggle { margin-left: 8px; }
 /* 异常行给整行淡底 + 左侧色条：批量校验时用户的动作就是扫一眼有没有红的，
    只染文字色不够——一屏几十行里找不出来。写在 is-nested 之后，异常优先级更高。 */

@@ -21,7 +21,6 @@ const LAYER_LABELS = {
 
 //: 默认材料的优先序：**先看这一步独有的那份**（L3 看运行时形状、L4 看接口条目、
 //: 正文看取到的全文），大纲/命中片段是各步都有的兜底。
-const PREFERRED = ["runtime", "network", "content", "outline", "matched", "page"];
 
 function isFilled(value) {
   return !!value && typeof value === "object" && Object.keys(value).length > 0;
@@ -30,16 +29,15 @@ function isFilled(value) {
 /**
  * 这一步的材料标签（有序）。``name`` 是步名（`core.app_debug.SEGMENT_NAMES` 的取值）。
  *
- * 大纲 / 命中片段 / 页面原文三份**恒在**（各自的空态会说清为什么没有：连 App 通道
- * 取不到命中片段、这一步没抓到页面……「为什么没有」本身是信息）；其余三份只在
- * 真有的时候出现。
+ * **真有的才出档**：``matched`` 是这一步有没有命中 DOM（``steps[].matched_html``），
+ * 空的一律不出「命中片段」——很多源本来就算不出命中片段（App 通道不推、末段是认不出
+ * 的动作 / 单段规则 / 整段 ``<js>``），摆一个点开是空的档，读起来像引擎没给。
+ * 大纲 / 页面原文仍恒在（各自的空态会说清为什么没有）。
  */
-export function materialTabs({ name = "", content = null, runtime = null, network = null } = {}) {
-  const tabs = [
-    { value: "outline", label: "大纲" },
-    { value: "matched", label: "命中片段" },
-    { value: "page", label: "页面原文" },
-  ];
+export function materialTabs({ name = "", content = null, runtime = null, network = null, matched = false } = {}) {
+  const tabs = [{ value: "outline", label: "大纲" }];
+  if (matched) tabs.push({ value: "matched", label: "命中片段" });
+  tabs.push({ value: "page", label: "页面原文" });
   // 正文全文只有正文步有；接口条目是**运行级**材料（本次运行最后一次渲染发过的请求，
   // 通常就是正文页那一次），所以也只挂在正文步上——挂到别的步上是把材料说错地方
   if (name === "content" && content && content.hasText) {
@@ -52,11 +50,17 @@ export function materialTabs({ name = "", content = null, runtime = null, networ
   return tabs;
 }
 
-/** 该步默认先看哪一份：`PREFERRED` 里第一个存在的；一份都没有则空串。 */
-export function preferredMaterial(tabs) {
-  const values = (tabs || []).map((tab) => tab && tab.value).filter(Boolean);
-  return PREFERRED.find((value) => values.includes(value)) || values[0] || "";
-}
+//: 每档材料在档位行下面补的**一句说明**（**不重复档名**，档名已经在按钮上）：
+//: 哪一份是取证（可能不全）、哪一份是完整材料，必须自报，否则「片段里有 3 条」
+//: 会被读成「引擎只取到 3 条」。工作台与编辑页共用这一份。
+export const MATERIAL_NOTES = {
+  outline: "标签 · class · 层级；括号里的短文本就是判据",
+  page: "显示已格式化，复制的是原文",
+  matched: "取证视图，可能不全（命中的是规则选中的那块 DOM）",
+  content: "引擎这次取到的全文",
+  runtime: "只采类型 / 键名 / 计数，不采值",
+  network: "本次运行最后一次渲染发过的请求",
+};
 
 /** 一条证据行 → 一句话（`why` + `note` + 出处）。出处要能指回去复核（AGENTS #4）。 */
 function evidenceLine(item) {
@@ -227,42 +231,12 @@ export function renderLine(page) {
 //: 快验答不了不是「这条规则坏了」，句子必须说清楚是「快验测不了」。
 export const UNFAITHFUL_TEXT = {
   rule_empty: "这一行还没有规则",
-  material_is_script: "这一步的材料是页面脚本的输出",
-  result_absent: "这一步的材料里没有脚本产出",
-  page_vars_absent: "这一步没采到页面变量，快验跑不了这段脚本——重调整步让引擎采一次",
+  material_is_script: "材料是页面脚本的输出，不是 DOM",
+  result_absent: "材料里没有脚本产出",
+  page_vars_absent: "没采到页面变量，快验跑不了这段脚本——让引擎重跑一次才采得到",
   needs_container: "这是条目内规则，要连着本段的列表容器一起验（补全整段时会自动带上）",
   target_in_runtime: "这一页的目标由运行时对象或接口给出，这份材料里读不到它——不是规则没选中。要看它，去连 App 调试或让本机引擎渲染这一页",
 };
-
-//: 快验答不忠实的组合（材料种类 × 规则形态）。**判据在后端**：`core.material.MATERIALS`
-//: 每行的 `allows` 经 `can_fast_verify()` 算出来的那几对（`core/rule_try.py` 里那份是
-//: 原因码，不是这张表）。这里只为「不给一个点了才知道答不了的按钮」，逐项比对钉在
-//: `tests/test_jvm_debug_contract.py`。表外一律照跑（`unknown` 不在表里：侧车只记最后一次
-//: 渲染的事实，非末页永远 unknown）。
-export const UNFAITHFUL_PAIRS = [
-  ["webjs_output", "selector"],
-  ["rendered_dom", "js_result"],
-  ["static_html", "js_result"],
-  ["fetched_html", "js_result"],
-];
-
-/** 规则形态（与后端 `core.rule_try.rule_shape` 同构）：容器 / 选择器 / 读 result / 其他。 */
-function ruleShape(rule) {
-  const text = String(rule || "").trim();
-  if (!text) return "empty";
-  if (text.startsWith("@js:")) return text.includes("result") ? "js_result" : "js_other";
-  // 列表容器规则（`class.list@tag.a`）：末段仍是选择器，不是取值
-  if (/@(tag|class|id)\./.test(text)
-    && !/@(text|href|src|textNodes|ownText|html)$/.test(text)) return "container";
-  return "selector";
-}
-
-/** 这一行的材料与规则形态对得上吗——对不上就不给「验证」按钮（判据在后端）。 */
-export function canFastVerify(materialKind, rule) {
-  const shape = ruleShape(rule);
-  if (shape === "empty") return false;
-  return !UNFAITHFUL_PAIRS.some(([kind, s]) => kind === materialKind && s === shape);
-}
 
 //: 侧车 `shadow_last_reason` 的码 → 人话。**认不出的原样显示**：那是「对端多了一个码」，
 //: 藏起来就没人知道要补这一条（AGENTS #4）。

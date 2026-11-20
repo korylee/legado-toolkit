@@ -48,6 +48,8 @@ WEBVIEW_STEP = {
              "stats": {"links": 3, "images": 0, "images_with_src": 0}},
     "channel": "jvm",
     "signals": {"can_suggest": True, "llm_ready": True},
+    #: 本机渲染能力在：取证走 jvm 的渲染形态（key 挂 webView），不是另开通道
+    "capabilities": {"jvm_debug": True, "app_debug": True, "webview_runtime": True},
 }
 
 
@@ -108,10 +110,23 @@ class DecisionGapTests(unittest.TestCase):
         """
         plan = plan_for(WEBVIEW_STEP, webview_unsupported=True)
         self.assertEqual(plan["gap"]["code"], "webview_unsupported")
-        self.assertEqual(plan["probe"], {"kind": "app"})
+        # 本机渲染就是 jvm 通道的渲染形态：key 挂 webView，不另开通道
+        self.assertEqual(plan["probe"], {"kind": "jvm", "render": True})
         self.assertIsNone(plan["fix"])
         self.assertIn("no_hit", [g["code"] for g in plan["deferred_gaps"]],
                       "规则类缺口要降级进折叠，不许抢主动作")
+
+    def test_no_probe_channel_is_said_not_offered(self):
+        """两条取证通道都不具备：不给点了没用的按钮，给原因码。"""
+        plan = plan_for(WEBVIEW_STEP, webview_unsupported=True, capabilities={})
+        self.assertIsNone(plan["probe"])
+        self.assertEqual(plan["probe_reason"], "no_probe_channel")
+
+    def test_app_is_the_fallback_when_local_render_is_missing(self):
+        """本机渲染不可用才退到 App（App 逐步退场：它是补充通道，不是默认）。"""
+        plan = plan_for(WEBVIEW_STEP, webview_unsupported=True,
+                        capabilities={"app_debug": True})
+        self.assertEqual(plan["probe"], {"kind": "app"})
 
     def test_webview_unsupported_absent_means_no_such_gap(self):
         """没给这个事实就不许出现（读不到 ≠ 有，AGENTS #12），按原来的判据走。"""
@@ -262,6 +277,13 @@ class AgentPlanRouteTests(unittest.TestCase):
         self.assertEqual(out["gap"]["code"], "rule_missing")
         self.assertEqual(out, plan_for(POCKET_COMIC))
 
+    def test_webview_fact_and_capabilities_survive_the_endpoint(self):
+        """`webview_unsupported` 与 `capabilities` 必须原样过来：漏了字段=静默丢事实。"""
+        body = AgentPlanRequest(**{**WEBVIEW_STEP, "webview_unsupported": True})
+        out = asyncio.run(agent_plan(body))
+        self.assertEqual(out["gap"]["code"], "webview_unsupported")
+        self.assertEqual(out["probe"], {"kind": "jvm", "render": True})
+
 
 class FrontendWordTableParityTests(unittest.TestCase):
     """跨语言契约：后端出的**缺口码**，前端消费方必须逐项覆盖。
@@ -326,7 +348,7 @@ class ExecutionActionParityTests(unittest.TestCase):
             self.assertTrue(kinds, "路由动作 %s 没有展开出执行 kind" % action)
 
     def test_model_call_actions_are_exactly_the_spending_ones(self):
-        """发模型请求的动作与 /suggest-rule 的「花钱须显式触发」边界对齐：不多、不少。"""
+        """发模型请求的动作与「花钱须显式触发」的边界对齐：不多、不少。"""
         from core import agent_actions
 
         spending = sorted(a for a, b in agent_actions.ACTION_BUDGET.items()

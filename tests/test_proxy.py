@@ -130,22 +130,29 @@ class ArgsFileTests(unittest.TestCase):
 class EngineWiringTests(unittest.TestCase):
     """两条引擎路与生成链都要走它——「我们走代理、App 不走」是查不出来的不一致。"""
 
-    def test_the_debug_endpoint_passes_the_global_proxy(self):
+    def test_the_debug_endpoint_passes_it_per_source(self):
+        """调试入口走**按源判据**，不是无条件套全局代理。
+
+        以前这三条把「配了就全走」钉成源码文本——那正是踩过的坑（代理是死端口时
+        整条链一次都跑不起来）。判据现在与批量校验、生成链同一份：`proxy_for_source`。
+        """
         src = (pathlib.Path(__file__).parent.parent / "backend/api/rules.py").read_text(
             encoding="utf-8")
-        self.assertIn("resolve_proxy()", src, "/rules/jvm-debug 没把全局代理交下去")
+        self.assertIn("proxy_for_source(", src, "/rules/jvm-debug 没按源判据取代理")
+        self.assertNotIn("proxy=resolve_proxy()", src,
+                         "无条件套全局代理：死端口会让整条链一次都跑不起来")
 
     def test_the_batch_exporter_applies_it_per_source(self):
         src = (pathlib.Path(__file__).parent.parent / "backend/jobs/jvm_exec.py").read_text(
             encoding="utf-8")
-        self.assertIn("apply_proxy_header(row, proxy)", src,
-                      "批量校验导出的源没带代理（那就会「批量校验没走、调试走了」）")
+        self.assertIn("apply_proxy_header(row, proxy_for_source(row))", src,
+                      "批量校验没逐源判代理（配了代理不等于每个源都该走它）")
 
     def test_the_generation_chain_reads_it_too(self):
         src = (pathlib.Path(__file__).parent.parent / "core/jvm_debug.py").read_text(
             encoding="utf-8")
-        self.assertGreaterEqual(src.count("resolve_proxy()"), 2,
-                                "生成链取页（page_from_engine）与验证（verify_generated）都要读")
+        self.assertNotIn("settings_store.resolve_proxy()", src,
+                         "生成链取页与验证也要按源判据，不能无条件读全局代理")
 
 
 if __name__ == "__main__":

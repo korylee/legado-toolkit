@@ -36,7 +36,7 @@ export function snapshotRuleGroups(form, mapping = GROUP_TO_STEPS) {
  * 算出已过期的步骤名集合。
  * @param {object|null} snapshot 验证时刻的快照（snapshotRuleGroups 的返回值）
  * @param {object} current 当前的规则组
- * @param {Iterable<string>} refreshed 已点过「重新调试本步」、拿到新结论的步骤
+ * @param {Iterable<string>} refreshed 已点过单步调试、拿到新结论的步骤
  * @param {object} [mapping] 规则组→步骤映射；不传用下发的（node 测试显式传）
  */
 export function staleVerifySteps(snapshot, current, refreshed = [], mapping = GROUP_TO_STEPS) {

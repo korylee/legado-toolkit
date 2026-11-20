@@ -28,7 +28,7 @@ class RunEventsTests(unittest.TestCase):
         self.run_dir = self.root / "batch-x"
         self.run_dir.mkdir(parents=True)
         #: 触发一次事件写入，失败清单的目录才存在（run_events 不做 mkdir）
-        run_events.append_event(self.run_dir, "batch_started", chunks=2)
+        run_events.append_state(self.run_dir, "job", "running", chunks=2)
 
     def _lines(self, name: str):
         path = self.run_dir / name
@@ -36,12 +36,13 @@ class RunEventsTests(unittest.TestCase):
                 if l.strip()]
 
     def test_events_carry_kind_and_timestamp(self) -> None:
-        run_events.append_event(self.run_dir, "chunk_done", index=1, count=25)
+        run_events.append_state(self.run_dir, "chunk", "done", index=1, count=25)
         got = self._lines(run_events.EVENTS_NAME)
-        self.assertEqual(got[0]["kind"], "batch_started")
+        self.assertEqual((got[0]["entity"], got[0]["to"]), ("job", "running"))
         self.assertIsInstance(got[0]["ts"], float)
-        self.assertEqual((got[1]["kind"], got[1]["index"], got[1]["count"]),
-                         ("chunk_done", 1, 25))
+        self.assertEqual((got[1]["entity"], got[1]["to"],
+                          got[1]["data"].get("index"), got[1]["data"].get("count")),
+                         ("chunk", "done", 1, 25))
 
     def test_record_failures_keeps_only_not_ok(self) -> None:
         run_events.record_failures(self.run_dir, [
@@ -78,7 +79,7 @@ class RunEventsTests(unittest.TestCase):
     def test_trim_preserves_retry_attempt_ledgers(self) -> None:
         attempt = self.run_dir / "attempts" / "retry-1"
         attempt.mkdir(parents=True)
-        run_events.append_event(attempt, "batch_started", chunks=2)
+        run_events.append_state(attempt, "job", "running", chunks=2)
         (self.run_dir / "chunk-01").mkdir()
         (self.run_dir / "chunk-01" / "DONE").write_text("", encoding="utf-8")
 

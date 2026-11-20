@@ -1,5 +1,5 @@
 // verifyFreshness 的断言（strengthen-src）：过期判据是「分步」的——改哪组规则只
-// 过期映射到的步骤，没改的结论继续可用；点过「重新调试本步」的步骤不再标过期。
+// 过期映射到的步骤，没改的结论继续可用；点过单步调试的步骤不再标过期。
 // 这三条就是验收原文，倒着写会让「改一个字段整份作废」或「改了还显示绿色」复活。
 //
 // 映射（规则组→步骤）由后端 core/verify.py 唯一定义、GET /api/rules/meta 下发；
@@ -51,7 +51,7 @@ test("未改动的步骤结论保留可用", () => {
   assert.ok(!stale.has("toc"));
 });
 
-test("重新调试过的步骤不再标过期；没重验的仍过期", () => {
+test("重跑过的步骤不再标过期；没重验的仍过期", () => {
   const snap = snapshotRuleGroups(RULES, MAPPING);
   const changed = {
     ...RULES,

@@ -6,6 +6,7 @@
 //   ② 取消的后果说明要按任务类型分开——批量校验是块级中止，说成「立刻停」等于让人以为按钮坏了。
 import test from "node:test";
 import assert from "node:assert/strict";
+import { jobStatusText } from "./statusCatalog.js";
 import {
   categoryKinds,
   executionModeLabel,
@@ -19,7 +20,6 @@ import {
   jobKindLabel,
   jobProgressStatus,
   jobSpentText,
-  jobStatusLabel,
   jobStatusType,
 } from "./jobs.js";
 
@@ -65,9 +65,9 @@ test("其他类型的取消说明不借用批量校验那套说法", () => {
 });
 
 test("状态与类型都有中文词，未知值原样透出不伪装", () => {
-  assert.equal(jobStatusLabel("running"), "运行中");
+  assert.equal(jobStatusText("running"), "运行中");
   assert.equal(jobKindLabel("jvm_run"), "本机引擎校验");
-  assert.equal(jobStatusLabel("weird"), "weird");
+  assert.equal(jobStatusText("weird"), "weird");
   assert.equal(jobKindLabel("weird"), "weird");
   assert.equal(jobStatusType("done"), "success");
   assert.equal(jobStatusType("failed"), "danger");

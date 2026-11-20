@@ -9,39 +9,48 @@
 // 事实与判据分离的收益：同一次调试里「下一步做什么」只有一处判据，界面不再自己判断。
 
 //: 缺口码 → 一句话。**必须与 `core/agent_plan.GAP_CODES` 逐码对齐**（契约测试钉住）。
-//: 句子里带可执行的东西（加什么、点哪里），不解释机制。
+//: 句子里带可执行的东西（加什么、点哪里），不解释机制。`{step}` 是**当前步骤名**
+//: （搜索 / 详情 / 目录 / 正文），由调用侧（`gapLine` 的第二个参数）传进来——
+//: 动作名不点对象的话，没人知道要跑的是哪一步。
 const GAP_TEXT = {
-  no_engine: "这一步还没跑过：先跑一次本机调试",
-  rule_missing: "这一步的规则是空的：先写一条再重调本步",
-  page_not_recorded: "引擎没为这一步记录页面：先把它跑起来",
-  no_url: "引擎没请求这一步的页面，也没有可用的上游链接：先检查上一步",
-  page_fetch_missing: "页面没取回来：重调本步再试",
+  no_engine: "还没跑过{step}：先跑一次本机调试",
+  rule_missing: "{step}的规则是空的：先写一条，再调试{step}",
+  page_not_recorded: "引擎没为{step}记录页面：先把它跑起来",
+  no_url: "引擎没请求{step}的页面，也没有可用的上游链接：先检查上一步",
+  page_fetch_missing: "页面没取回来：调试{step}再试",
   webview_unsupported: "这一段用到了本机没覆盖的页面能力：连 App 调试取证",
-  render_missing: "这一页要渲染才取得到正文：让 AI 补全补上这一步的取数方式，再重调本步",
-  no_wanted_nodes: "这一页没有这类节点：改选择器没用，先看这一步该不该换取数方式",
+  render_missing: "这一页要渲染才取得到{step}：让 AI 补全补上取数方式，再调试{step}",
+  no_wanted_nodes: "这一页没有这类节点：改选择器没用，先看{step}该不该换取数方式",
   runtime_missing: "内容在页面运行时里：先取运行时材料（本机渲染或连 App 调试）",
   no_hit: "规则在这份页面上一条都没选中：改选择器，或让 AI 提议一条",
-  fail_content: "取到了但判定不达标：改规则后重调本步",
-  stale: "规则改过，旧结论不作数：重调本步",
-  unknown: "引擎暂时判不了这一步：看材料与事件流",
+  fail_content: "取到了但判定不达标：改规则后调试{step}",
+  stale: "规则改过，旧结论不作数：调试{step}",
+  unknown: "引擎暂时判不了{step}：看材料与事件流",
 };
+
+//: 拿不到步骤名时（非步骤上下文 / 单测）的兜底对象词
+const STEP_FALLBACK = "该步";
 
 //: 渲染声明（URL 规则末尾的请求选项）**不写进给用户看的那句话**：落源这件事由程序做
 //: （`backend/jobs/agent_loop_job.py` 落 webView + 用改后的源复核，只有复核通过才交回
 //: 前端草稿），让用户照抄一段语法本来就是最后手段。这条与「渲染升级」同一件事
 //: （`backend/jobs/debug_materials.upgraded_material` 判为需要渲染就带 webView 重取一次）——
-//: **但那条今天只挂在 AI 补全链上**：所以句子指向 AI 补全，而不是「重调本步就能好」。
+//: **但那条今天只挂在 AI 补全链上**：所以句子指向 AI 补全，而不是「跑一次调试就能好」。
 
 /**
  * 按缺口码取一句话（没有缺口 → null）。
  *
  * 只回「是哪一档、该说什么」：界面一次只说一条（AGENTS #24），其余缺口由后端放在
  * `deferred_gaps` 里备查——**不在这里折叠展示**（现在没有折叠位，摆出来就是第二遍）。
+ *
+ * `stepLabel` = 当前步骤名（`utils/steps.STEP_LABELS` 的取值），填进句子里的 `{step}`。
  */
-export function gapLine(plan) {
+export function gapLine(plan, { stepLabel = "" } = {}) {
   const code = String(((plan || {}).gap || {}).code || "");
   if (!code) return null;
-  return { code, text: GAP_TEXT[code] || code };
+  const text = (GAP_TEXT[code] || code)
+    .replaceAll("{step}", stepLabel || STEP_FALLBACK);
+  return { code, text };
 }
 
 /**

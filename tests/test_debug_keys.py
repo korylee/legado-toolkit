@@ -7,7 +7,7 @@
 
 import unittest
 
-from core.debug_keys import EXPLORE_PREFIX, TARGETS, build_key
+from core.debug_keys import EXPLORE_PREFIX, TARGETS, build_key, step_for_target
 
 
 class BuildKeyTests(unittest.TestCase):
@@ -22,6 +22,12 @@ class BuildKeyTests(unittest.TestCase):
         self.assertEqual(build_key("toc", "/b/1/", keyword="kw"), "++/b/1/")
         self.assertEqual(build_key("content", "/b/1/c1.html", keyword="kw"),
                          "--/b/1/c1.html")
+
+    def test_target_to_step_reverse(self):
+        """渲染入口拿的是 target 词，render_key 要 step 词：只有 info↔bookUrl 不同。"""
+        self.assertEqual(step_for_target("info"), "bookUrl")
+        self.assertEqual(step_for_target("content"), "content")
+        self.assertEqual(step_for_target("nope"), "nope")
 
     def test_hand_copied_prefix_is_stripped_once(self):
         """手抄 URL 常把 ++ / -- 一起带上；只去一次（removePrefix 语义），

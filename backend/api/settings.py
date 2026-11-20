@@ -9,6 +9,8 @@
 这与 AGENTS.md 硬性约定 #7（系统标签枚举只在后端定义）是同一类规则。
 """
 
+import time
+
 from fastapi import APIRouter, HTTPException
 
 from backend.schemas import SettingsPatch
@@ -73,3 +75,39 @@ def patch_settings(body: SettingsPatch):
 @router.post("/reset")
 def reset_settings():
     return _payload(settings_store.reset())
+
+
+@router.post("/proxy-test")
+def proxy_test():
+    """测代理端口通不通（**只测 TCP 端口**，不做 HTTP CONNECT 协商）。
+
+    回的是**状态事实**：``available`` 是判据，``elapsed_ms`` 是端口应答耗时
+    （不可用时不给——没有意义的数），``detail`` 是**原始异常那一行**
+    （``ConnectionRefusedError: [WinError 10061] …``）——「端口没开」和「代理在后面
+    但没应答」是两种问题，只有原文分得开，所以不在这里转述成人话。
+
+    这里**自己探测**而不是调 `proxy_reachable`：那个函数把异常吞成布尔，
+    而这个端点恰恰要那句异常。只差「收不收异常」，犯不上为它改公共判据的签名。
+
+    为什么只测端口：CONNECT 协商要多几百毫秒，还会把「我要试试通不通」这件事本身
+    变成一次网络依赖；端口不可达已经足够说明「这一路现在不能用」。
+    """
+    import socket
+    from urllib.parse import urlsplit
+
+    from core.settings_store import resolve_proxy
+
+    proxy = resolve_proxy()
+    if not proxy:
+        return {"available": False, "elapsed_ms": None, "detail": "没有配置代理地址"}
+    parts = urlsplit(proxy if "://" in proxy else "http://" + proxy)
+    host, port = parts.hostname or "", parts.port or 80
+    started = time.monotonic()
+    try:
+        with socket.create_connection((host, port), timeout=1.0):
+            return {"available": True,
+                    "elapsed_ms": round((time.monotonic() - started) * 1000),
+                    "detail": ""}
+    except OSError as e:
+        return {"available": False, "elapsed_ms": None,
+                "detail": "%s: %s" % (type(e).__name__, e)}

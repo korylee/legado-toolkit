@@ -16,9 +16,10 @@ import traceback
 import uuid
 import weakref
 from contextlib import asynccontextmanager
-from typing import Any, Awaitable, Callable, Dict, Optional
+from collections.abc import Callable
+from typing import Any, Awaitable, Dict, Optional
 
-from core.paths import data_dir
+from core.paths import data_dir, runs_dir
 from core.store import ACTIVE_JOB_STATUSES, Store, now
 
 #: 正在运行的任务 {job_id: asyncio.Task}
@@ -217,7 +218,21 @@ async def run_in_lane(name: str, kind: str, fn: Callable, *args, **kwargs):
 
 
 def register(kind: str):
+    """把一个**协程函数**注册成任务体。
+
+    **当场判它是不是协程**，不是等导入后再扫一遍：错误就发生在这一行装饰，报错栈
+    直接指到那里。踩过的坑（2026-10-28）：把一个辅助函数插到 `@register(...)` 和
+    真正的 job 之间，装饰器就落到了辅助函数上——任务一跑 `await HANDLERS[kind](...)`，
+    拿到的是辅助函数的**返回值**（一个 str），报「'str' object can't be awaited」；
+    而且要等真跑一次任务才暴露（所有用例都直接调 job 函数，绕过了 HANDLERS）。
+    """
+    import inspect
+
     def deco(fn):
+        if not inspect.iscoroutinefunction(fn):
+            raise TypeError(
+                "任务 %r 注册的不是协程函数（%s）——装饰器可能落到了别的函数上"
+                % (kind, getattr(fn, "__name__", fn)))
         HANDLERS[kind] = fn
         return fn
     return deco
@@ -262,10 +277,25 @@ def update_phase(job_id: str, phase: str) -> None:
         st.update_job(job_id, phase=phase)
 
 
-def update_progress(job_id: str, progress: int) -> None:
-    """把进度写入任务表；短连接的理由同 update_phase。"""
+def update_stage(job_id: str, index: int, total: int, phase: str) -> None:
+    """**段级**进度：一次写全（第几段 / 共几段 / 段名）。
+
+    一个任务分多段串行跑时（一键生成的四段），界面要知道「跑到第几段」而不是
+    「第几本」。这三个数字是任务行的既有字段，别的任务也在用同一套，界面不必
+    再解析事件流自己数——那是把已经算过的东西在浏览器里重算一遍。
+    """
     with Store() as st:
-        st.update_job(job_id, progress=progress)
+        st.update_job(job_id, phase=phase, progress=int(index), total=int(total),
+                      progress_kind="step")
+
+def update_progress(job_id: str, progress: int) -> None:
+    """把进度写入任务表；短连接的理由同 update_phase。
+
+    语义固定为 ``count``：调用方（批量校验）数的是**已处理条数**，等量切分，
+    百分比有意义。流水线段（`update_stage`）才是 ``step``。
+    """
+    with Store() as st:
+        st.update_job(job_id, progress=int(progress), progress_kind="count")
 
 
 async def _run(job_id: str, kind: str, payload: Dict[str, Any],
@@ -294,7 +324,10 @@ async def _run(job_id: str, kind: str, payload: Dict[str, Any],
                              else "preparing_engine")
             st.update_job(job_id, status="running")
             result = await HANDLERS[kind](job_id, st, payload)
-            st.update_job(job_id, status="done", result=result or {})
+            if kind == "jvm_debug" and str((result or {}).get("error") or "").strip():
+                st.update_job(job_id, status="failed", result=result or {})
+            else:
+                st.update_job(job_id, status="done", result=result or {})
         except asyncio.CancelledError:
             st.update_job(job_id, status="cancelled")
             raise
@@ -364,7 +397,7 @@ def sweep_run_dirs() -> int:
 
     只认本工具链创建的 ``batch-*`` / ``debug-*`` / ``agent-*``，不碰别的目录。
     """
-    root = pathlib.Path(data_dir()) / "app_probe" / "runs"
+    root = runs_dir(data_dir())
     if not root.is_dir():
         return 0
     cutoff = time.time() - ORPHAN_RUN_DIR_HOURS * 3600

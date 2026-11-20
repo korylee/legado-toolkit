@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  canFastVerify, layerRow, materialOrigin, materialTabs, networkText, preferredMaterial,
+  layerRow, materialOrigin, materialTabs, networkText,
   renderLine, runtimeText, verifyAction,
 } from "./debugMaterial.js";
 
@@ -54,28 +54,13 @@ test("the action follows material + layer, not the rule", () => {
   assert.equal(verifyAction({ layer: "L2", origin: "engine" }).kind, "verify");
 });
 
-test("快验按钮跟材料 × 规则形态走，答不了就不给按钮", () => {
-  // 材料是页面脚本的输出：选择器解的是 URL 列表 → 不给按钮
-  assert.equal(canFastVerify("webjs_output", "class.a@text"), false);
-  // 同一份材料 + 读 result 的规则：忠实
-  assert.equal(canFastVerify("webjs_output", '@js:result.split("\\n")'), true);
-  // 材料是 DOM：选择器忠实，读 result 的规则不忠实
-  assert.equal(canFastVerify("rendered_dom", "class.a@text"), true);
-  assert.equal(canFastVerify("rendered_dom", '@js:result.split("\\n")'), false);
-  // 说不清时不拦（侧车只记最后一次渲染，非末页永远 unknown）；空规则不给按钮
-  assert.equal(canFastVerify("", "class.a@text"), true);
-  assert.equal(canFastVerify("unknown", "class.a@text"), true);
-  assert.equal(canFastVerify("rendered_dom", "  "), false);
-});
-
-test("only materials that exist get a tab; the most specific one opens first", () => {
+test("only materials that exist get a tab, most specific first", () => {
   // L3：DOM 里没有可取的东西，这一步的材料是运行时形状
   const l3 = materialTabs({
     name: "content",
     runtime: { params_type: "[object Object]", keys: ["chapter_images"] },
   });
-  assert.deepEqual(l3.map((tab) => tab.value), ["outline", "matched", "page", "runtime"]);
-  assert.equal(preferredMaterial(l3), "runtime");
+  assert.deepEqual(l3.map((tab) => tab.value), ["outline", "page", "runtime"]);
   assert.match(
     runtimeText({
       params_type: "[object Object]", keys: ["chapter_images"],
@@ -86,10 +71,12 @@ test("only materials that exist get a tab; the most specific one opens first", (
 
   // L1 正文档：没有形状也没有接口，材料栏停在「取到了什么」
   const plain = materialTabs({ name: "content", content: { hasText: true } });
-  assert.deepEqual(plain.map((tab) => tab.value), ["outline", "matched", "page", "content"]);
-  assert.equal(preferredMaterial(plain), "content");
-  // 连 App 通道的三份恒在（各自的空态负责说清为什么没有）
-  assert.equal(preferredMaterial(materialTabs({ name: "toc" })), "outline");
+  assert.deepEqual(plain.map((tab) => tab.value), ["outline", "page", "content"]);
+  // 命中片段只在真有命中 DOM 时出档：空的一律不出（App 通道 / 认不出的末段都算空）
+  assert.deepEqual(materialTabs({ name: "toc" }).map((tab) => tab.value),
+                   ["outline", "page"]);
+  assert.deepEqual(materialTabs({ name: "toc", matched: true }).map((tab) => tab.value),
+                   ["outline", "matched", "page"]);
 });
 
 test("interface entries belong to the run's last render, so only the content step shows them", () => {

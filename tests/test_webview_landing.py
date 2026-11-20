@@ -1,108 +1,168 @@
 # -*- coding: utf-8 -*-
-"""自动把「这一页要渲染」落成源上的 webView 选项。
+"""把「这一步要渲染」落成源上的 `webView` 选项，并在**产出那个地址的那一步**复核。
 
-判据与落点都是**上游结构**决定的，不是猜的：
-  - 正文页地址由 ``tocRule.chapterUrl`` 逐章取进 ``BookChapter.url``，``contentDebug``
-    收的就是它（上游 ``BookChapterList.kt:238``）——所以正文要渲染，只能挂那条规则；
-  - 选项的写法是把 ``,{"webView":true}`` **追到每条 URL 尾巴**（``##$##`` 替换），
-    不是拼在规则后面——拼在后面会让引擎把整串当选择器。
+判据与落点都是**上游语法**决定的，不是猜的：
+  - 落点六条 = 上游产出 URL 的规则全集（`searchUrl` / `exploreUrl` /
+    `ruleSearch.bookUrl` / `ruleBookInfo.tocUrl` / `ruleToc.chapterUrl` /
+    `ruleContent.nextContentUrl`）；选项只对「产出的地址会被请求」的规则有意义；
+  - 落法按规则**现有形态**分四种：URL 字面量直接接、已带选项的并进那段 JSON、
+    取值规则加一段行尾替换、已含 `##` 的把选项并进现有 replacement。
 
-钉三件事：落点、幂等、**复核不过必须回滚**（源不能被改坏）。
+两条最容易写错的都钉在这里：① 追加第二段 `,{...}` 会被上游只取第一段而**静默丢掉**；
+② 复核若跑「用地址的那一步」，验的是我们自己喂进去的地址（自问自答）。
 """
 from __future__ import annotations
 
 import unittest
 
 from backend.jobs import debug_materials as DM
-from core.autofill import (WEBVIEW_SUFFIX_REPLACEMENT, rule_path_value,
-                           webview_rule_path)
+from core.autofill import STEP_URL_RULE, patch_url_rule, webview_rule_path
 
 
 def _src(**toc) -> dict:
     return {"bookSourceUrl": "https://x.com", "bookSourceType": 2,
             "searchUrl": "https://x.com/s?q={{key}}",
+            "exploreUrl": "https://x.com/top",
             "ruleSearch": {"bookUrl": "class.a@href"},
             "ruleBookInfo": {"tocUrl": ""},
-            "ruleToc": {"chapterList": "class.ch", "chapterUrl": toc.get(
-                "chapterUrl", "tag.a@href")}}
+            "ruleToc": {"chapterList": "class.ch",
+                        "chapterUrl": toc.get("chapterUrl", "tag.a@href")}}
 
 
 class LandingTests(unittest.TestCase):
-    def test_content_lands_on_chapter_url(self):
-        """正文 URL 只从 `chapterUrl` 来（上游结构），落点没有别的可能。"""
-        self.assertEqual(webview_rule_path(_src(), "content"), "ruleToc.chapterUrl")
+    def test_landing_table_is_the_url_rules_upstream_produces(self):
+        self.assertEqual(sorted(STEP_URL_RULE), [
+            "bookUrl", "content", "explore", "nextContent", "search", "toc"])
 
-    def test_toc_falls_back_to_detail_when_toc_url_is_empty(self):
+    def test_toc_falls_back_to_the_detail_rule_when_toc_url_is_empty(self):
         """`tocUrl` 为空时目录页就是详情页的产出：挂到一条不存在的规则上等于没做。"""
         self.assertEqual(webview_rule_path(_src(), "toc"), "ruleSearch.bookUrl")
         with_url = _src()
         with_url["ruleBookInfo"]["tocUrl"] = "class.toc@href"
         self.assertEqual(webview_rule_path(with_url, "toc"), "ruleBookInfo.tocUrl")
 
-    def test_option_is_appended_to_every_url_not_to_the_rule(self):
-        out = DM.apply_webview(_src(), "content")
-        self.assertEqual(out["after"], "tag.a@href" + WEBVIEW_SUFFIX_REPLACEMENT)
-        self.assertIn('##$##,{"webView":true}', out["after"])
-        # 选择器那一段必须**原样**：改了它，规则本来选中什么就变了
-        self.assertTrue(out["after"].startswith("tag.a@href##"))
-        # 原对象不动（返回副本）
-        self.assertEqual(_src()["ruleToc"]["chapterUrl"], "tag.a@href")
+    def test_each_shape_gets_its_own_landing(self):
+        """四种形态四种落法 + 两种「不敢改」要如实拒绝。"""
+        cases = [
+            # 字面量：没有选项就接一段；已有选项**并进那段 JSON**（追加第二段会被丢）
+            ("https://x.com/s?q={{key}}", True,
+             'https://x.com/s?q={{key}},{"webView":true}'),
+            ('https://x.com/s,{"method":"POST"}', True,
+             'https://x.com/s,{"method":"POST","webView":true}'),
+            # 取值规则：没有 `##` 就加一段行尾替换
+            ("tag.a@href", False, 'tag.a@href##$##,{"webView":true}'),
+            # 已含 `##`：并进**现有 replacement**，第 4 段的 replaceFirst 要保住
+            # （上游只认三段 + 第 4 段当标志：直接追加会被吞掉，还可能误开 replaceFirst）
+            ("a@href##^##https://x.com", False, 'a@href##^##https://x.com,{"webView":true}'),
+            ("a@href##p##r##1", False, 'a@href##p##r,{"webView":true}##1'),
+        ]
+        for text, literal, want in cases:
+            after, shape, why = patch_url_rule(text, literal=literal)
+            self.assertEqual((after, why), (want, ""), "%s → %s" % (text, shape))
 
-    def test_already_configured_is_left_alone(self):
-        """已经带过 webView 就不再加：两个 `,{...}` 上游只认最后一个，前面的会被吃掉。"""
-        src = _src(chapterUrl="tag.a@href" + WEBVIEW_SUFFIX_REPLACEMENT)
-        out = DM.apply_webview(src, "content")
-        self.assertIsNone(out["source"])
-        self.assertIn("已经带", out["reason"])
+        for text, literal, why_want in (
+            ('https://x.com/s,{"method":', True, "不是能解析的 JSON"),
+            ("a##b##c##d##e", False, "段数超过上游支持的四种形态"),
+        ):
+            after, _shape, why = patch_url_rule(text, literal=literal)
+            self.assertEqual(after, "")
+            self.assertIn(why_want, why)
+
+    def test_already_configured_is_a_noop(self):
+        for text, literal, step, src in (
+            ('https://x.com/s,{"webView":true}', True, "search", {"searchUrl": None}),
+            ('a@href##$##,{"webView":true}', False, "content", {}),
+        ):
+            after, shape, why = patch_url_rule(text, literal=literal)
+            self.assertEqual((after, shape, why), (text, "already", ""))
+            source = _src()
+            source["searchUrl"] = text if literal else source["searchUrl"]
+            if not literal:
+                source["ruleToc"]["chapterUrl"] = text
+            out = DM.apply_webview(source, step)
+            self.assertIsNone(out["source"])
+
+    def test_multi_line_template_is_patched_line_by_line(self):
+        """真实库里 2165 条 exploreUrl 有 1792 条是多行——逐行落，空行不动。"""
+        out = DM.apply_webview({"exploreUrl": "https://a.com/1\n\nhttps://a.com/2"}, "explore")
+        self.assertEqual(out["source"]["exploreUrl"],
+                         'https://a.com/1,{"webView":true}\n\nhttps://a.com/2,{"webView":true}')
 
 
-class VerifyRollbackTests(unittest.TestCase):
-    """复核：跑**这一步**，验「选项真进了产出」+「这一步没变坏」。不过必须回滚。"""
+class VerifyTests(unittest.TestCase):
+    """复核：跑**产出那个地址的那一步**，解析产出的地址（不是看子串）。"""
 
-    def _run(self, *, url_out: str, verdict: str):
+    def test_content_is_verified_on_the_toc_step_which_produces_the_address(self):
         seen = {}
 
-        def fake_runner(source, key, **kw):
-            seen["source"] = source
+        def fake(source, key, **kw):
             seen["key"] = key
-            return {"steps": [{"name": "content", "verdict": verdict,
-                               "url": url_out,
-                               "detail": "内容为空" if verdict != "pass" else ""}]}
+            seen["chapterUrl"] = (source.get("ruleToc") or {}).get("chapterUrl")
+            return {"steps": [{"name": "toc", "verdict": "pass", "url": "https://x.com/toc",
+                               "structured": {"chapters": [
+                                   {"chapter_url": 'https://x.com/1.html,{"webView":true}'}]}}]}
 
-        out = DM.verify_webview(_src(), "content",
-                                url="https://x.com/1.html", runner=fake_runner)
-        return out, seen
-
-    def test_pass_requires_the_option_to_reach_the_output(self):
-        """`verdict=pass` 只说明没坏；**选项进没进产出**才是改动生效的证据。"""
-        ok, seen = self._run(
-            url_out='https://x.com/1.html,{"webView":true}', verdict="pass")
-        self.assertTrue(ok["ok"])
-        self.assertTrue(ok["produced"])
-        self.assertIsNotNone(ok["source"])
-        # 验的必须是**改后**的源（验改前那份看不出问题）
-        self.assertIn("webView", seen["source"]["ruleToc"]["chapterUrl"])
-
-    def test_pass_without_option_is_not_success(self):
-        """跑通了但选项没进产出（被上游吃掉 / 改错位置）：不算成功，不交源。"""
-        out, _ = self._run(url_out="https://x.com/1.html", verdict="pass")
-        self.assertFalse(out["ok"])
-        self.assertFalse(out["produced"])
-        self.assertIsNone(out["source"])
-        self.assertIn("没进到产出的地址里", out["reason"])
-
-    def test_failure_keeps_the_reason(self):
-        out, _ = self._run(
-            url_out='https://x.com/1.html,{"webView":true}', verdict="fail")
-        self.assertFalse(out["ok"])
-        self.assertIn("内容为空", out["reason"])
-
-    def test_already_configured_is_a_noop_not_a_failure(self):
-        """已经带过 webView：记「无需改动」，不报假警报。"""
-        src = _src(chapterUrl="tag.a@href" + WEBVIEW_SUFFIX_REPLACEMENT)
-        out = DM.verify_webview(src, "content", url="https://x.com/1.html")
+        out = DM.verify_webview(_src(), "content", toc_url="https://x.com/toc", runner=fake)
         self.assertTrue(out["ok"])
-        self.assertEqual(out["scope"], "noop")
+        self.assertTrue(out["produced"])
+        self.assertEqual(out["scope"], "produced-by-toc")
+        # 跑的是**目录步**（chapterUrl 在那里求值）；验的是改后的源
+        self.assertEqual(seen["chapterUrl"], 'tag.a@href##$##,{"webView":true}')
+        self.assertIn("x.com/toc", seen["key"])
+
+    def test_a_swallowed_option_does_not_pass(self):
+        """三条失效路径都要判失败：没进产出、**双选项**（解析不出）、这一步变坏。"""
+        for chapters, verdict, why_want in (
+            (["https://x.com/1.html"], "pass", "解析不出 webView"),
+            # 双选项：上游只取第一个 `,{` 之后的内容 → 整段 JSON 解不出 → webView 丢了
+            (['https://x.com/1.html,{"method":"POST"},{"webView":true}'], "pass",
+             "解析不出 webView"),
+            (['https://x.com/1.html,{"webView":true}'], "fail", "内容为空"),
+        ):
+            def fake(_s, **_kw):
+                return {"steps": [{"name": "toc", "verdict": verdict, "url": "https://x.com/toc",
+                                   "detail": "内容为空",
+                                   "structured": {"chapters": [{"chapter_url": c}
+                                                               for c in chapters]}}]}
+
+            out = DM.verify_webview(_src(), "content", toc_url="https://x.com/toc", runner=fake)
+            self.assertFalse(out["ok"], chapters)
+            self.assertIsNone(out["source"])
+            self.assertIn(why_want, out["reason"])
+
+    def test_a_run_that_could_not_finish_is_retried_and_never_blamed_on_the_option(self):
+        """「验不成」与「验不通过」要分开：站点一次超时不许写成「选项被吞掉」。"""
+        calls = []
+
+        def flaky(_s, **_kw):
+            calls.append(1)
+            if len(calls) == 1:
+                return {"steps": [{"name": "toc", "ok": False, "verdict": "fail",
+                                   "detail": "java.io.InterruptedIOException: timeout"}]}
+            return {"steps": [{"name": "toc", "verdict": "pass", "url": "https://x.com/toc",
+                               "structured": {"chapters": [
+                                   {"chapter_url": 'https://x.com/1.html,{"webView":true}'}]}}]}
+
+        out = DM.verify_webview(_src(), "content", toc_url="https://x.com/toc", runner=flaky)
+        self.assertTrue(out["ok"], out["reason"])
+        self.assertEqual(len(calls), 2, "验不成要再来一次，不是直接判否决")
+
+        out2 = DM.verify_webview(
+            _src(), "content", toc_url="https://x.com/toc",
+            runner=lambda _s, **_k: {"steps": [{"name": "toc", "verdict": "fail",
+                                                "detail": "timeout"}]})
+        self.assertFalse(out2["ok"])
+        self.assertIn("没跑成，验不了", out2["reason"])
+        self.assertNotIn("解析不出", out2["reason"])
+
+    def test_next_content_is_refused_while_the_engine_hides_that_address(self):
+        """引擎不产出下一页地址 → 复核无从下手 → **先不落**（没闸的改动不进源）。"""
+        source = _src()
+        source["ruleContent"] = {"nextContentUrl": "class.next@href"}
+        out = DM.verify_webview(source, "nextContent", keyword="我")
+        self.assertFalse(out["ok"])
+        self.assertIsNone(out["source"])
+        self.assertIn("不产出这一步的地址", out["reason"])
 
 
 if __name__ == "__main__":

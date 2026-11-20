@@ -147,6 +147,26 @@ class UrlOptionTests(unittest.TestCase):
         self.assertEqual(split_url_options("https://a.com/s?q=1"),
                          ("https://a.com/s?q=1", {}))
 
+    def test_ensure_option_appends_or_merges(self):
+        from core.urls import ensure_option, has_option
+
+        text = 'https://a.com/s,{"method":"POST"}'
+        self.assertTrue(has_option(text, "method"))
+        self.assertFalse(has_option(text, "webView"))
+        after, state, why = ensure_option(text, "webView", True)
+        self.assertEqual((state, why), ("merged", ""))
+        self.assertEqual(after, 'https://a.com/s,{"method":"POST","webView":true}')
+        # 已有同值：原样
+        same, state2, _ = ensure_option(after, "webView", True)
+        self.assertEqual((same, state2), (after, "already"))
+        # 原来没有选项：尾部接一段
+        plain, state3, _ = ensure_option("https://a.com/s?q=1", "webView", True)
+        self.assertEqual((plain, state3), ('https://a.com/s?q=1,{"webView":true}', "appended"))
+        # 选项解不出：不许瞎接（上游只取第一个 `,{` 之后的内容）
+        bad, _, why2 = ensure_option('https://a.com/s,{"body": oops', "webView", True)
+        self.assertEqual(bad, "")
+        self.assertIn("不是能解析的 JSON", why2)
+
     def test_broken_json_still_cuts_the_url(self):
         """JSON 解不出来时**照样切**、选项当空——这条是**对齐 App**，不是随手。
 

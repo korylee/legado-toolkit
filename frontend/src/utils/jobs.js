@@ -1,29 +1,9 @@
-// 任务（jobs）状态与阶段的中文词——**唯一的一份**。
+// 任务（jobs）状态与阶段的中文词——唯一词表在 ./statusCatalog.js。
 //
 // 失败原因（原来这里有个 `jobFailReason(resultJson)` 从 result_json 里抠 `error`）
 // 已由后端下发：轻量行与观测帧都带 `error`（口径见 `backend/api/jobs._error_text`），
 // 前端不再解析那份上百 KB 的结果体。
-const PHASE_LABELS = {
-  queued: "排队中",
-  waiting_readiness: "等待环境检查",
-  refreshing_snapshot: "刷新运行快照",
-  starting_worker: "启动执行器",
-  starting_gradle: "启动 Gradle",
-  preparing_engine: "准备校验引擎",
-  starting_daemon: "启动校验 daemon",
-  configuring: "配置执行参数",
-  compiling: "编译中",
-  running_validate: "执行校验",
-  isolating_stall: "隔离重跑慢源",
-  reading_results: "读取结果",
-  saving_results: "写入结果",
-  cancel_requested: "正在取消",
-  finished: "已结束",
-};
 
-export function jobPhaseLabel(phase) {
-  return PHASE_LABELS[phase] || phase || "准备中";
-}
 
 //: 任务的执行方式（结果里的 `execution_mode`，取值定义在 backend/jobs/jvm_exec.py）。
 //: 「Gradle 回退」是最要紧的一档——它意味着这次没走常驻引擎、比预期慢，
@@ -40,22 +20,13 @@ export function executionModeLabel(mode) {
 
 //: 任务状态与类型（**唯一一份**）：任务中心列表、明细弹窗、列表页在跑条都读这里。
 //: 后端只出状态字面量与 kind 枚举，中文句子在这一层按码取词。
-const STATUS_LABELS = {
-  pending: "排队中",
-  running: "运行中",
-  cancel_requested: "取消中",
-  done: "已完成",
-  failed: "失败",
-  cancelled: "已取消",
-  unknown: "状态未知",
-};
 
 const KIND_LABELS = {
   check: "校验",
   jvm_run: "本机引擎校验",
   jvm_debug: "本机引擎调试",
   agent_loop: "AI 补全",
-  generate_source: "一键生成源",
+  generate_source: "AI 生成",
   add: "添加书源",
   ping: "连通性检查",
 };
@@ -87,9 +58,7 @@ export function categoryKinds(key) {
   return c ? c.kinds.join(",") : "";
 }
 
-export function jobStatusLabel(status) {
-  return STATUS_LABELS[status] || status || "未知";
-}
+
 
 export function jobStatusType(status) {
   return status === "done" ? "success" : status === "failed" ? "danger" : "warning";
@@ -182,4 +151,20 @@ export function jobCancelHint(kind) {
 
 export function jobKindLabel(kind) {
   return KIND_LABELS[kind] || kind || "任务";
+}
+
+//: 明细弹窗标题的取词（**唯一一份**）。不用 `jobKindLabel`：任务中心那颗要精确
+//: （「本机引擎校验」分清于「校验」），而标题里精确名会把「××进行中」拖成一句话，
+//: 且旧词「一键」还挂在 `generate_source` 那行上——两处要的短词不同，不是同一件事。
+const TITLE_WORDS = {
+  check: "校验",
+  jvm_run: "校验",
+  jvm_debug: "调试",
+  agent_loop: "AI 补全",
+  generate_source: "AI 生成",
+};
+
+export function jobDetailTitle(kind, inFlight) {
+  const word = TITLE_WORDS[String(kind || "")] || jobKindLabel(kind);
+  return word + (inFlight ? "进行中" : "明细");
 }

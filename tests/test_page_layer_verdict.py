@@ -41,9 +41,43 @@ class MaterialVerdictTests(unittest.TestCase):
         """
         layer = {"layer": "L3"}
         self.assertEqual(material_verdict(layer, MATERIAL_UNKNOWN),
-                         VERDICT_NEEDS_RENDER)
+                         VERDICT_UNKNOWN)
         self.assertEqual(material_verdict(layer, MATERIAL_RENDERED_DOM),
                          VERDICT_READABLE)
+
+    def test_l3_evidence_does_not_discard_static_material(self):
+        """L3 静态材料按「目标在不在」分档：有目标→unknown（不渲染）；空容器→needs_render。
+
+        旧版把 L3 静态材料**一律** unknown、永不渲染；那样加密页的空占位容器永远等不到
+        渲染。这里用 `has_wanted` 区分：
+        目标明明不在材料里（空容器、0 图）时才升级渲染，避免把「渲染后已有真图的 DOM」
+        也重走一遍。
+        """
+        from backend.jobs.generate_source_job import stage_needs_render
+        from core.page_layer import WANT_MEDIA, classify_page, material_facts
+
+        def _page(body):
+            html = '<html><script>var data = "%s"</script>%s</html>' % ('A' * 220, body)
+            layer = classify_page(html, WANT_MEDIA)
+            self.assertEqual(layer['layer'], 'L3')
+            result = {'steps': [{'name': 'content', 'page_id': 'p', 'url': 'https://x/1'}],
+                      'pages': [{'id': 'p', 'html': html, 'page_layer': layer}]}
+            return layer, result
+
+        has_target, r1 = _page('<div id="content"><img src="a"><img src="b"></div>')
+        empty, r2 = _page('<div id="content"></div>')
+        self.assertEqual(material_facts(has_target, MATERIAL_UNKNOWN)['verdict'],
+                         VERDICT_UNKNOWN)
+        self.assertFalse(stage_needs_render(r1, 'content'))
+        self.assertEqual(material_facts(empty, MATERIAL_UNKNOWN)['verdict'],
+                         VERDICT_NEEDS_RENDER)
+        self.assertTrue(stage_needs_render(r2, 'content'))
+
+    def test_l2_and_l4_still_require_rendering(self):
+        for layer in ('L2', 'L4'):
+            self.assertEqual(material_verdict({'layer': layer}, MATERIAL_UNKNOWN), VERDICT_NEEDS_RENDER)
+            self.assertEqual(material_verdict({'layer': layer}, MATERIAL_RENDERED_DOM), VERDICT_READABLE)
+
 
 class NoRawLayerReadsTests(unittest.TestCase):
     """消费侧只在白名单里读层码——判据的**原料**不出口。

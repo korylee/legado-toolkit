@@ -130,7 +130,20 @@ function watchJob(id, onDone) {
   };
 }
 
+/** 后台保留一个任务流：界面不再展示细节，但 active 仍随帧更新，直到终态自动收流。
+ *  给「关掉调试弹窗但任务还在跑」用——这是任务生命周期，不是某个组件的副作用。 */
+function retainJob(id) {
+  const key = String(id || "");
+  if (!key) return () => {};
+  let stop = null;
+  stop = watchJob(key, (state) => {
+    const status = String((state && state.job && state.job.status) || "");
+    if (["done", "failed", "cancelled", "unknown"].includes(status) && stop) stop();
+  });
+  return stop;
+}
+
 export function useJobs() {
   return { active, activeJobs, runningCount, upsertJob, jobById, removeJob,
-           runs, frameOf, watchJob };
+           runs, frameOf, watchJob, retainJob };
 }

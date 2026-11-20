@@ -28,7 +28,8 @@ from fastapi.responses import StreamingResponse
 from backend.api.jobs import _job_row
 from backend.deps import get_store
 from backend.jobs import run_events, runner
-from core.store import Store
+from core import app_debug
+from core.store import Store, TERMINAL_JOB_STATUSES
 
 router = APIRouter()
 
@@ -43,8 +44,6 @@ _STREAM_POLL_SEC = 0.5
 #: 心跳间隔：没有变化也要发一帧。缺了它，「卡住」与「服务没了」在界面上长得
 #: 一样——而"卡住"正是用户盯着看的时刻。
 _STREAM_BEAT_SEC = 5.0
-
-_TERMINAL = ("done", "failed", "cancelled")
 
 
 # ------------------------------------------------------------------ 两本账的读法
@@ -88,7 +87,11 @@ def _lines_after(path: pathlib.Path, after: int,
 
 
 def _events_after(run_dir: pathlib.Path, after: int) -> Tuple[List[Dict[str, Any]], int]:
-    """事件增量：行号即 seq（读到的第几行就是第几号）。"""
+    """事件增量：行号即 seq（读到的第几行就是第几号）。
+
+    调试原文行（``entity=debug/to=line``）在 ``data.tone`` 上带 error / info：
+    哪一行是引擎原话里的错误行只在 ``core/app_debug.is_error_line`` 判一次。
+    """
     got, cursor = _lines_after(run_dir / run_events.EVENTS_NAME, after, _EVENT_PAGE_CAP)
     events: List[Dict[str, Any]] = []
     for seq, text in got:
@@ -98,6 +101,13 @@ def _events_after(run_dir: pathlib.Path, after: int) -> Tuple[List[Dict[str, Any
             continue
         if isinstance(ev, dict):
             ev["seq"] = seq
+            if ev.get("entity") == "debug" and ev.get("to") == "line":
+                data = ev.get("data")
+                if not isinstance(data, dict):
+                    data = {}
+                text = str(data.get("text") or "")
+                data["tone"] = ("error" if app_debug.is_error_line(text) else "info")
+                ev["data"] = data
             events.append(ev)
     return events, cursor
 
@@ -167,29 +177,16 @@ def _legacy_result(st: Store, job_id: str) -> Dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _events_from_result(parsed: Dict[str, Any], after: int) -> Tuple[List[Dict[str, Any]], int]:
-    events = parsed.get("events") if isinstance(parsed.get("events"), list) else []
-    page: List[Dict[str, Any]] = []
-    for idx, ev in enumerate(events, start=1):
-        if idx <= after:
-            continue
-        if len(page) >= _EVENT_PAGE_CAP:
-            break
-        if isinstance(ev, dict):
-            ev = dict(ev)
-            ev["seq"] = idx
-            page.append(ev)
-    return page, len(events)
-
-
 def _failures_from_result(parsed: Dict[str, Any]) -> Dict[str, Any]:
     """终态旧行的失败清单：计数用 ``dist``（引擎原值 state 的精确分布），
     清单从 ``items`` 里筛——items 只带五档 health 键且本身有截断上限，
     所以 total 以 dist 为准，清单不足时如实报 truncated。"""
-    dist = parsed.get("dist") if isinstance(parsed.get("dist"), dict) else {}
+    raw_dist = parsed.get("dist")
+    dist: Dict[Any, Any] = raw_dist if isinstance(raw_dist, dict) else {}
     total = sum(int(v or 0) for k, v in dist.items() if k != "ok")
     items: List[Dict[str, Any]] = []
-    raw_items = parsed.get("items") if isinstance(parsed.get("items"), list) else []
+    raw_items = parsed.get("items")
+    raw_items = raw_items if isinstance(raw_items, list) else []
     for idx, it in enumerate(raw_items, start=1):
         if not isinstance(it, dict) or it.get("health") == "ok":
             continue
@@ -227,6 +224,11 @@ def _run_dir_of(row: Dict[str, Any]) -> pathlib.Path:
         return run_dir_of(job_id)
     if job_id and kind == "agent_loop":
         from backend.jobs.agent_loop_job import run_dir_of
+        return run_dir_of(job_id)
+    if job_id and kind == "generate_source":
+        # 一键生成也有一本账（`runs/generate-<job_id>`，四段的起跑/验收都写进去）：
+        # 不登记的话它的观测流永远是空的，界面上只看得到 phase 在变、看不到跑到哪一步。
+        from backend.jobs.generate_source_job import run_dir_of
         return run_dir_of(job_id)
     return pathlib.Path("<none>")
 
@@ -275,7 +277,7 @@ def run_frame(st: Store, job_id: str, after: int = 0,
     after = max(int(after or 0), 0)
     after_failures = max(int(after_failures or 0), 0)
     status = str(row.get("status") or "")
-    done = status in _TERMINAL
+    done = status in TERMINAL_JOB_STATUSES
     run_dir = _run_dir_of(row)
     has_events = (run_dir / run_events.EVENTS_NAME).is_file()
     has_failures = (run_dir / run_events.FAILURES_NAME).is_file()
@@ -287,8 +289,6 @@ def run_frame(st: Store, job_id: str, after: int = 0,
 
     if has_events:
         events, cursor = _events_after(run_dir, after)
-    elif done:
-        events, cursor = _events_from_result(legacy, after)
     else:
         events, cursor = [], after
 

@@ -41,11 +41,39 @@ function observedCount(step, values) {
   return null;
 }
 
+/**
+ * `◇X:值` 形态的事件行。目录段**没有** `┌获取X` 那对行——它记的是
+ * `◇章节名称:第1页` / `◇章节链接:…`（上游 `BookChapterList` 只打一行样本），
+ * 用 `observedField` 去读恒为空；`┌获取章节名称` 只在**正文**段（`BookContent.kt`）。
+ */
+function observedSample(values, event) {
+  const pattern = new RegExp(`^◇${event}[:：](.+)$`);
+  for (const line of values) {
+    const matched = text(line).match(pattern);
+    if (matched) return matched[1].trim();
+  }
+  return null;
+}
+
+/** 一条字段定义 → 事件里的值：`sample` 的那两条走 `◇X:值`，其余走 `┌获取X`。 */
+function observedValue(values, def) {
+  return def.sample ? observedSample(values, def.event) : observedField(values, def.event);
+}
+
 //: 分页总页数：正文取数收尾时上游打的两行之一（单条链接→串行跟随 / 多条→并发抓取）
 const PAGES_RE = /^(?:◇本章总页数|◇并发解析正文,总页数)[:：](\d+)$/;
 
 /**
- * 正文的事实（只有 content 步有）：几个字、几页、首段长什么样、分页链接有几条。
+ * 末段只在**正文不止一行、且与首段不同**时给：单行正文没有「末段」可看，首末相同
+ * （整页重复同一句）时摆两遍是噪声。判据就这一处，渲染侧见到空串就不摆那一行。
+ */
+function lastLine(lines) {
+  const last = lines.length > 1 ? lines[lines.length - 1] : "";
+  return last === lines[0] ? "" : last.slice(0, 120);
+}
+
+/**
+ * 正文的事实（只有 content 步有）：几个字、几页、首段与末段长什么样、分页链接有几条。
  *
  * **以事件流为准**：上游 `contentDebug` 走 `needSave=false`，正文全文就打在
  * `┌获取正文内容` 的下一行；`structured.content` 是引擎另算的一份样本（Kotlin 侧
@@ -65,102 +93,91 @@ function contentFacts(values, structured) {
     }
   }
   const links = text(observedField(values, "正文下一页链接"));
+  // 首段与末段同取：分段页的末页混进导航/广告从首段看不出来（`…（本章完）` 类尾巴）
+  const lines = fullText.split("\n").map((line) => line.trim()).filter(Boolean);
   return {
     hasText: !!fullText,
     chars: fullText.length,
     pages,
-    firstLine: (fullText.split("\n").map((line) => line.trim()).find(Boolean) || "")
-      .slice(0, 120),
+    firstLine: (lines[0] || "").slice(0, 120),
+    lastLine: lastLine(lines),
     fullText,
     sampleChars: sample.length,
     nextLinks: links ? links.split(/[，,\s]+/).filter(Boolean) : [],
   };
 }
 
-// 字段表：event 是上游 `┌获取X` 的 X，url 为真时渲染成链接（值按 step.url 绝对化）。
-const FIELDS = {
+// 每一步的字段表——**唯一一份**。四件事都从它派生：摘要字段（`structuredFields`）、
+// 结果档键值表（`stepFieldTable`）、结果档条目表的列（`resultColumns`）、
+// 落点表的逐列计数（`structuredList` 的 columns）。历史上这三件事各有平行表
+// （事件表 / 结构化表 / 列表列），字段集已经漂过一次（列表列少了「字数」）。
+//
+// 每项：`key` = 引擎结构化结果里的字段名；`event` = 上游事件行的名字（`┌获取X` 的 X，
+// `sample:true` 的是目录段的 `◇X:值`）；`label` = 给人看的中文名；`url` = 值是链接；
+// `result` = 进结果档条目表的列（原型：搜索 / 发现只摆书名 / 作者 / 详情链接）。
+// 字段集跟生产侧（Kotlin `StructuredResult`）对齐：列表项瘦身后没有 intro / cover_url。
+export const STEP_FIELDS = {
   search: [
-    { event: "书名", label: "书名" },
-    { event: "作者", label: "作者" },
-    { event: "分类", label: "分类" },
-    { event: "字数", label: "字数" },
-    { event: "最新章节", label: "最新章节" },
-    { event: "简介", label: "简介" },
-    { event: "封面链接", label: "封面", url: true },
-    { event: "详情页链接", label: "详情页", url: true },
+    { key: "name", event: "书名", label: "书名", result: true },
+    { key: "author", event: "作者", label: "作者", result: true },
+    { key: "kind", event: "分类", label: "分类" },
+    { key: "word_count", event: "字数", label: "字数" },
+    { key: "latest_chapter", event: "最新章节", label: "最新章节" },
+    { key: "book_url", event: "详情页链接", label: "详情页", url: true, result: true },
   ],
   explore: [
-    { event: "书名", label: "书名" },
-    { event: "作者", label: "作者" },
-    { event: "分类", label: "分类" },
-    { event: "封面链接", label: "封面", url: true },
-    { event: "详情页链接", label: "详情页", url: true },
+    { key: "name", event: "书名", label: "书名", result: true },
+    { key: "author", event: "作者", label: "作者", result: true },
+    { key: "kind", event: "分类", label: "分类" },
+    { key: "book_url", event: "详情页链接", label: "详情页", url: true, result: true },
   ],
   bookUrl: [
-    { event: "书名", label: "书名" },
-    { event: "作者", label: "作者" },
-    { event: "分类", label: "分类" },
-    { event: "字数", label: "字数" },
-    { event: "最新章节", label: "最新章节" },
-    { event: "简介", label: "简介" },
-    { event: "封面链接", label: "封面", url: true },
-    { event: "目录链接", label: "目录链接", url: true },
+    { key: "name", event: "书名", label: "书名" },
+    { key: "author", event: "作者", label: "作者" },
+    { key: "kind", event: "分类", label: "分类" },
+    { key: "word_count", event: "字数", label: "字数" },
+    { key: "last_chapter", event: "最新章节", label: "最新章节" },
+    { key: "intro", event: "简介", label: "简介" },
+    { key: "cover_url", event: "封面链接", label: "封面", url: true },
+    { key: "toc_url", event: "目录链接", label: "目录链接", url: true },
   ],
   toc: [
-    { event: "章节名称", label: "章节样本" },
-    { event: "章节链接", label: "章节链接", url: true },
+    { key: "chapter_name", event: "章节名称", label: "章节名", result: true, sample: true },
+    { key: "chapter_url", event: "章节链接", label: "链接", url: true, result: true, sample: true },
   ],
   content: [
-    { event: "章节名称", label: "章节" },
-    { event: "正文内容", label: "正文样本" },
+    { key: "chapter_name", event: "章节名称", label: "章节" },
+    { key: "content", event: "正文内容", label: "正文样本" },
   ],
 };
 
-// 结构化结果的字段映射（Kotlin StructuredResult 的 items/详情字段名）。
-// 有 structured 时优先用它——那是引擎按同一套解析器算的，字段集固定、搜索段是
-// 完整书目；没有（连 App 通道 / 引擎没回填）才回落事件行解析。
-// 列表项瘦身后（Kotlin 侧只留定位字段）没有 intro/cover_url，这里也删——
-// 消费的字段集与生产侧对齐，别造「引擎没给的字段」。
-const STRUCTURED_FIELDS = {
-  search: [
-    { key: "name", label: "书名" },
-    { key: "author", label: "作者" },
-    { key: "kind", label: "分类" },
-    { key: "word_count", label: "字数" },
-    { key: "latest_chapter", label: "最新章节" },
-    { key: "book_url", label: "详情页", url: true },
-  ],
-  explore: [
-    { key: "name", label: "书名" },
-    { key: "author", label: "作者" },
-    { key: "kind", label: "分类" },
-    { key: "book_url", label: "详情页", url: true },
-  ],
-  bookUrl: [
-    { key: "name", label: "书名" },
-    { key: "author", label: "作者" },
-    { key: "kind", label: "分类" },
-    { key: "word_count", label: "字数" },
-    { key: "last_chapter", label: "最新章节" },
-    { key: "intro", label: "简介" },
-    { key: "cover_url", label: "封面", url: true },
-    { key: "toc_url", label: "目录链接", url: true },
-  ],
-};
+/** 结果档条目表的列：只摆 `result` 标了的字段，其余留给键值表与摘要。 */
+export function resultColumns(name) {
+  return (STEP_FIELDS[text(name)] || [])
+    .filter((def) => def.result === true)
+    .map(({ key, label }) => ({ key, label }));
+}
+
+/**
+ * 结构化结果里的**样本条目**：列表步是 `items[0]`、目录是 `chapters[0]`（只有名称时退回
+ * `chapter_list[0]`）、单本步就是 structured 自身。
+ */
+function structuredItem(structured) {
+  if (Array.isArray(structured.chapters) && structured.chapters.length) {
+    return structured.chapters[0];
+  }
+  if (Array.isArray(structured.chapter_list) && structured.chapter_list.length) {
+    return { chapter_name: text(structured.chapter_list[0]) };
+  }
+  const item = Array.isArray(structured.items) ? structured.items[0] : structured;
+  return item && typeof item === "object" ? item : null;
+}
 
 /** 结构化条目 → 摘要字段。值为空/缺失的条目照旧省略，不造「未取到」。 */
 function structuredFields(name, structured) {
-  if (name === "toc" && Array.isArray(structured.chapter_list)) {
-    const first = structured.chapter_list[0];
-    return first ? [{ label: "章节样本", value: String(first) }] : [];
-  }
-  if (name === "content") {
-    const value = text(structured.content);
-    return value ? [{ label: "正文样本", value }] : [];
-  }
-  const defs = STRUCTURED_FIELDS[name];
+  const defs = STEP_FIELDS[name];
   if (!defs) return [];
-  const item = Array.isArray(structured.items) ? structured.items[0] : structured;
+  const item = structuredItem(structured);
   if (!item) return [];
   return defs.map(({ key, label, url }) => {
     const value = text(item[key]);
@@ -169,55 +186,64 @@ function structuredFields(name, structured) {
   }).filter(Boolean);
 }
 
-// 完整列表材料：structured.items（搜索/发现）与 chapter_list（目录）是引擎同一解析器
-// 算出的完整条目（Kotlin LIST_LIMIT 上限 20），摘要字段只显示首条——全量在这里给，
-// 手工编辑与「第二样本复核」看的是它。字段集同 STRUCTURED_FIELDS 的消费口径。
-const LIST_COLUMNS = {
-  search: [
-    { key: "name", label: "书名" },
-    { key: "author", label: "作者" },
-    { key: "kind", label: "分类" },
-    { key: "latest_chapter", label: "最新章节" },
-    { key: "book_url", label: "详情页", url: true },
-  ],
-  explore: [
-    { key: "name", label: "书名" },
-    { key: "author", label: "作者" },
-    { key: "kind", label: "分类" },
-    { key: "book_url", label: "详情页", url: true },
-  ],
-};
+/**
+ * 这一步**该有的字段**逐个摆出来（含引擎给成空的）：右栏「结果」档的键值表与
+ * 「取到 k / n 个字段」的那半句都要 n 这个分母，而 `structuredFields` 只回非空的那些。
+ *
+ * 字段集由 `STEP_FIELDS` 定（引擎按同一套解出来的）——**只有拿到 structured 才给表**：
+ * 连 App 通道没有 structured，那是「没读到引擎的字段集」，不是「字段全是空的」
+ * （读不到 ≠ 没有），那种情形返回 null，由调用侧回落事件行里记到的值。引擎**没给这个键**
+ * 也不摆那一行（那是这一步不该有它，不是取到空）。
+ */
+export function stepFieldTable(step = {}) {
+  const structured = step.structured && typeof step.structured === "object"
+    ? step.structured : null;
+  const defs = structured ? STEP_FIELDS[text(step.name)] : null;
+  if (!defs) return null;
+  const item = structuredItem(structured);
+  if (!item) return null;
+  return defs.filter((def) => def.key in item)
+    .map(({ key, value }) => ({ key, value: text(item[key]) }));
+}
 
+// 完整列表材料：structured.items（搜索/发现）与目录的 chapters / chapter_list 是引擎同一
+// 解析器算出的完整条目（Kotlin LIST_LIMIT 上限 20）——摘要只显示首条，全量在这里给。
 /**
  * structured 里的完整列表 → `{columns, rows, total, truncated}`，没有可显示的列表
- * 返回 null（正文样本、详情字段已进摘要，不重复）。truncated = 引擎侧条数超过
- * 20 上限（total 是解析出的完整数，与摘要共用一个来源）。
+ * 返回 null（正文样本、详情字段已进摘要，不重复）。`columns` 只含这条结果**真有的键**
+ * （按实际条目取交集）：引擎没给的字段列出来会让「逐列计数」凭空多一个 0（读不到 ≠ 没有）。
+ * truncated = 引擎侧条数超过 20 上限（total 是解析出的完整数，与摘要共用一个来源）。
  */
 export function structuredList(step = {}) {
   const name = text(step.name);
   const structured = step.structured && typeof step.structured === "object"
     ? step.structured : null;
-  if (!structured) return null;
-  if (name === "toc" && Array.isArray(structured.chapter_list)
-      && structured.chapter_list.length) {
-    return {
-      columns: [{ key: "name", label: "章节" }],
-      rows: structured.chapter_list.map((item) => ({ name: text(item) })),
-      total: Number.isFinite(structured.total) ? structured.total : null,
-      truncated: structured.truncated === true,
-    };
-  }
-  const columns = LIST_COLUMNS[name];
-  if (!columns || !Array.isArray(structured.items) || !structured.items.length) {
-    return null;
-  }
+  const defs = structured ? STEP_FIELDS[name] : null;
+  if (!defs) return null;
+  const rows = listRows(structured);
+  if (!rows.length) return null;
   return {
-    columns,
-    rows: structured.items.map((item) =>
-      Object.fromEntries(columns.map(({ key }) => [key, text(item[key])]))),
+    columns: defs.filter((def) => def.key in rows[0]).map(({ key, label }) => ({ key, label })),
+    rows,
     total: Number.isFinite(structured.total) ? structured.total : null,
     truncated: structured.truncated === true,
   };
+}
+
+/** 列表条目（全部取值已 trim）：目录优先用带链接的 `chapters`，其余步用 `items`。 */
+function listRows(structured) {
+  if (Array.isArray(structured.chapters) && structured.chapters.length) {
+    return structured.chapters.map((c) => ({
+      chapter_name: text(c && c.chapter_name),
+      chapter_url: text(c && c.chapter_url),
+    }));
+  }
+  if (Array.isArray(structured.chapter_list) && structured.chapter_list.length) {
+    return structured.chapter_list.map((item) => ({ chapter_name: text(item) }));
+  }
+  if (!Array.isArray(structured.items) || !structured.items.length) return [];
+  return structured.items.map((item) =>
+    Object.fromEntries(Object.keys(item || {}).map((key) => [key, text(item[key])])));
 }
 
 export function stepResult(step = {}) {
@@ -231,11 +257,13 @@ export function stepResult(step = {}) {
     : (["search", "explore", "toc"].includes(name) ? observedCount(name, values) : null);
   const fields = structured
     ? structuredFields(name, structured)
-    : (FIELDS[name] || []).map(({ event, label, url }) => {
-      const value = observedField(values, event);
+    : (STEP_FIELDS[name] || []).map((def) => {
+      const value = observedValue(values, def);
       if (value === null) return null; // 事件里没记
-      return { label, value, url };
-    }).filter(Boolean).map(({ label, value, url }) => url === true ? { label, value, url } : { label, value });
+      return def.url === true
+        ? { label: def.label, value, url: true }
+        : { label: def.label, value };
+    }).filter(Boolean);
   return {
     name,
     total,

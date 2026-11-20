@@ -18,6 +18,7 @@ import subprocess
 import threading
 import time
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -27,12 +28,12 @@ from fastapi.concurrency import run_in_threadpool
 from backend.api.check_summary import (ITEMS_LIMIT, check_items_from_checks,
                                        summarize_transitions)
 from backend.jobs import run_events, runner
-from backend.jobs.run_events import append_event as _append_event
+from backend.jobs.run_events import append_state as _append_state
 from core import settings_store
 from core.jvm_debug import RUN_LOCK
 from core.jvm_env import process_environment
 from core.loader import _normalize_url
-from core.paths import ARGS_PARTS, data_dir
+from core.paths import ARGS_PARTS, data_dir, runs_dir
 from core.store import Store
 _ROOT = Path(__file__).resolve().parents[2]
 _AGSVC = _ROOT / "appservice"
@@ -54,7 +55,7 @@ def _args_file() -> Path:
 
 def _runs_root() -> Path:
     """运行目录的根。**调用时算**：测试会换 `data_dir`（同 `_args_file` 的理由）。"""
-    return Path(data_dir()) / "app_probe" / "runs"
+    return runs_dir(data_dir())
 
 
 def _cleanup_run_dir(run_dir: Optional[Path]) -> None:
@@ -264,9 +265,8 @@ def _export_sources_file(st, urls: Optional[List[str]] = None,
     """
     import io
     from core.jvm_debug import apply_proxy_header
-    from core.settings_store import resolve_proxy
+    from core.proxy_policy import proxy_for_source
 
-    proxy = resolve_proxy()
     want = {_normalize_url(u) for u in (urls or []) if str(u or "").strip()}
     if want:
         views = st.export_sources()
@@ -299,8 +299,9 @@ def _export_sources_file(st, urls: Optional[List[str]] = None,
             "bookSourceName", "bookSourceUrl", "searchUrl", "exploreUrl",
             "ruleSearch", "ruleBookInfo", "ruleToc", "ruleContent",
             "header", "bookSourceType", "enabled", "bookSourceGroup") if k in d}
-        # 代理走源的 header（App 唯一认的注入点，十-3）——批量校验与调试因此走同一个出口
-        out.append(apply_proxy_header(row, proxy))
+        # 代理走源的 header（App 唯一认的注入点，十-3）。**逐源判**：配了代理不等于
+        # 每个源都该走它——「需翻墙 且 代理可用」才注入，其余直连（`core.proxy_policy`）。
+        out.append(apply_proxy_header(row, proxy_for_source(row)))
     # **必须绝对路径**：这两个路径是写给**另一个进程**用的——启动器会 `pushd` 到
     # App 仓库根再跑 Gradle，测试 JVM 的 CWD 就是那里。相对路径于是解析到
     # `<App 仓库>/data/...`：轻则后端 `out_path.exists()` 找不到（报「启动器没有
@@ -435,11 +436,6 @@ _PROGRESS_POLL_INTERVAL = 1.0
 
 #: Kotlin 侧对单次 op 时长没有上限，客户端等待是唯一护栏，没有它会挂死连接
 _DAEMON_SOCKET_TIMEOUT_CAP = 5400
-
-#: 批量开跑前遇到「daemon 忙」时的等待上界（秒）：拿回退代价当尺子——等多久不超过
-#: 直接回落一次 Gradle 的代价。实测（2026-10-06 本机）：忙 op 41.4s，Gradle 回退块 28–44s，
-#: 写死 2s 必然白等；取 60s 后同场景 37.4s 等到空闲并复用。
-_DAEMON_BUSY_WAIT_SEC = 60.0
 
 #: 排队耗时的上报阈值（秒）：低于它就当没排队。无并发时 lane 等待是毫秒级，每次都来一条
 #: 「任务排队完成（0 秒）」只是噪声——时间线要留的是真发生过的等待。
@@ -577,6 +573,633 @@ def _tail_progress(job_id: str, out_path: Path, stop: threading.Event,
             phase_pushed = True
 
 
+def _execute_single_work(job_id: str, st: Store, prep: Dict[str, Any],
+                          single: bool, args_path: Optional[Path],
+                          out_path: Path, timeline_dir: Optional[Path],
+                          runtime: Dict[str, Any],
+                          tail_stop: threading.Event,
+                          tail: threading.Thread) -> Dict[str, Any]:
+    """单条校验的执行体：优先复用常驻 Validate JVM，失败回落 Gradle。
+
+    结果仍从同一个 ``results.jsonl`` 读回并落库；调用方（``_single_work``）负责
+    拿锁、起 tail、写信封与终态事件。
+    """
+    from backend.jobs import runner as job_runner
+
+    execution_mode = "gradle_fallback"
+    execution_note = "批量任务直接使用 Gradle"
+    daemon_failure = ""
+    gradle: Dict[str, Any] = {}
+    daemon_response: Dict[str, Any] = {}
+
+    # 单条校验优先复用常驻 Validate JVM。daemon 只负责执行，结果仍从同一个
+    # results.jsonl 读回；准备态不完整时，daemon 失败不能偷偷再开 Gradle。
+    if single and args_path is not None:
+        try:
+            from core import jvm_daemon
+
+            job_runner.update_phase(job_id, "configuring")
+            # 排队后的执行态复检随直起一起退场：daemon 的 boot 经 Gradle 必编译，
+            # 永远跑当前源码，不存在「用旧字节码跑批」的失败模式。
+            job_runner.update_phase(job_id, "running_validate")
+            _engine_t0 = time.monotonic()
+            daemon_response = jvm_daemon.run_validate(
+                str(args_path),
+                owner={"job_id": job_id, "chunk": "single"})
+            _append_state(timeline_dir, 'engine', 'stage', stage="daemon_request", status="done", cost_sec=round(time.monotonic() - _engine_t0, 3), mode="daemon")
+            daemon_code = daemon_response.get("code")
+            if daemon_code != 0:
+                raise jvm_daemon.DaemonError(
+                    "daemon 返回 code=%s%s" %
+                    (daemon_code,
+                     ("：" + str(daemon_response.get("error"))
+                      if daemon_response.get("error") else "")))
+            if not out_path.exists():
+                raise jvm_daemon.DaemonError(
+                    "daemon 返回成功但没有产出结果文件")
+            execution_mode = "daemon"
+            execution_note = "单条校验复用常驻 Validate JVM"
+        except Exception as exc:
+            daemon_failure = "常驻 Validate JVM 未完成：%s" % exc
+            try:
+                out_path.unlink()
+            except OSError:
+                pass
+
+    if execution_mode != "daemon":
+        job_runner.update_phase(job_id, "starting_gradle")
+        gradle = _normalize_gradle_result(
+            _run_gradle(args_path=args_path, runtime=runtime)
+            if args_path is not None else _run_gradle(runtime=runtime))
+        code = gradle.get("exit")
+        execution_note = (daemon_failure + "；已使用 Gradle 完成本次校验"
+                          if daemon_failure else execution_note)
+    else:
+        code = daemon_response.get("code")
+
+    if not out_path.exists():
+        return dict(prep, **{"ok": False, "exit": code,
+                            "reason": (_gradle_failure_reason(gradle)
+                                       if gradle else
+                                       "常驻 Validate JVM 没有产出结果文件"),
+                            "execution_mode": execution_mode,
+                            "execution_note": execution_note,
+                            "gradle": gradle})
+    # 执行结束：先停轮询再读结果。终值以解析出的 rows 为准——轮询数的是物理
+    # 行，有残缺行被 _read_results 跳过时它比 rows 大，不能后写顶掉终值
+    tail_stop.set()
+    tail.join(5)
+    job_runner.update_phase(job_id, "reading_results")
+    rows = _read_results(out_path)
+    _record_failures(timeline_dir, rows, "")
+    job_runner.update_progress(job_id, len(rows))
+    batch = _write_meta(rows)
+    # **上一版结论的快照必须在落库之前读**：跑完再读，每条源都是 old == new，
+    # 「这次变了什么」会永远答「没变」——那正是这个字段要回答的问题（同一处
+    # 理由在 `ops.run_check_job` 里写着，两边必须同规矩）
+    prev_checks = st.checks_map()
+    # 结论同时按 checks 的口径落库（五档 / 星级 / 深度）——列表与筛选读的是
+    # checks，不落这一步的话健康列会在撤掉本地引擎之后断供。
+    # 映射与判据都在 core/jvm_health，**别在这里另写一份**。
+    job_runner.update_phase(job_id, "saving_results")
+    from core import jvm_health
+    n_checks = jvm_health.store_checks(rows, batch=batch, store=st)
+    # items 从**落库后的 checks** 取，而不是自己拿 rows 再算一遍五档/星级：
+    # 前端列表读的就是那张表，这样两边天然一致（形状映射见 check_summary）
+    names = {_normalize_url(str(r.get("url") or "")): str(r.get("name") or "")
+             for r in rows}
+    fresh = st.checks_map()
+    items = check_items_from_checks(
+        {u: fresh[u] for u in names if u in fresh}, names=names)
+    dist = Counter(r.get("state") for r in rows)
+    result = dict(prep, **{
+        "ok": code == 0, "exit": code, "batch": batch,
+        "count": len(rows), "dist": dict(dist), "checks": n_checks,
+        "execution_mode": execution_mode,
+        "execution_note": execution_note,
+        # 结果体与**本地校验那条同形状**（前端单条校验两条路都读它）：
+        # checked / items / transitions 是回填与摘要要的，cached 这条链
+        # **没有页面缓存**（每次都真抓），报 0 是实话
+        "checked": len(items), "cached": 0, "fetched": len(items),
+        "transitions": summarize_transitions(prev_checks, items),
+        "items": items[:ITEMS_LIMIT],
+    })
+    if code != 0:
+        result["gradle"] = gradle
+    if daemon_failure:
+        result["daemon_fallback_reason"] = daemon_failure
+    return result
+
+@dataclass
+class _BatchCtx:
+    """一次批量执行的**不变上下文**：函数拆开后靠它传，不再靠闭包互传 15 个变量。"""
+
+    job_id: str
+    manifest: Dict[str, Any]
+    run_dir: Optional[Path]
+    timeline_dir: Optional[Path]
+    out_path: Path
+    args_path: Optional[Path]
+    prep: Dict[str, Any]
+    source_file_value: str
+    st: Store
+    cancelled: threading.Event
+    batch: str = ""
+    lane: Any = None
+    queue_wait_sec: Optional[float] = None
+
+
+@dataclass
+class _Chunk:
+    """一块的执行参数（每次循环新建一个）。"""
+
+    idx: int
+    total: int
+    dir: Optional[Path]
+    args: Optional[Path]
+    out: Path
+    base_done: int
+    tail_stop: threading.Event
+    tail: threading.Thread
+    sources: int
+    rows: Optional[List[Dict[str, Any]]]
+    daemon_allowed: bool
+    daemon_reason: str
+
+
+def _chunk_report(ch: _Chunk, ok: bool, *, started: float,
+                  daemon_failure: str = "", **extra: Any) -> Dict[str, Any]:
+    """块执行报告**唯一形状**：五种早退与成功都走它，别处不再各写一份字典。"""
+    return {"index": ch.idx, "ok": ok, "execution_mode": "daemon",
+            "daemon_failure": daemon_failure,
+            "cost_sec": round(time.monotonic() - started, 1), **extra}
+
+
+def _chunk_work(ctx: _BatchCtx, ch: _Chunk) -> Dict[str, Any]:
+    manifest = ctx.manifest
+    job_id = ctx.job_id
+    timeline_dir = ctx.timeline_dir
+    cancelled = ctx.cancelled
+    st = ctx.st
+    batch = ctx.batch
+    idx, total = ch.idx, ch.total
+    chunk_dir, chunk_args, chunk_out = ch.dir, ch.args, ch.out
+    base_done = ch.base_done
+    tail_stop, tail = ch.tail_stop, ch.tail
+    chunk_sources, chunk_rows = ch.sources, ch.rows
+    daemon_allowed, daemon_reason = ch.daemon_allowed, ch.daemon_reason
+    from core.jvm_debug import RUN_LOCK          # 测试按模块 patch 它，必须延迟 import
+
+    from backend.jobs import runner as job_runner
+
+    RUN_LOCK.acquire()
+    # 块墙钟：每块耗时随环境变化，不能把推演当作性能结论。
+    started = time.monotonic()
+    per_source_budget = int(manifest["params"]["check_timeout"])
+    try:
+        if chunk_dir is not None:
+            _write_run_manifest(chunk_dir, manifest, job_id,
+                                chunk="%d/%d" % (idx + 1, total))
+        # 块级 daemon 路径：与单条同形——省掉每块一次 Gradle+JVM 冷启动。
+        daemon_failure = (daemon_reason if not daemon_allowed else "")
+        daemon_response: Dict[str, Any] = {}
+        daemon_mode = False
+        stalled = False
+        # 看门狗触发原因（stalled / cancelled）——except 里要读，必须在 try 外初始化
+        watch_why: Dict[str, bool] = {}
+        if daemon_allowed and chunk_args is not None:
+            try:
+                from core import jvm_daemon
+
+                info = jvm_daemon.probe()
+                if info is None:
+                    raise jvm_daemon.DaemonError(
+                        "daemon 探测未通过（未启动/忙/版本不符）")
+                job_runner.update_phase(job_id, "running_validate")
+                # socket 等待 = 每源预算 × 块源数 + 余量：Kotlin 侧对单次 op
+                # 的时长没有上限，这是 daemon-only 批量路径的唯一护栏；超时即报告
+                # 引擎失败，不把一次 daemon 故障放大成每块一次 Gradle 冷启动。
+                per_source = int(jvm_daemon.validate_params_from_args(
+                    chunk_args)["timeout"])
+                wait = min(per_source * max(chunk_sources, 1) + 60,
+                           _DAEMON_SOCKET_TIMEOUT_CAP)
+                # 输出停滞看门狗，与进度尾随共用 tail_stop：daemon 调用一结束
+                # 就停表——读结果/落库阶段文件不动，不停表会误杀引擎
+                watcher = threading.Thread(
+                    target=_watch_output_stall, daemon=True,
+                    args=(chunk_out, min(_STALL_FACTOR * per_source,
+                                         _STALL_CAP_SEC),
+                          tail_stop, jvm_daemon.stop,
+                          _STALL_POLL_SEC, cancelled.is_set, watch_why))
+                watcher.start()
+                try:
+                    daemon_response = jvm_daemon.run_validate(
+                        str(chunk_args), socket_timeout=wait,
+                        owner={"job_id": job_id,
+                               "chunk": "%d/%d" % (idx + 1, total),
+                               "source_count": len(chunk_rows),
+                               "source_name": str((chunk_rows or [{}])[0].get(
+                                   "bookSourceUrl") or "")})
+                finally:
+                    tail_stop.set()
+                daemon_code = daemon_response.get("code")
+                if daemon_code != 0:
+                    raise jvm_daemon.DaemonError(
+                        "daemon 返回 code=%s%s" %
+                        (daemon_code,
+                         ("：" + str(daemon_response.get("error"))
+                          if daemon_response.get("error") else "")))
+                if not chunk_out.exists():
+                    raise jvm_daemon.DaemonError(
+                        "daemon 返回成功但没有产出结果文件")
+                daemon_mode = True
+            except Exception as exc:
+                daemon_failure = "常驻 Validate JVM 未完成：%s" % exc
+                if cancelled.is_set():
+                    # 看门狗已掐断引擎调用，这里直接交还——不能再走回退，
+                    # 否则取消要陪 Gradle 再跑一轮
+                    return _chunk_report(ch, False, started=started,
+                                         daemon_failure=daemon_failure,
+                                         cancelled=True, reason="用户取消")
+                if watch_why.get("stalled"):
+                    # 半成品留着：里面是已完成源的结论，隔离阶段按行合并
+                    stalled = True
+                else:
+                    # 半成品结果不能留给读结果阶段当真结论
+                    try:
+                        chunk_out.unlink()
+                    except OSError:
+                        pass
+        if not daemon_mode and not stalled:
+            why = daemon_failure or "常驻 Validate JVM 未执行"
+            return _chunk_report(ch, False, started=started, daemon_failure=why,
+                                 exit=1, reason=why)
+        if daemon_mode:
+            code = daemon_response.get("code")
+        else:
+            # daemon 看门狗已停止当前操作；后面只允许逐源隔离重跑，
+            # 不再用 Gradle 把一次 daemon 故障放大成整批冷启动。
+            code = 1
+        if stalled and chunk_dir is not None and not cancelled.is_set():
+            # 看门狗触发：重启引擎，剩余源逐条隔离重跑，再挂的判死——
+            # 把「一条源挂死一块 11 分钟」压成「约 2 分钟、只付一次」
+            job_runner.update_phase(job_id, "isolating_stall")
+            _append_state(timeline_dir, 'chunk', 'stalled', index=idx, mode="daemon", reason="块内输出停滞，疑似慢源挂住引擎")
+            iso = _isolate_stalled_chunk(
+                ctx, chunk_rows or [], chunk_dir, chunk_out, base_done)
+            if iso.get("ok"):
+                daemon_mode = True
+                daemon_response = {"code": 0}
+                # 隔离重跑成功 = 本块已有完整结论，**上一次 Gradle 尝试的退出码
+                # 不能再判它失败**：判失败会丢掉这一块的全部结论，并且按「环境级
+                # 失败」把整批中止（2026-10-09 实测两批都死在这里——文件里明明有
+                # 25 行结论，却报「没有产出结果文件」）
+                code = 0
+                daemon_failure = (daemon_failure + "；已隔离重跑剩余 %d 条"
+                                  "（判死 %d 条）"
+                                  % (iso.get("isolated", 0), iso.get("dead", 0)))
+            elif iso.get("cancelled"):
+                return _chunk_report(ch, False, started=started,
+                                     daemon_failure=daemon_failure,
+                                     cancelled=True, reason="用户取消")
+            else:
+                daemon_failure = (daemon_failure + "；隔离重跑未完成："
+                                  + str(iso.get("note") or ""))
+        if code != 0 or not chunk_out.exists():
+            return _chunk_report(
+                ch, False, started=started, daemon_failure=daemon_failure,
+                exit=code, reason=(daemon_failure or "Validate daemon 没有产出结果文件"))
+        # 读结果前先停本块轮询：终值以解析出的 rows 为准（理由同单条）
+        tail_stop.set()
+        tail.join(5)
+        job_runner.update_phase(job_id, "reading_results")
+        rows = _read_results(chunk_out)
+        _record_failures(timeline_dir, rows, chunk_dir.name if chunk_dir else "")
+        job_runner.update_progress(job_id, base_done + len(rows))
+        job_runner.update_phase(job_id, "saving_results")
+        from core import jvm_health
+        jvm_health.store_checks(rows, batch=batch, store=st)
+        # 块完成标记（文件即状态）：重试恢复据此跳过已完成块
+        if chunk_dir is not None:
+            (chunk_dir / "DONE").write_text("", encoding="utf-8")
+        return _chunk_report(ch, True, started=started,
+                             daemon_failure=daemon_failure, count=len(rows))
+    finally:
+        tail_stop.set()
+        tail.join(5)
+        RUN_LOCK.release()
+
+def _isolate_stalled_chunk(ctx: _BatchCtx, chunk_rows: List[Dict[str, Any]],
+                           chunk_dir: Path, chunk_out: Path,
+                           base_done: int) -> Dict[str, Any]:
+    """看门狗触发后的隔离重跑：重启引擎，剩余源**逐条**喂（1 源 = 1 块），
+    socket 等待收紧到每源预算 + 余量；再挂的判死（state=timeout，原因写明
+    无响应）。一条挂死源的总代价从「挂满整块等待」压成约 2 分钟、只付一次。
+
+    daemon 是串行处理，挂死的 op 会占死队列——所以先 ``stop()`` 杀掉再
+    ``prepare()``，探活通过才继续。结论并回块的 results.jsonl（原有行保留），
+    后续读结果/落库/DONE 照常走。仅 manifest 路径可用（需要 per-chunk 目录）。
+    """
+    manifest = ctx.manifest
+    timeline_dir = ctx.timeline_dir
+    cancelled = ctx.cancelled
+    job_id = ctx.job_id
+    args_path = ctx.args_path
+    job_runner = runner
+
+    from core import jvm_daemon
+
+    params = manifest["params"]
+    keyword = str(params["keyword"])
+    timeout = int(params["check_timeout"])
+    concurrency = int(params["concurrency"])
+    depth = str(params["depth"])
+    try:
+        jvm_daemon.stop()
+        prep = jvm_daemon.prepare()
+        if prep.get("outcome") not in ("ready", "started"):
+            return {"ok": False,
+                    "note": "引擎重启未就绪：%s" % (prep.get("reason")
+                                                   or prep.get("outcome"))}
+        _append_state(timeline_dir, 'engine', 'prepared', outcome=str(prep.get("outcome") or ""), reason="隔离重跑前的引擎重启")
+    except Exception as exc:
+        return {"ok": False, "note": "引擎重启失败：%s" % exc}
+    remaining = _remaining_sources(chunk_rows, chunk_out)
+    done_before = len(chunk_rows) - len(remaining)
+    good: List[Dict[str, Any]] = []
+    dead: List[Dict[str, Any]] = []
+    for i, src in enumerate(remaining):
+        if cancelled.is_set():
+            return {"ok": False, "cancelled": True, "note": "用户取消，隔离中断"}
+        iso_dir = chunk_dir / ("isolate-%02d" % (i + 1))
+        iso_dir.mkdir(parents=True, exist_ok=True)
+        iso_src = iso_dir / "sources.json"
+        iso_out = iso_dir / "results.jsonl"
+        iso_args = iso_dir / "args.properties"
+        iso_src.write_text(json.dumps([src], ensure_ascii=False),
+                           encoding="utf-8", newline="\n")
+        _write_args(keyword, timeout, concurrency, iso_out, iso_src,
+                    depth, args_path=iso_args)
+        try:
+            resp = jvm_daemon.run_validate(
+                str(iso_args),
+                socket_timeout=timeout + _REMEDIAL_WAIT_MARGIN_SEC,
+                owner={"job_id": job_id,
+                       "chunk": "%s/isolate-%02d" % (chunk_dir.name, i + 1),
+                       "source_count": 1,
+                       "source_name": str(src.get("bookSourceName") or "")})
+            if resp.get("code") == 0 and iso_out.exists():
+                rows = _read_results(iso_out)
+                good.extend(rows)
+                if not rows:
+                    dead.append(_unresponsive_row(
+                        src, depth, "引擎返回成功但没有产出结果"))
+            else:
+                dead.append(_unresponsive_row(
+                    src, depth, "引擎返回失败：%s"
+                    % str(resp.get("error") or ("code=%s" % resp.get("code")))))
+        except Exception:
+            # 单源 op 的等待就是每源预算 + 余量：到点判死，不二过——
+            # 看门狗已经给过整块一次机会了
+            if cancelled.is_set():
+                return {"ok": False, "cancelled": True, "note": "用户取消，隔离中断"}
+            dead.append(_unresponsive_row(src, depth, "引擎对该源无响应，已按超时跳过"))
+        # 尾随线程已停（看门狗触发时停表），进度这里逐条显式推
+        job_runner.update_progress(job_id, base_done + done_before
+                                   + len(good) + len(dead))
+    _merge_result_rows(chunk_out, good + dead)
+    return {"ok": True, "isolated": len(remaining), "dead": len(dead)}
+
+
+async def _prepare_chunk(ctx: _BatchCtx, idx: int, total: int,
+                          chunk_rows: List[dict], base_done: int,
+                          daemon_prepare: Dict[str, Any]) -> _Chunk:
+    """准备一块：建目录/写清单、按需准备 daemon、起 tail、写 `chunk_started`。
+
+    ``daemon_prepare`` 是**跨块共享**的一次性状态（原地更新）：第一块之前准备，
+    之后复用；全部块已 DONE 的重试批一次都不准备。
+    """
+    chunk_dir = (ctx.run_dir / ("chunk-%02d" % (idx + 1))
+                 if ctx.run_dir is not None else None)
+    if chunk_dir is not None:
+        chunk_dir.mkdir(parents=True, exist_ok=True)
+        chunk_src = chunk_dir / "sources.json"
+        chunk_out = chunk_dir / "results.jsonl"
+        chunk_args = chunk_dir / "args.properties"
+        chunk_src.write_text(json.dumps(chunk_rows, ensure_ascii=False),
+                             encoding="utf-8", newline="\n")
+        _write_manifest_args(ctx.manifest, chunk_out, chunk_src, chunk_args)
+    else:
+        chunk_out, chunk_args = ctx.out_path, ctx.args_path
+    # 块级仍只读探测，是 daemon 中途死掉或变忙时的安全网。
+    if chunk_args is not None and not daemon_prepare:
+        runner.update_phase(ctx.job_id, "starting_daemon")
+        _prepare_t0 = time.monotonic()
+        prepared = await run_in_threadpool(_prepare_daemon, ctx.timeline_dir)
+        daemon_prepare.clear()
+        daemon_prepare.update(prepared)
+        _append_state(ctx.timeline_dir, 'engine', 'prepared', outcome=str(daemon_prepare.get("outcome") or ""), reason=str(daemon_prepare.get("reason") or ""), cost_sec=round(time.monotonic() - _prepare_t0, 1))
+    daemon_allowed = daemon_prepare.get("outcome") in ("ready", "started")
+    daemon_reason = ("" if daemon_allowed
+                     else str(daemon_prepare.get("reason") or ""))
+    tail_stop = threading.Event()
+    tail = threading.Thread(
+        target=_tail_progress, name="jvm-progress-tail",
+        args=(ctx.job_id, chunk_out, tail_stop, _PROGRESS_POLL_INTERVAL,
+              len(chunk_rows), base_done), daemon=True)
+    tail.start()
+    _append_state(ctx.timeline_dir, 'chunk', 'running', index=idx, total=total, count=len(chunk_rows), mode="daemon" if daemon_allowed else "unavailable", reason=daemon_reason[:300] if daemon_reason else "")
+    return _Chunk(idx=idx, total=total, dir=chunk_dir, args=chunk_args,
+                  out=chunk_out, base_done=base_done, tail_stop=tail_stop,
+                  tail=tail, sources=len(chunk_rows), rows=chunk_rows,
+                  daemon_allowed=daemon_allowed, daemon_reason=daemon_reason)
+
+
+async def _run_batch(ctx: _BatchCtx) -> Dict[str, Any]:
+    """批量执行：按 `manifest["chunks"]` 切块、逐块跑，返回汇总结果体。"""
+    from backend.jobs import runner as job_runner
+
+    job_id = ctx.job_id
+    manifest = ctx.manifest
+    run_dir = ctx.run_dir
+    timeline_dir = ctx.timeline_dir
+    source_file_value = ctx.source_file_value
+    queue_wait_sec = ctx.queue_wait_sec
+    st = ctx.st
+    lane = ctx.lane
+    cancelled = ctx.cancelled
+
+    from backend.jobs import runner as job_runner
+
+    rows_all = (json.loads(Path(source_file_value).read_text(encoding="utf-8"))
+                if source_file_value else [])
+    sizes = manifest["chunks"]
+    chunks: List[List[dict]] = []
+    pos = 0
+    for n in sizes:
+        chunks.append(rows_all[pos:pos + n])
+        pos += n
+
+    if run_dir is not None:
+        _write_run_manifest(run_dir, manifest, job_id)
+    batch_t0 = time.monotonic()
+    _append_state(timeline_dir, 'job', 'running', chunks=len(chunks), sources=len(rows_all))
+    if queue_wait_sec is not None and queue_wait_sec >= _QUEUE_NOTICE_MIN_SEC:
+        _append_state(timeline_dir, 'engine', 'stage', stage="queue_wait", status="done", cost_sec=queue_wait_sec)
+    job_runner.update_phase(job_id, "preparing_engine")
+    # **上一版结论的快照必须在落库之前读**：跑完再读，每条源都是 old == new，
+    # 「这次变了什么」会永远答「没变」（与单条同规矩，理由见 ops.run_check_job）
+    prev_checks = st.checks_map()
+    batch = _write_meta([])
+    ctx.batch = batch
+    chunk_reports: List[Dict[str, Any]] = []
+    all_rows: List[dict] = []
+    base_done = 0
+    abort_reason = ""
+    daemon_prepare: Dict[str, Any] = {}
+    for idx, chunk_rows in enumerate(chunks):
+        if idx > 0:
+            # 块间交还 lane：调试优先执行；随后先续跑本批，再轮到后提交的批量任务。
+            lane.release()
+            await lane.acquire("batch_resume", job_id)
+        if cancelled.is_set():
+            abort_reason = abort_reason or "用户取消，剩余块未启动"
+            break
+        chunk_dir = (run_dir / ("chunk-%02d" % (idx + 1))
+                     if run_dir is not None else None)
+        if chunk_dir is not None and _chunk_completed(chunk_dir):
+            # 重试恢复：DONE 标记在 → 该块结论已在库，只汇总不重跑
+            rows = _read_results(chunk_dir / "results.jsonl")
+            all_rows.extend(rows)
+            base_done += len(rows)
+            job_runner.update_progress(job_id, base_done)
+            _append_state(timeline_dir, 'job', 'resumed', index=idx, count=len(rows))
+            chunk_reports.append({"index": idx, "ok": True,
+                                  "count": len(rows), "resumed": True})
+            continue
+        ch = await _prepare_chunk(ctx, idx, len(chunks), chunk_rows,
+                                  base_done, daemon_prepare)
+        work = asyncio.create_task(run_in_threadpool(_chunk_work, ctx, ch))
+        try:
+            report = await asyncio.shield(work)
+        except asyncio.CancelledError:
+            # 取消不能绕过仍在跑的块线程：等它收尾再传播（与单条同规矩）
+            cancelled.set()
+            report = await asyncio.shield(work)
+            chunk_reports.append(report)
+            abort_reason = "用户取消，剩余块未启动"
+            break
+        chunk_reports.append(report)
+        _append_state(timeline_dir, "chunk",
+                      "done" if report.get("ok") else "failed",
+                      index=idx, mode=str(report.get("execution_mode") or ""),
+                      count=int(report.get("count") or 0),
+                      cost_sec=report.get("cost_sec"),
+                      reason=(str(report.get("reason") or "")[:300]
+                              if not report.get("ok") else ""))
+        if cancelled.is_set():
+            abort_reason = abort_reason or "用户取消，剩余块未启动"
+            break
+        if not report.get("ok"):
+            # daemon/运行环境级失败：余下块不再启动——不是源的问题，
+            # 别把它们也记成失败；已完成块的结论已在库
+            abort_reason = ("第 %d/%d 块失败：%s"
+                            % (idx + 1, len(chunks), report.get("reason") or ""))
+            break
+        all_rows.extend(_read_results(ch.out))
+        base_done += int(report.get("count") or 0)
+
+    if cancelled.is_set():
+        # 批量取消**保留**运行目录：已完成块的 DONE/results 是重试恢复的依据
+        _append_state(timeline_dir, 'job', 'cancelled')
+        raise asyncio.CancelledError()
+
+    # 终态事件只**落盘**（读它的地方是 backend/api/job_timeline，不再合并进结果）
+    if abort_reason:
+        _append_state(timeline_dir, 'job', 'failed', reason=abort_reason)
+    else:
+        _append_state(timeline_dir, 'job', 'done', count=len(all_rows), cost_sec=round(time.monotonic() - batch_t0, 1))
+
+    return _summarize_batch(ctx, batch, chunk_reports, all_rows,
+                            prev_checks, daemon_prepare, abort_reason,
+                            batch_t0)
+
+
+def _summarize_batch(ctx: _BatchCtx, batch: str,
+                     chunk_reports: List[Dict[str, Any]],
+                     all_rows: List[dict], prev_checks: Dict[str, Any],
+                     daemon_prepare: Dict[str, Any], abort_reason: str,
+                     batch_t0: float) -> Dict[str, Any]:
+    """批量结果体组装（与单条同形状）+ 成功时清执行产物。"""
+    names = {_normalize_url(str(r.get("url") or "")): str(r.get("name") or "")
+             for r in all_rows}
+    fresh = ctx.st.checks_map()
+    items = check_items_from_checks(
+        {u: fresh[u] for u in names if u in fresh}, names=names)
+    dist = Counter(r.get("state") for r in all_rows)
+    # 块级执行方式统计。混合时保留历史值，差额写进 execution_note。
+    daemon_blocks = sum(1 for r in chunk_reports
+                        if r.get("ok") and r.get("execution_mode") == "daemon")
+    failed_blocks = sum(1 for r in chunk_reports if not r.get("ok"))
+    result = dict(ctx.prep, **{
+        "ok": not abort_reason, "exit": None if abort_reason else 0,
+        "batch": batch, "count": len(all_rows), "dist": dict(dist),
+        "checks": sum(r.get("count", 0) for r in chunk_reports if r.get("ok")),
+        "execution_mode": "daemon",
+        "execution_note": ("批量 daemon 执行：%d 块完成、%d 块失败"
+                           % (daemon_blocks, failed_blocks)),
+        "checked": len(items), "cached": 0, "fetched": len(items),
+        "transitions": summarize_transitions(prev_checks, items),
+        "items": items[:ITEMS_LIMIT],
+        "chunk_reports": chunk_reports,
+        "daemon_chunks": daemon_blocks, "gradle_chunks": 0,
+    })
+    if daemon_prepare:
+        # 仅投影有界两键：pid/port 等易变值不进结果。
+        result["daemon_prepare"] = {
+            "outcome": str(daemon_prepare.get("outcome") or "failed"),
+            "reason": str(daemon_prepare.get("reason") or ""),
+        }
+    if abort_reason:
+        result["reason"] = abort_reason
+    # 成功**只清执行产物**（留事件与失败两本账）；失败/取消整目录保留——
+    # 已完成块的 DONE/results 是重试恢复的依据。
+    if result["ok"]:
+        _trim_run_dir(ctx.run_dir)
+    return result
+
+
+def _chunk_completed(chunk_dir: Path) -> bool:
+    """块完成判据（文件即状态）：DONE 标记在，且 results.jsonl 可整读。"""
+    if not (chunk_dir / "DONE").is_file():
+        return False
+    try:
+        _read_results(chunk_dir / "results.jsonl")
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _prepare_daemon(timeline_dir: Optional[Path]) -> Dict[str, Any]:
+    """批量开跑前准备 daemon；忙时有界等待（可见），失败则保留原因并停止本批。
+
+    原先的执行态闸门（``execution_readiness``，拦「改了 Kotlin 不刷新 snapshot 就用
+    旧字节码跑批」）随直起一起退场：daemon 的 boot 经 Gradle 必编译，永远跑当前源码。
+    """
+
+    def _notice(elapsed_sec: float) -> None:
+        # 忙等待期间每 10 秒一条：用户看得见"在等引擎"，而不是进度条不动
+        _append_state(timeline_dir, 'engine', 'waiting', elapsed_sec=elapsed_sec)
+
+    try:
+        from core import jvm_daemon
+
+        return jvm_daemon.prepare(
+            busy_wait_sec=jvm_daemon.DAEMON_BUSY_WAIT_SEC, on_wait=_notice)
+    except Exception as exc:
+        return {"outcome": "failed", "retryable": False, "reason": str(exc)}
+
+
 @runner.register("jvm_run")
 async def run_jvm_job(job_id: str, st: Store, payload: Dict[str, Any]) -> Dict[str, Any]:
     """批量校验任务体。`payload`：`out_path`（结果文件）+ `prep`（预检里算好的摘要，原样回给前端）。
@@ -618,7 +1241,6 @@ async def run_jvm_job(job_id: str, st: Store, payload: Dict[str, Any]) -> Dict[s
 
     single = bool(manifest.get("single"))
     runtime = dict(manifest.get("runtime") or {})
-    readiness_snapshot = manifest.get("readiness")
     source_file_value = str(manifest.get("source_file") or "").strip()
 
     if run_dir is not None:
@@ -636,6 +1258,11 @@ async def run_jvm_job(job_id: str, st: Store, payload: Dict[str, Any]) -> Dict[s
     cancelled = threading.Event()
     # lane 等待只记录实际等待时间。
     queue_wait_sec: Optional[float] = None
+    ctx = _BatchCtx(job_id=job_id, manifest=manifest, run_dir=run_dir,
+                    timeline_dir=timeline_dir, out_path=out_path,
+                    args_path=args_path, prep=prep,
+                    source_file_value=source_file_value, st=st,
+                    cancelled=cancelled)
 
     def _single_work() -> Dict[str, Any]:
         RUN_LOCK.acquire()
@@ -652,13 +1279,13 @@ async def run_jvm_job(job_id: str, st: Store, payload: Dict[str, Any]) -> Dict[s
             # 「这次用了什么输入、写到哪」。
             if run_dir is not None:
                 _write_run_manifest(run_dir, manifest, job_id)
-            _append_event(timeline_dir, "single_started")
+            _append_state(timeline_dir, 'job', 'running')
             if queue_wait_sec is not None and queue_wait_sec >= _QUEUE_NOTICE_MIN_SEC:
-                _append_event(timeline_dir, "startup_stage", stage="queue_wait",
-                              status="done", cost_sec=queue_wait_sec)
-            result = _execute_single(tail_stop, tail)
+                _append_state(timeline_dir, 'engine', 'stage', stage="queue_wait", status="done", cost_sec=queue_wait_sec)
+            result = _execute_single_work(job_id, st, prep, single, args_path, out_path, timeline_dir,
+                                        runtime, tail_stop, tail)
             # 终态事件在**读尾之前**落盘：时间线靠运行目录的文件，不再合并进结果
-            _append_event(timeline_dir, "done" if result.get("ok") else "failed",
+            _append_state(timeline_dir, "job", "done" if result.get("ok") else "failed",
                           reason=str(result.get("reason") or "")[:300])
             return result
         finally:
@@ -668,553 +1295,14 @@ async def run_jvm_job(job_id: str, st: Store, payload: Dict[str, Any]) -> Dict[s
             tail.join(5)
             RUN_LOCK.release()
 
-    def _execute_single(tail_stop: threading.Event, tail: threading.Thread) -> Dict[str, Any]:
-        from backend.jobs import runner as job_runner
-
-        execution_mode = "gradle_fallback"
-        execution_note = "批量任务直接使用 Gradle"
-        daemon_failure = ""
-        gradle: Dict[str, Any] = {}
-        daemon_response: Dict[str, Any] = {}
-
-        # 单条校验优先复用常驻 Validate JVM。daemon 只负责执行，结果仍从同一个
-        # results.jsonl 读回；准备态不完整时，daemon 失败不能偷偷再开 Gradle。
-        if single and args_path is not None:
-            try:
-                from core import jvm_daemon
-
-                job_runner.update_phase(job_id, "configuring")
-                # 排队后的执行态复检随直起一起退场：daemon 的 boot 经 Gradle 必编译，
-                # 永远跑当前源码，不存在「用旧字节码跑批」的失败模式。
-                job_runner.update_phase(job_id, "running_validate")
-                _engine_t0 = time.monotonic()
-                daemon_response = jvm_daemon.run_validate(
-                    str(args_path),
-                    owner={"job_id": job_id, "chunk": "single"})
-                _append_event(timeline_dir, "startup_stage", stage="daemon_request",
-                               status="done", cost_sec=round(time.monotonic() - _engine_t0, 3),
-                               mode="daemon")
-                daemon_code = daemon_response.get("code")
-                if daemon_code != 0:
-                    raise jvm_daemon.DaemonError(
-                        "daemon 返回 code=%s%s" %
-                        (daemon_code,
-                         ("：" + str(daemon_response.get("error"))
-                          if daemon_response.get("error") else "")))
-                if not out_path.exists():
-                    raise jvm_daemon.DaemonError(
-                        "daemon 返回成功但没有产出结果文件")
-                execution_mode = "daemon"
-                execution_note = "单条校验复用常驻 Validate JVM"
-            except Exception as exc:
-                daemon_failure = "常驻 Validate JVM 未完成：%s" % exc
-                try:
-                    out_path.unlink()
-                except OSError:
-                    pass
-
-        if execution_mode != "daemon":
-            job_runner.update_phase(job_id, "starting_gradle")
-            gradle = _normalize_gradle_result(
-                _run_gradle(args_path=args_path, runtime=runtime)
-                if args_path is not None else _run_gradle(runtime=runtime))
-            code = gradle.get("exit")
-            execution_note = (daemon_failure + "；已使用 Gradle 完成本次校验"
-                              if daemon_failure else execution_note)
-        else:
-            code = daemon_response.get("code")
-
-        if not out_path.exists():
-            return dict(prep, **{"ok": False, "exit": code,
-                                "reason": (_gradle_failure_reason(gradle)
-                                           if gradle else
-                                           "常驻 Validate JVM 没有产出结果文件"),
-                                "execution_mode": execution_mode,
-                                "execution_note": execution_note,
-                                "gradle": gradle})
-        # 执行结束：先停轮询再读结果。终值以解析出的 rows 为准——轮询数的是物理
-        # 行，有残缺行被 _read_results 跳过时它比 rows 大，不能后写顶掉终值
-        tail_stop.set()
-        tail.join(5)
-        job_runner.update_phase(job_id, "reading_results")
-        rows = _read_results(out_path)
-        _record_failures(timeline_dir, rows, "")
-        job_runner.update_progress(job_id, len(rows))
-        batch = _write_meta(rows)
-        # **上一版结论的快照必须在落库之前读**：跑完再读，每条源都是 old == new，
-        # 「这次变了什么」会永远答「没变」——那正是这个字段要回答的问题（同一处
-        # 理由在 `ops.run_check_job` 里写着，两边必须同规矩）
-        prev_checks = st.checks_map()
-        # 结论同时按 checks 的口径落库（五档 / 星级 / 深度）——列表与筛选读的是
-        # checks，不落这一步的话健康列会在撤掉本地引擎之后断供。
-        # 映射与判据都在 core/jvm_health，**别在这里另写一份**。
-        job_runner.update_phase(job_id, "saving_results")
-        from core import jvm_health
-        n_checks = jvm_health.store_checks(rows, batch=batch, store=st)
-        # items 从**落库后的 checks** 取，而不是自己拿 rows 再算一遍五档/星级：
-        # 前端列表读的就是那张表，这样两边天然一致（形状映射见 check_summary）
-        names = {_normalize_url(str(r.get("url") or "")): str(r.get("name") or "")
-                 for r in rows}
-        fresh = st.checks_map()
-        items = check_items_from_checks(
-            {u: fresh[u] for u in names if u in fresh}, names=names)
-        dist = Counter(r.get("state") for r in rows)
-        result = dict(prep, **{
-            "ok": code == 0, "exit": code, "batch": batch,
-            "count": len(rows), "dist": dict(dist), "checks": n_checks,
-            "execution_mode": execution_mode,
-            "execution_note": execution_note,
-            # 结果体与**本地校验那条同形状**（前端单条校验两条路都读它）：
-            # checked / items / transitions 是回填与摘要要的，cached 这条链
-            # **没有页面缓存**（每次都真抓），报 0 是实话
-            "checked": len(items), "cached": 0, "fetched": len(items),
-            "transitions": summarize_transitions(prev_checks, items),
-            "items": items[:ITEMS_LIMIT],
-        })
-        if code != 0:
-            result["gradle"] = gradle
-        if daemon_failure:
-            result["daemon_fallback_reason"] = daemon_failure
-        return result
-
-    def _chunk_work(idx: int, total: int, chunk_dir: Optional[Path],
-                    chunk_args: Optional[Path], chunk_out: Path,
-                    base_done: int, batch: str,
-                    tail_stop: threading.Event, tail: threading.Thread,
-                    chunk_sources: int = 0, chunk_rows: Optional[List[Dict[str, Any]]] = None,
-                    daemon_allowed: bool = True,
-                    daemon_reason: str = "") -> Dict[str, Any]:
-        from backend.jobs import runner as job_runner
-
-        RUN_LOCK.acquire()
-        # 块墙钟：每块耗时随环境变化，不能把推演当作性能结论。
-        started = time.monotonic()
-        per_source_budget = int(manifest["params"]["check_timeout"])
-        try:
-            if chunk_dir is not None:
-                _write_run_manifest(chunk_dir, manifest, job_id,
-                                    chunk="%d/%d" % (idx + 1, total))
-            # 块级 daemon 路径：与单条同形——省掉每块一次 Gradle+JVM 冷启动。
-            daemon_failure = (daemon_reason if not daemon_allowed else "")
-            daemon_response: Dict[str, Any] = {}
-            daemon_mode = False
-            stalled = False
-            # 看门狗触发原因（stalled / cancelled）——except 里要读，必须在 try 外初始化
-            watch_why: Dict[str, bool] = {}
-            if daemon_allowed and chunk_args is not None:
-                try:
-                    from core import jvm_daemon
-
-                    info = jvm_daemon.probe()
-                    if info is None:
-                        raise jvm_daemon.DaemonError(
-                            "daemon 探测未通过（未启动/忙/版本不符）")
-                    job_runner.update_phase(job_id, "running_validate")
-                    # socket 等待 = 每源预算 × 块源数 + 余量：Kotlin 侧对单次 op
-                    # 的时长没有上限，这是 daemon-only 批量路径的唯一护栏；超时即报告
-                    # 引擎失败，不把一次 daemon 故障放大成每块一次 Gradle 冷启动。
-                    per_source = int(jvm_daemon.validate_params_from_args(
-                        chunk_args)["timeout"])
-                    wait = min(per_source * max(chunk_sources, 1) + 60,
-                               _DAEMON_SOCKET_TIMEOUT_CAP)
-                    # 输出停滞看门狗，与进度尾随共用 tail_stop：daemon 调用一结束
-                    # 就停表——读结果/落库阶段文件不动，不停表会误杀引擎
-                    watcher = threading.Thread(
-                        target=_watch_output_stall, daemon=True,
-                        args=(chunk_out, min(_STALL_FACTOR * per_source,
-                                             _STALL_CAP_SEC),
-                              tail_stop, jvm_daemon.stop,
-                              _STALL_POLL_SEC, cancelled.is_set, watch_why))
-                    watcher.start()
-                    try:
-                        daemon_response = jvm_daemon.run_validate(
-                            str(chunk_args), socket_timeout=wait,
-                            owner={"job_id": job_id,
-                                   "chunk": "%d/%d" % (idx + 1, total),
-                                   "source_count": len(chunk_rows),
-                                   "source_name": str((chunk_rows or [{}])[0].get(
-                                       "bookSourceUrl") or "")})
-                    finally:
-                        tail_stop.set()
-                    daemon_code = daemon_response.get("code")
-                    if daemon_code != 0:
-                        raise jvm_daemon.DaemonError(
-                            "daemon 返回 code=%s%s" %
-                            (daemon_code,
-                             ("：" + str(daemon_response.get("error"))
-                              if daemon_response.get("error") else "")))
-                    if not chunk_out.exists():
-                        raise jvm_daemon.DaemonError(
-                            "daemon 返回成功但没有产出结果文件")
-                    daemon_mode = True
-                except Exception as exc:
-                    daemon_failure = "常驻 Validate JVM 未完成：%s" % exc
-                    if cancelled.is_set():
-                        # 看门狗已掐断引擎调用，这里直接交还——不能再走回退，
-                        # 否则取消要陪 Gradle 再跑一轮
-                        return {"index": idx, "ok": False, "cancelled": True,
-                                "reason": "用户取消",
-                                "execution_mode": "daemon",
-                                "daemon_failure": daemon_failure,
-                                "cost_sec": round(time.monotonic() - started, 1)}
-                    if watch_why.get("stalled"):
-                        # 半成品留着：里面是已完成源的结论，隔离阶段按行合并
-                        stalled = True
-                    else:
-                        # 半成品结果不能留给读结果阶段当真结论
-                        try:
-                            chunk_out.unlink()
-                        except OSError:
-                            pass
-            if not daemon_mode and not stalled:
-                return {"index": idx, "ok": False, "exit": 1,
-                        "reason": daemon_failure or "常驻 Validate JVM 未执行",
-                        "execution_mode": "daemon",
-                        "daemon_failure": daemon_failure or "常驻 Validate JVM 未执行",
-                        "cost_sec": round(time.monotonic() - started, 1)}
-            if daemon_mode:
-                code = daemon_response.get("code")
-            else:
-                # daemon 看门狗已停止当前操作；后面只允许逐源隔离重跑，
-                # 不再用 Gradle 把一次 daemon 故障放大成整批冷启动。
-                code = 1
-            if stalled and chunk_dir is not None and not cancelled.is_set():
-                # 看门狗触发：重启引擎，剩余源逐条隔离重跑，再挂的判死——
-                # 把「一条源挂死一块 11 分钟」压成「约 2 分钟、只付一次」
-                job_runner.update_phase(job_id, "isolating_stall")
-                _append_event(timeline_dir, "chunk_stalled", index=idx,
-                              mode="daemon",
-                              reason="块内输出停滞，疑似慢源挂住引擎")
-                iso = _isolate_stalled_chunk(
-                    chunk_rows=chunk_rows or [], chunk_dir=chunk_dir,
-                    chunk_out=chunk_out, base_done=base_done,
-                    job_id=job_id, job_runner=job_runner)
-                if iso.get("ok"):
-                    daemon_mode = True
-                    daemon_response = {"code": 0}
-                    # 隔离重跑成功 = 本块已有完整结论，**上一次 Gradle 尝试的退出码
-                    # 不能再判它失败**：判失败会丢掉这一块的全部结论，并且按「环境级
-                    # 失败」把整批中止（2026-10-09 实测两批都死在这里——文件里明明有
-                    # 25 行结论，却报「没有产出结果文件」）
-                    code = 0
-                    daemon_failure = (daemon_failure + "；已隔离重跑剩余 %d 条"
-                                      "（判死 %d 条）"
-                                      % (iso.get("isolated", 0), iso.get("dead", 0)))
-                elif iso.get("cancelled"):
-                    return {"index": idx, "ok": False, "cancelled": True,
-                            "reason": "用户取消",
-                            "execution_mode": "daemon",
-                            "daemon_failure": daemon_failure,
-                            "cost_sec": round(time.monotonic() - started, 1)}
-                else:
-                    daemon_failure = (daemon_failure + "；隔离重跑未完成："
-                                      + str(iso.get("note") or ""))
-            if code != 0 or not chunk_out.exists():
-                return {"index": idx, "ok": False, "exit": code,
-                        "reason": (daemon_failure or "Validate daemon 没有产出结果文件"),
-                        "execution_mode": "daemon",
-                        "daemon_failure": daemon_failure,
-                        "cost_sec": round(time.monotonic() - started, 1)}
-            # 读结果前先停本块轮询：终值以解析出的 rows 为准（理由同单条）
-            tail_stop.set()
-            tail.join(5)
-            job_runner.update_phase(job_id, "reading_results")
-            rows = _read_results(chunk_out)
-            _record_failures(timeline_dir, rows, chunk_dir.name if chunk_dir else "")
-            job_runner.update_progress(job_id, base_done + len(rows))
-            job_runner.update_phase(job_id, "saving_results")
-            from core import jvm_health
-            jvm_health.store_checks(rows, batch=batch, store=st)
-            # 块完成标记（文件即状态）：重试恢复据此跳过已完成块
-            if chunk_dir is not None:
-                (chunk_dir / "DONE").write_text("", encoding="utf-8")
-            return {"index": idx, "ok": True, "count": len(rows),
-                    "execution_mode": "daemon",
-                    "daemon_failure": daemon_failure,
-                    "cost_sec": round(time.monotonic() - started, 1)}
-        finally:
-            tail_stop.set()
-            tail.join(5)
-            RUN_LOCK.release()
-
-    def _isolate_stalled_chunk(chunk_rows: List[Dict[str, Any]], chunk_dir: Path,
-                               chunk_out: Path, base_done: int,
-                               job_id: str, job_runner) -> Dict[str, Any]:
-        """看门狗触发后的隔离重跑：重启引擎，剩余源**逐条**喂（1 源 = 1 块），
-        socket 等待收紧到每源预算 + 余量；再挂的判死（state=timeout，原因写明
-        无响应）。一条挂死源的总代价从「挂满整块等待」压成约 2 分钟、只付一次。
-
-        daemon 是串行处理，挂死的 op 会占死队列——所以先 ``stop()`` 杀掉再
-        ``prepare()``，探活通过才继续。结论并回块的 results.jsonl（原有行保留），
-        后续读结果/落库/DONE 照常走。仅 manifest 路径可用（需要 per-chunk 目录）。
-        """
-        from core import jvm_daemon
-
-        params = manifest["params"]
-        keyword = str(params["keyword"])
-        timeout = int(params["check_timeout"])
-        concurrency = int(params["concurrency"])
-        depth = str(params["depth"])
-        try:
-            jvm_daemon.stop()
-            prep = jvm_daemon.prepare()
-            if prep.get("outcome") not in ("ready", "started"):
-                return {"ok": False,
-                        "note": "引擎重启未就绪：%s" % (prep.get("reason")
-                                                       or prep.get("outcome"))}
-            _append_event(timeline_dir, "prepare", outcome=str(prep.get("outcome") or ""),
-                          reason="隔离重跑前的引擎重启")
-        except Exception as exc:
-            return {"ok": False, "note": "引擎重启失败：%s" % exc}
-        remaining = _remaining_sources(chunk_rows, chunk_out)
-        done_before = len(chunk_rows) - len(remaining)
-        good: List[Dict[str, Any]] = []
-        dead: List[Dict[str, Any]] = []
-        for i, src in enumerate(remaining):
-            if cancelled.is_set():
-                return {"ok": False, "cancelled": True, "note": "用户取消，隔离中断"}
-            iso_dir = chunk_dir / ("isolate-%02d" % (i + 1))
-            iso_dir.mkdir(parents=True, exist_ok=True)
-            iso_src = iso_dir / "sources.json"
-            iso_out = iso_dir / "results.jsonl"
-            iso_args = iso_dir / "args.properties"
-            iso_src.write_text(json.dumps([src], ensure_ascii=False),
-                               encoding="utf-8", newline="\n")
-            _write_args(keyword, timeout, concurrency, iso_out, iso_src,
-                        depth, args_path=iso_args)
-            try:
-                resp = jvm_daemon.run_validate(
-                    str(iso_args),
-                    socket_timeout=timeout + _REMEDIAL_WAIT_MARGIN_SEC,
-                    owner={"job_id": job_id,
-                           "chunk": "%s/isolate-%02d" % (chunk_dir.name, i + 1),
-                           "source_count": 1,
-                           "source_name": str(src.get("bookSourceName") or "")})
-                if resp.get("code") == 0 and iso_out.exists():
-                    rows = _read_results(iso_out)
-                    good.extend(rows)
-                    if not rows:
-                        dead.append(_unresponsive_row(
-                            src, depth, "引擎返回成功但没有产出结果"))
-                else:
-                    dead.append(_unresponsive_row(
-                        src, depth, "引擎返回失败：%s"
-                        % str(resp.get("error") or ("code=%s" % resp.get("code")))))
-            except Exception:
-                # 单源 op 的等待就是每源预算 + 余量：到点判死，不二过——
-                # 看门狗已经给过整块一次机会了
-                if cancelled.is_set():
-                    return {"ok": False, "cancelled": True, "note": "用户取消，隔离中断"}
-                dead.append(_unresponsive_row(src, depth, "引擎对该源无响应，已按超时跳过"))
-            # 尾随线程已停（看门狗触发时停表），进度这里逐条显式推
-            job_runner.update_progress(job_id, base_done + done_before
-                                       + len(good) + len(dead))
-        _merge_result_rows(chunk_out, good + dead)
-        return {"ok": True, "isolated": len(remaining), "dead": len(dead)}
-
-    def _chunk_completed(chunk_dir: Path) -> bool:
-        """块完成判据（文件即状态）：DONE 标记在，且 results.jsonl 可整读。"""
-        if not (chunk_dir / "DONE").is_file():
-            return False
-        try:
-            _read_results(chunk_dir / "results.jsonl")
-            return True
-        except (OSError, ValueError):
-            return False
-
-    def _prepare_daemon() -> Dict[str, Any]:
-        """批量开跑前准备 daemon；忙时有界等待（可见），失败则保留原因并停止本批。
-
-        原先的执行态闸门（``execution_readiness``，拦「改了 Kotlin 不刷新 snapshot 就用
-        旧字节码跑批」）随直起一起退场：daemon 的 boot 经 Gradle 必编译，永远跑当前源码。
-        """
-
-        def _notice(elapsed_sec: float) -> None:
-            # 忙等待期间每 10 秒一条：用户看得见"在等引擎"，而不是进度条不动
-            _append_event(timeline_dir, "waiting_engine", elapsed_sec=elapsed_sec)
-
-        try:
-            from core import jvm_daemon
-
-            return jvm_daemon.prepare(
-                busy_wait_sec=_DAEMON_BUSY_WAIT_SEC, on_wait=_notice)
-        except Exception as exc:
-            return {"outcome": "failed", "retryable": False, "reason": str(exc)}
-
-    async def _run_batch() -> Dict[str, Any]:
-        from backend.jobs import runner as job_runner
-
-        rows_all = (json.loads(Path(source_file_value).read_text(encoding="utf-8"))
-                    if source_file_value else [])
-        sizes = manifest["chunks"]
-        chunks: List[List[dict]] = []
-        pos = 0
-        for n in sizes:
-            chunks.append(rows_all[pos:pos + n])
-            pos += n
-
-        if run_dir is not None:
-            _write_run_manifest(run_dir, manifest, job_id)
-        batch_t0 = time.monotonic()
-        _append_event(timeline_dir, "batch_started", chunks=len(chunks),
-                      sources=len(rows_all))
-        if queue_wait_sec is not None and queue_wait_sec >= _QUEUE_NOTICE_MIN_SEC:
-            _append_event(timeline_dir, "startup_stage", stage="queue_wait",
-                          status="done", cost_sec=queue_wait_sec)
-        job_runner.update_phase(job_id, "preparing_engine")
-        # **上一版结论的快照必须在落库之前读**：跑完再读，每条源都是 old == new，
-        # 「这次变了什么」会永远答「没变」（与单条同规矩，理由见 ops.run_check_job）
-        prev_checks = st.checks_map()
-        batch = _write_meta([])
-        chunk_reports: List[Dict[str, Any]] = []
-        all_rows: List[dict] = []
-        base_done = 0
-        abort_reason = ""
-        daemon_prepare: Dict[str, Any] = {}
-        daemon_state = "unknown"
-        for idx, chunk_rows in enumerate(chunks):
-            if idx > 0:
-                # 块间交还 lane：调试优先执行；随后先续跑本批，再轮到后提交的批量任务。
-                lane.release()
-                await lane.acquire("batch_resume", job_id)
-            if cancelled.is_set():
-                abort_reason = abort_reason or "用户取消，剩余块未启动"
-                break
-            chunk_dir = (run_dir / ("chunk-%02d" % (idx + 1))
-                         if run_dir is not None else None)
-            if chunk_dir is not None and _chunk_completed(chunk_dir):
-                # 重试恢复：DONE 标记在 → 该块结论已在库，只汇总不重跑
-                rows = _read_results(chunk_dir / "results.jsonl")
-                all_rows.extend(rows)
-                base_done += len(rows)
-                job_runner.update_progress(job_id, base_done)
-                _append_event(timeline_dir, "resumed", index=idx, count=len(rows))
-                chunk_reports.append({"index": idx, "ok": True,
-                                      "count": len(rows), "resumed": True})
-                continue
-            if chunk_dir is not None:
-                chunk_dir.mkdir(parents=True, exist_ok=True)
-                chunk_src = chunk_dir / "sources.json"
-                chunk_out = chunk_dir / "results.jsonl"
-                chunk_args = chunk_dir / "args.properties"
-                chunk_src.write_text(json.dumps(chunk_rows, ensure_ascii=False),
-                                     encoding="utf-8", newline="\n")
-                _write_manifest_args(manifest, chunk_out, chunk_src, chunk_args)
-            else:
-                chunk_out, chunk_args = out_path, args_path
-            # daemon 准备放在第一个待跑块前；全部块 DONE 的重试批一次都不准备。
-            # 块级仍只读探测，是 daemon 中途死掉或变忙时的安全网。
-            if chunk_args is not None and not daemon_prepare:
-                job_runner.update_phase(job_id, "starting_daemon")
-                _prepare_t0 = time.monotonic()
-                daemon_prepare = await run_in_threadpool(_prepare_daemon)
-                _append_event(timeline_dir, "prepare",
-                              outcome=str(daemon_prepare.get("outcome") or ""),
-                              reason=str(daemon_prepare.get("reason") or ""),
-                              cost_sec=round(time.monotonic() - _prepare_t0, 1))
-                daemon_state = ("ready" if daemon_prepare.get("outcome")
-                                in ("ready", "started") else "unavailable")
-            tail_stop = threading.Event()
-            tail = threading.Thread(
-                target=_tail_progress, name="jvm-progress-tail",
-                args=(job_id, chunk_out, tail_stop, _PROGRESS_POLL_INTERVAL,
-                      len(chunk_rows), base_done), daemon=True)
-            tail.start()
-            daemon_allowed = daemon_state == "ready"
-            daemon_reason = (str(daemon_prepare.get("reason") or "")
-                             if not daemon_allowed else "")
-            _append_event(timeline_dir, "chunk_started", index=idx,
-                          total=len(chunks), count=len(chunk_rows),
-                          mode=("daemon" if daemon_allowed else "unavailable"),
-                          reason=(daemon_reason[:300] if daemon_reason else ""))
-            work = asyncio.create_task(run_in_threadpool(
-                _chunk_work, idx, len(chunks), chunk_dir, chunk_args,
-                chunk_out, base_done, batch, tail_stop, tail,
-                len(chunk_rows), chunk_rows, daemon_allowed, daemon_reason))
-            try:
-                report = await asyncio.shield(work)
-            except asyncio.CancelledError:
-                # 取消不能绕过仍在跑的块线程：等它收尾再传播（与单条同规矩）
-                cancelled.set()
-                report = await asyncio.shield(work)
-                chunk_reports.append(report)
-                abort_reason = "用户取消，剩余块未启动"
-                break
-            chunk_reports.append(report)
-            _append_event(timeline_dir,
-                          "chunk_done" if report.get("ok") else "chunk_failed",
-                          index=idx, mode=str(report.get("execution_mode") or ""),
-                          count=int(report.get("count") or 0),
-                          cost_sec=report.get("cost_sec"),
-                          reason=(str(report.get("reason") or "")[:300]
-                                  if not report.get("ok") else ""))
-            if cancelled.is_set():
-                abort_reason = abort_reason or "用户取消，剩余块未启动"
-                break
-            if not report.get("ok"):
-                # daemon/运行环境级失败：余下块不再启动——不是源的问题，
-                # 别把它们也记成失败；已完成块的结论已在库
-                abort_reason = ("第 %d/%d 块失败：%s"
-                                % (idx + 1, len(chunks), report.get("reason") or ""))
-                break
-            all_rows.extend(_read_results(chunk_out))
-            base_done += int(report.get("count") or 0)
-
-        if cancelled.is_set():
-            # 批量取消**保留**运行目录：已完成块的 DONE/results 是重试恢复的依据
-            _append_event(timeline_dir, "cancelled")
-            raise asyncio.CancelledError()
-
-        # 终态事件只**落盘**（读它的地方是 backend/api/job_timeline，不再合并进结果）
-        if abort_reason:
-            _append_event(timeline_dir, "failed", reason=abort_reason)
-        else:
-            _append_event(timeline_dir, "done", count=len(all_rows),
-                          cost_sec=round(time.monotonic() - batch_t0, 1))
-
-        names = {_normalize_url(str(r.get("url") or "")): str(r.get("name") or "")
-                 for r in all_rows}
-        fresh = st.checks_map()
-        items = check_items_from_checks(
-            {u: fresh[u] for u in names if u in fresh}, names=names)
-        dist = Counter(r.get("state") for r in all_rows)
-        # 块级执行方式统计。混合时保留历史值，差额写进 execution_note。
-        daemon_blocks = sum(1 for r in chunk_reports
-                            if r.get("ok") and r.get("execution_mode") == "daemon")
-        failed_blocks = sum(1 for r in chunk_reports if not r.get("ok"))
-        result = dict(prep, **{
-            "ok": not abort_reason, "exit": None if abort_reason else 0,
-            "batch": batch, "count": len(all_rows), "dist": dict(dist),
-            "checks": sum(r.get("count", 0) for r in chunk_reports if r.get("ok")),
-            "execution_mode": "daemon",
-            "execution_note": ("批量 daemon 执行：%d 块完成、%d 块失败"
-                               % (daemon_blocks, failed_blocks)),
-            "checked": len(items), "cached": 0, "fetched": len(items),
-            "transitions": summarize_transitions(prev_checks, items),
-            "items": items[:ITEMS_LIMIT],
-            "chunk_reports": chunk_reports,
-            "daemon_chunks": daemon_blocks, "gradle_chunks": 0,
-        })
-        if daemon_prepare:
-            # 仅投影有界两键：pid/port 等易变值不进结果。
-            result["daemon_prepare"] = {
-                "outcome": str(daemon_prepare.get("outcome") or "failed"),
-                "reason": str(daemon_prepare.get("reason") or ""),
-            }
-        if abort_reason:
-            result["reason"] = abort_reason
-        # 成功**只清执行产物**（留事件与失败两本账）；失败/取消整目录保留——
-        # 已完成块的 DONE/results 是重试恢复的依据。目录的过期清理由
-        # `runner.sweep_run_dirs` 按任务行兜底（启动 + 每小时）。
-        if result["ok"]:
-            _trim_run_dir(run_dir)
-        return result
 
     # jvm_run 自管 lane（runner._run 不再代持）：批量按块交还许可重排队
     lane = runner.lane("jvm")
+    ctx.lane = lane
     queue_t0 = time.monotonic()
     await lane.acquire("batch", job_id)
     queue_wait_sec = round(time.monotonic() - queue_t0, 3)
+    ctx.queue_wait_sec = queue_wait_sec
     try:
         if single:
             work = asyncio.create_task(run_in_threadpool(_single_work))
@@ -1231,7 +1319,7 @@ async def run_jvm_job(job_id: str, st: Store, payload: Dict[str, Any]) -> Dict[s
                 _trim_run_dir(run_dir)
             return result
         try:
-            return await _run_batch()
+            return await _run_batch(ctx)
         except asyncio.CancelledError:
             # 批量取消**保留**运行目录：已完成块的 DONE/results 是重试恢复的依据
             cancelled.set()

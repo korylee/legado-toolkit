@@ -168,7 +168,10 @@ async function copyRaw() {
 .mv-pre {
   margin: 0;
   padding: 10px;
-  max-height: 460px;
+  /* 材料自己封顶、在框内滚：外层 `el-tabs__content` 是整页签的滚动层，材料不封顶时
+     一段两万字符会把右栏连同整页签拉得很长（命中片段 / 页面原文尤甚）。这里**有意**
+     让材料框自己出一根滚动条——代码查看器内滚是预期行为，比整页乱滚好读 */
+  max-height: min(56vh, 560px);
   overflow: auto;
   background: #fff;
   border: 1px solid var(--el-border-color-lighter, #ebeef5);

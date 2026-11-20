@@ -27,6 +27,9 @@ VERSION = 3
 
 PROTOCOLS = ("openai", "responses", "anthropic")
 
+#: 模型请求的默认超时（秒）。**唯一一份**：归一、客户端默认、请求体 schema 都用它。
+DEFAULT_TIMEOUT = 90.0
+
 
 def config_path() -> str:
     env = os.getenv("LEGADO_LLM_CONFIG")
@@ -112,7 +115,7 @@ def _normalize(profile: Dict[str, Any]) -> Dict[str, Any]:
         "base_url": str(p.get("base_url") or "").strip(),
         "api_key": str(p.get("api_key") or ""),
         "model": model,
-        "timeout": p.get("timeout") or 90,
+        "timeout": p.get("timeout") or DEFAULT_TIMEOUT,
         "created_at": p.get("created_at") or _now(),
         "updated_at": p.get("updated_at") or "",
     }

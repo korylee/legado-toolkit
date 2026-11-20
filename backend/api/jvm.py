@@ -33,7 +33,7 @@ from core import settings_store
 from core.jvm_env import readiness
 from core.jvm_health import static_rule_complete
 from core.loader import _normalize_url
-from core.paths import data_dir
+from core.paths import data_dir, job_run_dir
 from core.store import ACTIVE_JOB_STATUSES, Store
 
 router = APIRouter()
@@ -221,6 +221,45 @@ async def jvm_daemon_stop():
             lane.release()
 
 
+#: 预热中的后台任务（只为持引用，见端点里的注释）
+_WARM_TASKS: set = set()
+
+
+@router.post("/daemon/prepare", status_code=202)
+async def jvm_daemon_prepare():
+    """**预热引擎**：把 daemon 拉起来，让随后那次调试不必现点火。
+
+    为什么要有它：引擎冷启动 41.5 秒（实测），而第一次打开「快速生成」的人最容易被
+    这 40 秒劝退。界面上可以在用户填地址/选类型的同时先点着，等点「一键生成」时
+    引擎已经热了。
+
+    **与正在跑的任务互斥**：拿不到 lane 就说明引擎正被用——那时它本来就是热的，
+    返回 409 让前端忽略即可（不是错误）。同理 `busy` 不是失败，只是「现在没空理你」。
+    """
+    lane = runner.lane("jvm")
+    try:
+        await asyncio.wait_for(lane.acquire("debug", job_id="daemon-prepare"), timeout=0.25)
+    except asyncio.TimeoutError:
+        raise HTTPException(409, "校验引擎正在被任务使用（本来就是热的）")
+
+    async def _warm() -> None:
+        from core import jvm_daemon
+
+        try:
+            await asyncio.to_thread(jvm_daemon.prepare, busy_wait_sec=0)
+        except Exception:  # 预热是尽力而为：失败不影响随后的真实任务（它会再报一次原因）
+            pass
+        finally:
+            lane.release()
+
+    # 后台跑、立刻回：预热要几十秒，HTTP 不能挂着等（前端也不该等）。
+    # **任务要留引用**：`create_task` 的返回值没人拿时可能被 GC 回收，预热带跑一半没了。
+    task = asyncio.create_task(_warm())
+    _WARM_TASKS.add(task)
+    task.add_done_callback(_WARM_TASKS.discard)
+    return {"preparing": True}
+
+
 @router.get("/readiness")
 def jvm_readiness():
     conf = settings_store.load().get("jvm", {})
@@ -270,7 +309,7 @@ async def jvm_run(body: Optional[JvmRunRequest] = None):
     # 请求先快照输入，真正执行由 `runner` 的 JVM lane 按提交顺序排队。
     # 不能在这里抢 `RUN_LOCK`：否则多个请求仍会在 HTTP 层直接失败，而不是进入队列。
     with Store() as st:
-        run_dir = data_dir() / "app_probe" / "runs" / ("batch-" + uuid4().hex)
+        run_dir = job_run_dir("batch", uuid4().hex, data_dir())
         src_file = _export_sources_file(
             st, want_urls, want_filter, dest_path=run_dir / "sources.json")
     rows = json.loads(src_file.read_text(encoding="utf-8"))
@@ -332,7 +371,8 @@ async def jvm_run(body: Optional[JvmRunRequest] = None):
     preparation_ready = bool(st_conf.get("ok"))
     if not preparation_ready:
         _cleanup_run_dir(run_dir)
-        bad = next((c for c in (st_conf.get("checks") or []) if not c.get("ok")), {})
+        bad: Dict[str, Any] = next(
+            (c for c in (st_conf.get("checks") or []) if not c.get("ok")), {})
         return {"started": False,
                 "reason": bad.get("hint") or "JVM 准备态未就绪",
                 "readiness": st_conf,

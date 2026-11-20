@@ -1,20 +1,22 @@
 <script setup>
-// 任务明细弹窗：**同一个弹窗承担两种时序**——在跑时是进度条，结束后是结果明细。
+// 任务明细弹窗：**所有 kind 共用的唯一明细**——同一个弹窗承担两种时序，在跑时是进度，
+// 结束后是结果明细。
 //
 // 为什么合成一个而不是两个：这两件事看的是同一条任务的同一段生命周期，分开做必然
 // 出现「进度弹窗说 100%、明细弹窗说还在跑」这类矛盾；而且两个组件要各写一份轮询。
-// 打开时先拉一次详情，在跑时按固定间隔拉任务状态（终态即停）。
+// 打开时先拉一次详情，状态走那条共享观测流（每个任务一条，终态即停）。
 //
-// **只服务校验 / 调试**：AI 补全（`agent_loop`）有自己的弹窗（`AgentRunDialog`）——
-// 这一副骨架是「通过 / 未通过 + 变化清单 + 执行时间线」，而 AI 那一轮的结果体是
-// `{step, fields, budget}`，在这里既没有摘要、真正的 AI 事实（逐字段四态、模型调用账）
-// 又只能折起来放。按 kind 分派在调用方（`openJobDetail`）。
+// **一副骨架，body 按 kind 分叉**（差别只在取词层）：
+//   校验    通过/未通过胶囊 + 状态变化清单 + 时间线 + 百分比进度
+//   调试    身份行 + 步骤条（`detail.steps`，后端从事件现算，在跑与终态同一份）+ 时间线
+//   AI 生成 四段进度 + 结论一句（后端原话）+ 每段规则表 + 时间线
+//   AI 补全 逐字段四态与模型调用账（`AgentRunPanel` 自己从观测帧取数）
+// 时间线只给原文，判定归步骤条/胶囊——同一个事实不在两处各说一遍（AGENTS #10）。
 //
 // 进度只报后端给的真实数（不做估算/ETA）；「正在校验某源」这类瞬时状态引擎没上报，不编。
 import { ref, computed, watch, onUnmounted } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import {
-  cancelJob as cancelJobApi,
   deleteJob as deleteJobApi,
   getJobDetail,
   retryJob as retryJobApi,
@@ -23,34 +25,45 @@ import { healthLabel } from "../utils/health";
 import {
   isWorseHealth,
   jobCanCancel,
-  jobCancelHint,
+  jobDetailTitle,
   jobIsInFlight,
   jobIsTerminal,
-  jobKindLabel,
-  jobPhaseLabel,
-  jobStatusLabel,
   jobStatusType,
 } from "../utils/jobs";
+import { displayJobPhase, jobStatusText } from "../utils/statusCatalog.js";
 import { useJobs } from "../composables/useJobs";
 import { healthNeedsAction } from "../utils/tags";
+import { cancelJobWithConfirm } from "../composables/useJobCancel";
+import { stripItems } from "../utils/stepStrip";
+import {
+  generateConclusion,
+  generateRuleRows,
+  generateUnrun,
+} from "../utils/generateResult";
+import StepStrip from "./StepStrip.vue";
+import AgentRunPanel from "./AgentRunPanel.vue";
 import JobTimeline from "./JobTimeline.vue";
 import TaskProgress from "./TaskProgress.vue";
-import GenerateSourcePanel from "./GenerateSourcePanel.vue";
 
 const emit = defineEmits(["changed"]);
 
 const visible = ref(false);
 const jobId = ref("");
+//: 「再补这 N 个字段」怎么重启一轮：调用方开弹窗时带进来（任务中心看历史补全就没有，
+//: 那个按钮也就不渲染——没有上下文硬给按钮，点出去只会报一句没法重跑）
+const rerun = ref(null);
 
-function open(id) {
+function open(id, opts = {}) {
   if (!id) return;
   jobId.value = String(id);
+  rerun.value = typeof opts.rerun === "function" ? opts.rerun : null;
   visible.value = true;
 }
 
 function close() {
   visible.value = false;
   jobId.value = "";
+  rerun.value = null;
 }
 
 defineExpose({ open, close });
@@ -58,7 +71,7 @@ defineExpose({ open, close });
 const { watchJob, frameOf, jobById } = useJobs();
 
 const detail = ref(null);
-//: 一键生成的段名清单（详情接口的 `stages`）。其它任务为空，进度区自动走百分比。
+// 一键生成的段名清单（详情接口的 `stages`）。其它任务为空。
 const stageNames = computed(() => (detail.value && detail.value.stages) || []);
 //: 跑完的段结论（`result.stages`）：进度卡片据此上色，不信 `progress`
 //: （它表示「正在跑第几段」，跑完不会等于段数）。
@@ -68,11 +81,6 @@ const finalStages = computed(() => {
 });
 const detailLoading = ref(false);
 const rawOpen = ref(false);
-//: 「此刻」的锚点：耗时与「多久没更新」都要跟着它走。**这是本地时钟，不是取数**：
-//: 状态本身由那条流推（见 useJobs.watchJob），这里只让它每秒钟涨一格。
-const nowMs = ref(Date.now());
-let clockTimer = null;
-let stopWatch = null;
 
 //: 详情给静态字段，流里的任务行只覆盖**会变的**那几个。整体展开会把详情里的富字段
 //: 盖成轻量版（比如 summary 丢掉 changed_items）——那是两个投影，不能直接叠。
@@ -95,8 +103,72 @@ const job = computed(() => {
 });
 const summary = computed(() => (detail.value || {}).summary || null);
 const inFlight = computed(() => jobIsInFlight(job.value.status));
-//: 变坏的那几条排在最前：结果态真正的入口是「哪些源坏了」，不是「有几条变化」——
-//: 顺序本身就是权重。哪档算坏由后端下发，见 isWorseHealth。
+const kind = computed(() => String(job.value.kind || ""));
+const isDebug = computed(() => kind.value === "jvm_debug");
+const isAgent = computed(() => kind.value === "agent_loop");
+const isGenerate = computed(() => kind.value === "generate_source");
+//: 有没有**自带的 body**（骨架之外它总有可看的东西）。没有的 kind（导入、连通性检查这类）
+//: 才轮到说「没有可展示的结果」——判据按 kind，不按「有没有 summary」：调试跑完
+//: 没有 summary，照旧判据会在结果正上方说这句自相矛盾的话。
+const hasOwnBody = computed(() =>
+  ["jvm_run", "check", "jvm_debug", "agent_loop", "generate_source"].includes(kind.value),
+);
+const title = computed(() => jobDetailTitle(kind.value, inFlight.value));
+
+// —— 调试：身份行 + 步骤条 ——
+//: 起跑条件的取词（消费侧，后端只给码——AGENTS #24④）。`debug_input.target` 的取值域
+//: 是提交侧那份 `STEP_TARGETS`/"search"/"custom_key"。
+//: **`custom_key` 不在这里**：它不是某一段，而是「直接给了一个 App 调试 key」——
+//: 硬翻译成「从X开始调试」必然含糊（说清是什么段就得编一个不存在的段名）。
+//: 它那一格的原文（`query`，就是 key 本身）已经露在身份行上了，读者自己看得出是哪一段。
+const TARGET_WORDS = {
+  search: "从搜索开始调试",
+  explore: "从发现开始调试",
+  info: "从详情开始调试",
+  toc: "从目录开始调试",
+  content: "从正文开始调试",
+};
+const debugInput = computed(() => (detail.value || {}).debug_input || null);
+const debugIdentity = computed(() => {
+  if (!isDebug.value) return [];
+  const parts = ["本机引擎"];
+  const d = debugInput.value || {};
+  if (d.available) {
+    // `custom_key` 走这一支：这一跑没有「段」的概念，摆的就是 key 原文（后端把 target
+    // 改写成 custom_key、query 换成 key，见 `backend/api/jobs._debug_run_input`）。
+    // 其余档摆段名起点，`query` 是搜的那个关键词，单独列。
+    if (d.target === "custom_key") {
+      if (d.query) parts.push(`调试 key：${d.query}`);
+    } else {
+      const word = TARGET_WORDS[d.target] || "";
+      if (word) parts.push(word);
+      if (d.query) parts.push(`关键词「${d.query}」`);
+    }
+    // 只在**真的走了代理**时挂标签：没走就不显示（配了策略不等于这次用了）
+    if (d.proxy) parts.push("系统代理");
+  }
+  const src = String((detail.value || {}).source_url_raw || "");
+  if (src) parts.push(src);
+  return parts;
+});
+const debugSteps = computed(() =>
+  stripItems({ steps: (detail.value || {}).steps || [] }),
+);
+
+// —— AI 生成：结论一句 + 每段规则表 ——
+const genConclusion = computed(() =>
+  generateConclusion((detail.value || {}).result),
+);
+const genUnrun = computed(() =>
+  generateUnrun((detail.value || {}).result, stageNames.value),
+);
+const genRows = computed(() =>
+  generateRuleRows((detail.value || {}).result),
+);
+
+// —— 校验：变化清单里变坏的排最前 ——
+//: 结果态真正的入口是「哪些源坏了」，不是「有几条变化」——顺序本身就是权重。
+//: 哪档算坏由后端下发，见 isWorseHealth。
 const changedItems = computed(() => {
   const items = (summary.value && summary.value.changed_items) || [];
   return [...items].sort(
@@ -105,27 +177,10 @@ const changedItems = computed(() => {
       Number(isWorseHealth(a.to, healthNeedsAction.value)),
   );
 });
-//: 耗时与「多久没更新」都是相对**此刻**的数，不是 detail 里的静态字段：每 2 秒的
-//: 轮询把 nowMs 顶一次，computed 才会跟着涨（Date.now() 自己不是响应式的）。
-//: 一键生成的四段面板：默认展开（那几段就是这次任务的主要结果），点类型标签折叠
-const showGenerate = ref(true);
-//: 有没有**专属 body**（不走「通过/未通过 + 变化清单 + 时间线」那副通用骨架）。
-//: 有的话就不能说「没有可展示的结果」——那块 body 就是结果。
-const hasOwnBody = computed(() => job.value.kind === "generate_source");
-const title = computed(() => {
-  const kind = jobKindLabel(job.value.kind);
-  return inFlight.value ? kind + "进行中" : kind + "明细";
-});
-
-function stopClock() {
-  if (clockTimer) window.clearInterval(clockTimer);
-  clockTimer = null;
-}
 
 async function loadDetail() {
   const id = jobId.value;
   if (!id) return;
-  nowMs.value = Date.now();
   detailLoading.value = true;
   try {
     const data = await getJobDetail(id);
@@ -137,10 +192,11 @@ async function loadDetail() {
   }
 }
 
+let stopWatch = null;
+
 watch(
   () => [visible.value, jobId.value],
   ([isOpen, id]) => {
-    stopClock();
     if (stopWatch) {
       stopWatch();
       stopWatch = null;
@@ -148,9 +204,7 @@ watch(
     detail.value = null;
     rawOpen.value = false;
     if (!isOpen || !id) return;
-    nowMs.value = Date.now();
-    // 状态走那一条流（每个任务一条，与时间线共用）；本地时钟只负责让「已跑多久 /
-    // 多久没更新」这两个数自己涨——时间在走，即使状态没变。
+    // 状态走那一条流（每个任务一条，与时间线共用）
     stopWatch = watchJob(id, async () => {
       await loadDetail(); // 终态：结果这一次才写得全
     });
@@ -159,39 +213,12 @@ watch(
   { immediate: true },
 );
 
-watch(
-  [visible, inFlight],
-  ([open, running]) => {
-    stopClock();
-    nowMs.value = Date.now();
-    if (!open || !running) return;
-    clockTimer = window.setInterval(() => {
-      nowMs.value = Date.now();
-    }, 1000);
-  },
-  { immediate: true },
-);
-
 onUnmounted(() => {
-  stopClock();
   if (stopWatch) stopWatch();
-  if (stopRefreshWatch) stopRefreshWatch();
 });
 
 async function cancelJob() {
-  try {
-    await ElMessageBox.confirm(jobCancelHint(job.value.kind), "取消任务", {
-      type: "warning",
-      confirmButtonText: "取消任务",
-      cancelButtonText: "返回",
-    });
-    await cancelJobApi(jobId.value);
-    ElMessage.success("已请求取消任务");
-    emit("changed");
-  } catch (e) {
-    if (e !== "cancel" && e !== "close")
-      ElMessage.error("取消任务失败：" + e.message);
-  }
+  if (await cancelJobWithConfirm(jobId.value, kind.value)) emit("changed");
 }
 
 async function retryJob() {
@@ -253,18 +280,12 @@ async function deleteJob() {
   >
     <div v-loading="detailLoading" class="td-body">
       <div class="td-head">
-        <!-- 一键生成：点类型标签展开四段面板（同一次生成的另一个视角，与新建对话框
-             共用 `GenerateSourcePanel`）。其它 kind 没有这层面板，不显示这个标签 -->
-        <el-tag v-if="job.kind === 'generate_source'" size="small" effect="plain"
-                class="td-kind-click" title="展开四段进度" @click="showGenerate = !showGenerate">
-          {{ jobKindLabel(job.kind) }}{{ showGenerate ? " ▴" : " ▾" }}
-        </el-tag>
         <el-tag size="small" :type="jobStatusType(job.status)">
-          {{ jobStatusLabel(job.status) }}
+          {{ jobStatusText(job.status) }}
         </el-tag>
         <!-- 在跑时给阶段配一个呼吸点：文字说「编译中」，可一屏灰看不出它还活着 -->
         <span v-if="inFlight" class="td-pulse" />
-        <span class="muted">{{ jobPhaseLabel(job.phase) }}</span>
+        <span class="muted">{{ displayJobPhase(job) }}</span>
         <span v-if="job.retry_of" class="muted"
           >· 由 {{ job.retry_of }} 重试而来</span
         >
@@ -284,10 +305,27 @@ async function deleteJob() {
         </el-button>
       </div>
 
-      <!-- 进度区：与一键生成面板**共用一份**（`TaskProgress`）。它按
-           `progress_kind` 决定画百分比（批量校验：等量条数）还是四段卡片
-           （一键生成：各段时长不等，百分比是假的）。 -->
-      <TaskProgress :job="job" :stages="stageNames" :final-stages="finalStages" />
+      <!-- 身份行（调试）：这次跑的是哪个源、什么条件。源地址长，省略号让位、title 给全文 -->
+      <div v-if="isDebug && debugIdentity.length" class="td-mat">
+        <template v-for="(p, i) in debugIdentity" :key="'id' + i">
+          <span v-if="i > 0" class="td-sep">·</span>
+          <span class="td-src" :title="p">{{ p }}</span>
+        </template>
+      </div>
+
+      <!-- 进度区。两条 lane 各走各的：
+           调试的「进度」是步骤条——四步串行、每步耗时差几十倍，百分比是假的，
+           而 `TaskProgress` 的 step 分支要 `progress_kind="step"` + `stages`，
+           这两个只有生成给；补全/校验与生成维持 `TaskProgress`。 -->
+      <StepStrip v-if="isDebug && debugSteps.length" :items="debugSteps" class="td-steps" />
+      <TaskProgress v-else-if="!isAgent" :job="job" :stages="stageNames"
+                    :final-stages="finalStages" />
+
+      <!-- AI 生成：结论一句（后端原话，AGENTS #4）与没跑到的段；规则表在 body 里 -->
+      <template v-if="isGenerate && !inFlight">
+        <p v-if="genConclusion" class="td-concl">{{ genConclusion }}</p>
+        <p v-if="genUnrun" class="muted td-unrun">没跑到的段：{{ genUnrun }}</p>
+      </template>
 
       <template v-if="summary">
         <div class="td-summary">
@@ -346,27 +384,38 @@ async function deleteJob() {
         {{ detail.daemon_fallback_reason }}
       </div>
 
-      <!-- 有事件账本的 kind 都挂时间线（jvm_run / jvm_debug）：
-           `/api/jobs/{id}/timeline` 同一帧。执行方式交给时间线头部：
-           它决定这次会不会慢，与逐块明细是同一件事。
-           AI 补全的逐字段过程与模型调用账在 `AgentRunDialog`，不在这里 -->
-      <!-- 一键生成的四段：默认展开（这就是它的主要结果），可折叠 -->
-      <GenerateSourcePanel v-if="job.kind === 'generate_source' && showGenerate"
-                           :job-id="jobId" readonly />
+      <!-- AI 补全：逐字段四态就是这条任务的过程与结果，取数在件内（观测帧 + 结果体兜底） -->
+      <AgentRunPanel v-if="isAgent" :job-id="jobId" :detail="detail" :rerun="rerun" />
 
+      <!-- AI 生成的交付物：每段落的规则（结果体到了才有；取消/中断时可能只有前几段） -->
+      <table v-if="genRows.length" class="td-rule-table">
+        <thead>
+          <tr><th>段</th><th>字段</th><th>规则</th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="(r, i) in genRows" :key="'rule' + i">
+            <td class="td-rule-step">{{ r.step }}</td>
+            <td>{{ r.key }}</td>
+            <td class="td-rule-src"><code>{{ r.rule }}</code></td>
+          </tr>
+        </tbody>
+      </table>
+
+      <!-- 有事件账本的 kind 都挂时间线（jvm_run / jvm_debug / generate_source）：
+           `/api/jobs/{id}/timeline` 同一帧。执行方式是时间线头部那颗胶囊：
+           它决定这次会不会慢，与逐块明细是同一件事。`job-kind` 让取词按 lane 分派
+           （调试那条线是引擎原文，不另摆时间戳列）。AI 补全的线在 `AgentRunPanel` 里。 -->
       <JobTimeline
-        v-if="['jvm_run', 'jvm_debug'].includes(job.kind)"
+        v-if="['jvm_run', 'jvm_debug', 'generate_source'].includes(kind)"
         :job-id="jobId"
+        :job-kind="kind"
         :status="job.status"
         :execution-mode="detail?.execution_mode || ''"
         :execution-note="detail?.execution_note || ''"
         :chunk-reports="detail?.chunk_reports || []"
       />
 
-      <!-- 「没有可展示的结果」只在**真没有**时说：`generate_source` 的 body 是上面那块
-           四段面板，它的任务行没有 summary（后端不填），照旧判据会在这句「没有结果」
-           正上方摆着一份结果——自相矛盾。判据改成「按 kind 有没有专属 body」。 -->
-      <div v-if="!summary && !job.error && !inFlight && !hasOwnBody"
+      <div v-if="!hasOwnBody && !summary && !job.error && !inFlight"
            class="muted td-empty">
         这次任务没有可展示的结果。
       </div>
@@ -398,7 +447,12 @@ async function deleteJob() {
       >
         删除
       </el-button>
-      <el-button v-if="jobIsTerminal(job.status)" @click="retryJob">
+      <!-- AI 补全没有「再次运行」：同参数重放等于再烧一次预算，而它该被引导去
+           「再补这 N 个字段」（范围自己挑，成本看得见）——按钮在 `AgentRunPanel` 里 -->
+      <el-button
+        v-if="jobIsTerminal(job.status) && kind !== 'agent_loop'"
+        @click="retryJob"
+      >
         {{ job.status === "done" ? "再次运行" : "重试" }}
       </el-button>
       <el-button type="primary" @click="close">关闭</el-button>
@@ -421,7 +475,28 @@ async function deleteJob() {
   flex-wrap: wrap;
 }.td-head .grow {
   flex: 1 1 auto;
-}/* 任务号：等宽、可整体选中（报障时要复制它）；窄屏靠省略号让位 */.td-jid {
+}/* 身份行：调试那一行条件（通道 · 起跑 · 关键词 · 缓存 · 源地址） */.td-mat {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding: 7px 10px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  background: var(--el-fill-color-light);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 4px;
+}.td-mat .td-sep {
+  color: var(--el-border-color);
+}.td-mat .td-src {
+  max-width: 46ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}/* 步骤条（调试）：与工作台共用 `StepStrip`，圆点与芯片的口径必然一致 */.td-steps {
+  margin-top: 10px;
+}.td-jid {
   font-family: Consolas, Monaco, monospace;
   font-size: 12px;
   max-width: 160px;
@@ -443,6 +518,33 @@ async function deleteJob() {
   50% {
     opacity: 0.25;
   }
+}/* AI 生成的结论一句：停在什么是后端原话，值得比灰字重一档 */.td-concl {
+  margin: 10px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+  word-break: break-all;
+}.td-unrun {
+  margin: 4px 0 0;
+  font-size: 12px;
+}/* 每段规则表：与补全的逐字段表同款三列薄线 */.td-rule-table {
+  width: 100%;
+  margin-top: 10px;
+  border-collapse: collapse;
+  font-size: 12px;
+}.td-rule-table th,
+.td-rule-table td {
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  padding: 3px 6px;
+  text-align: left;
+  vertical-align: top;
+  word-break: break-all;
+}.td-rule-table th {
+  background: var(--el-fill-color-lighter, #fafafa);
+  font-weight: 500;
+}.td-rule-step {
+  white-space: nowrap;
+}.td-rule-src code {
+  font-family: Consolas, Monaco, monospace;
 }/* 结论统计是全局 `.chip` 胶囊（任务抽屉、执行方式、统计条筛选都用同一个） */.td-summary {
   display: flex;
   gap: var(--app-space-2);
@@ -552,10 +654,6 @@ async function deleteJob() {
   margin-bottom: 0;
   display: flex;
   flex-direction: column;
-}
-.task-detail-dialog .td-kind-click {
-  cursor: pointer;
-  user-select: none;
 }
 .task-detail-overlay .task-detail-dialog .el-dialog__header {
   flex: 0 0 auto;
