@@ -91,7 +91,10 @@ from core.tags import RULE_INCOMPLETE_TAG
 # 18：校验引擎新增 retry / keyword / root_kind 口径，旧结论不可复用。
 # 19：正文豁免口径收严（2026-10-19）：图片/音频源正文规则为空时 content_ok 从
 # true 改为 null（豁免不是验证）。旧结论把豁免记成「验证通过」，不可复用。
-CACHE_VERSION = 19
+# 20：搜索失败判定改为**只使用产生这次空结果的响应**，登录墙只接受本次响应里的
+# 正面证据；原来「另发一次搜索页请求 + 出现请登录」判 auth 的源会改成
+# unstable/no_result。判定口径变了，旧 auth 结论不可继续复用。
+CACHE_VERSION = 20
 
 
 def classify_transport_error(error: str) -> str:
@@ -293,6 +296,10 @@ _STAGE_DEPTH = {"search": DEPTH_SEARCH, "toc": DEPTH_TOC, "content": DEPTH_CONTE
 _STATE_HEALTH = {
     "ok": Health.OK,
     "login_wall": Health.AUTH,
+    #: 一次搜索响应不稳定（JS 跳转壳、非 200、或与已有成功证据矛盾）：
+    #: **不是登录墙，也不是源坏了**——不写 auth，稍后复验。判据在 Kotlin
+    #: `SearchAttempt.classifyEmpty`。
+    "unstable": Health.PENDING,
     #: 搜索页是反爬/验证页（验证码、Cloudflare 挑战）：**不是源的规则错**，也不是
     #: 「没出结果」——需人工过一次验证，本机引擎过不去。动作与 pending 不同
     #: （连 App 试），但它是**站点的临时门**而非源坏了，不下 DEAD 断言，落 PENDING

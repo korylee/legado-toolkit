@@ -63,6 +63,12 @@ JOBS_TTL_DAYS = 7
 #: 各写一份就会漂成「档位含 cancel_requested、窗口不含」。
 ACTIVE_JOB_STATUSES = ("pending", "running", "cancel_requested")
 
+#: 终态（不再占执行槽）的任务状态。**唯一一份**：清理/删除的 SQL、「done/failed/
+#: cancelled」三档、时间线的 done 判定都读它；以前五处各写一遍，加状态必漂。
+TERMINAL_JOB_STATUSES = ("done", "failed", "cancelled")
+#: 上面这组的 SQL 占位符，照 `ACTIVE_JOB_STATUSES` 的用法。
+_TERMINAL_MARKS = ",".join("?" * len(TERMINAL_JOB_STATUSES))
+
 #: 任务的**轻量行**：状态/进度 + 从结果里抽出来的几个标量。
 #:
 #: 为什么不把 ``result_json`` 取出来再在 Python 里解析：列表最多 200 行，而一次全量
@@ -621,7 +627,11 @@ class Store:
         from core.loader import _normalize_url
 
         row = self.conn.execute(
-            "SELECT raw_json, group_name, user_tags FROM sources WHERE source_url = ?",
+            # 同一 URL 在回收站里可以有多份历史版本；取「在用」的那一行。
+            # 少了 deleted_at='' 时 fetchone() 可能命中旧行，界面/详情就会显示旧规则，
+            # 用户误以为覆盖没生效（实测同 URL 同时有在用行 + 回收站行）。
+            "SELECT raw_json, group_name, user_tags FROM sources "
+            "WHERE source_url = ? AND deleted_at = '' ORDER BY id DESC LIMIT 1",
             (_normalize_url(url),)).fetchone()
         if not row:
             return None
@@ -869,7 +879,8 @@ class Store:
     def is_system_tags_locked(self, url: str) -> bool:
         from core.loader import _normalize_url
         row = self.conn.execute(
-            "SELECT system_tags_locked FROM sources WHERE source_url = ?",
+            "SELECT system_tags_locked FROM sources WHERE source_url = ? "
+            "AND deleted_at = '' ORDER BY id DESC LIMIT 1",
             (_normalize_url(url),)).fetchone()
         return bool(row and row["system_tags_locked"])
 
@@ -914,8 +925,9 @@ class Store:
         with self.conn:
             for i in range(0, len(keys), self._SQL_VAR_CHUNK):
                 chunk = keys[i:i + self._SQL_VAR_CHUNK]
-                cur = self.conn.execute("%s (%s)" % (sql, ",".join("?" * len(chunk))),
-                                        (*values, *chunk))
+                cur = self.conn.execute(
+                    "%s (%s) AND deleted_at = ''" % (sql, ",".join("?" * len(chunk))),
+                    (*values, *chunk))
                 n += cur.rowcount or 0
         return n
 
@@ -1307,7 +1319,8 @@ class Store:
         with self.conn:
             cur = self.conn.execute(
                 "DELETE FROM jobs WHERE pinned = 0 AND expires_at < ?"
-                " AND status IN ('done', 'failed', 'cancelled')", (now(),))
+                " AND status IN (%s)" % _TERMINAL_MARKS,
+                (now(), *TERMINAL_JOB_STATUSES))
         return cur.rowcount or 0
 
     def create_job(self, job_id: str, kind: str, total: int = 0, payload=None,
@@ -1332,7 +1345,7 @@ class Store:
         if status is not None:
             sets.append("status = ?")
             args.append(status)
-            if status in ("done", "failed", "cancelled"):
+            if status in TERMINAL_JOB_STATUSES:
                 terminal_expiry = time.strftime(
                     "%Y-%m-%d %H:%M:%S",
                     time.localtime(time.time() + JOBS_TTL_DAYS * 86400))
@@ -1421,8 +1434,8 @@ class Store:
         """删除一条已结束的任务，运行中的任务必须先取消。"""
         with self.conn:
             cur = self.conn.execute(
-                "DELETE FROM jobs WHERE id = ? AND status IN ('done', 'failed', 'cancelled')",
-                (job_id,),
+                "DELETE FROM jobs WHERE id = ? AND status IN (%s)" % _TERMINAL_MARKS,
+                (job_id, *TERMINAL_JOB_STATUSES),
             )
         return bool(cur.rowcount)
 

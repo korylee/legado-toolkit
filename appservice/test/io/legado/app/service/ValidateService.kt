@@ -454,9 +454,12 @@ object ValidateService {
         ShadowSourceVerification.budgetSec = timeoutSec
 
         return try {
-            val books = withTimeout(remaining()) {
-                WebBook.searchBookAwait(effective, effectiveKeyword)
+            // 搜索和它的响应必须来自**同一次请求**：判登录墙不能另发一次请求再解释
+            // 上一次为什么空。`SearchAttempt` 照抄 App 的搜索解析链，但保留 StrResponse。
+            val attempt = withTimeout(remaining()) {
+                SearchAttempt.search(effective, effectiveKeyword)
             }
+            val books = attempt.books
             val cost = System.currentTimeMillis() - startedAt
             when {
                 books.isNotEmpty() -> {
@@ -562,18 +565,11 @@ object ValidateService {
                     row
                 }
                 else -> {
-                    // 结果为空 → 先记下原因，JS 壳判定需要页面——searchBookAwait 不回页面，
-                    // 这里用「请求成功但空」+ 源特征（带 webView 标记）给一个保守归因：
-                    // 带 webView 标记的源剥掉后跑空，最可能是「页面要 JS 渲染」→ unknown 语义
+                    // 结果为空 → 只用**这一次**的响应分类；不再单独抓一次搜索页。
                     val searchTxt = source.searchUrl ?: ""
                     val exploreTxt = source.exploreUrl ?: ""
                     val likelyShell = searchTxt.contains("webView", true) || exploreTxt.contains("webView", true)
-                    // 登录墙 / 反爬墙归因（A3）：**不猜**——抓一次搜索页文本，按与本地
-                    // 回放同一套判据判「需登录」或「需人工过验证」。只在「源声明了登录
-                    // 方式或 cookieJar」时才去抓，免得给每条空结果源都多发一次请求。
-                    val wallHit = if (!likelyShell && mayHitWall(source)) {
-                        detectWall(effective, effectiveKeyword)
-                    } else WallHit("", "")
+                    val verdict = SearchAttempt.classifyEmpty(effective, attempt.response)
                     // **显式写 <String, Any?>**：靠推断的话，值全是 String/Int 时
                     // 会被推成公共父类型 `Comparable<*> & Serializable`，后面合并
                     // 复验结果（Any?）就编译不过——报错信息还指向 forEach 那一行
@@ -581,21 +577,21 @@ object ValidateService {
                         "url" to source.bookSourceUrl,
                         "name" to source.bookSourceName,
                         "state" to when {
-                            wallHit.login.isNotEmpty() -> "login_wall"
-                            wallHit.antiBot.isNotEmpty() -> "human_check"
+                            verdict.state == "login_wall" || verdict.state == "human_check" ||
+                                verdict.state == "unstable" -> verdict.state
                             likelyShell -> "empty_js_shell"
                             else -> "no_result"
                         },
                         "stage" to DEPTH_SEARCH,
                         "keyword_used" to effectiveKeyword,
                         "reason" to when {
-                            wallHit.login.isNotEmpty() -> "搜索为空，搜索页出现「${wallHit.login}」→ 需登录" +
+                            verdict.state == "login_wall" -> verdict.reason +
                                 (if (cookieInj.len > 0)
                                     "（已带上该域的 cookie ${cookieInj.len} 字符，可能是登录态已失效）"
                                 else "（本次没带该域的 cookie：先在它的浏览器 profile 里登录一次，"
                                     + "或用 --cookie 手工给一条）")
-                            wallHit.antiBot.isNotEmpty() ->
-                                "搜索为空，搜索页是反爬/验证页（出现「${wallHit.antiBot}」）→ 本机过不去，需人工过一次验证"
+                            verdict.state == "unstable" -> verdict.reason + "；稍后复验"
+                            verdict.state == "human_check" -> verdict.reason
                             likelyShell ->
                                 "剥掉 webView 选项后搜索为空；原源声明需要 webView（页面可能要 JS 渲染）→ 本机无法验证"
                             else -> "搜索成功但无结果（关键词：$effectiveKeyword）"
@@ -605,6 +601,10 @@ object ValidateService {
                         "retry_clamped" to retryClamped,
                         "cookie_len" to cookieInj.len,
                         "cookie_note" to cookieInj.note,
+                        "search_http_status" to attempt.response.code(),
+                        "search_body_len" to attempt.response.body.orEmpty().length,
+                        "search_final_url" to attempt.response.url,
+                        "wall_marker" to verdict.marker,
                     )
                     // (b) 浏览器桥复验：只对「疑似 JS 壳」的源做（其余源的"没结果"
                     // 是源自己的结论，渲染一次也变不出书来，白花时间）
@@ -677,45 +677,6 @@ object ValidateService {
         val (session, _) = BrowserSession.get()
         if (session == null) return SourceCookies.Injected(0, "browser_unavailable")
         return SourceCookies.injectFromProfile(session, tag, tag)
-    }
-
-    /**
-     * 源声明了登录方式或 cookieJar 吗（`loginUrl` / `loginUi` / `enabledCookieJar` 任一）。
-     *
-     * **这只是「要不要去查登录/反爬墙」的开关，不是判据**——判据是抓到的那页文本
-     * （[SourceCookies.loginMarkerOf] / [antiBotMarkerOf]）。用元数据当开关，是为了
-     * 不给每条空结果源都多发一次请求。
-     */
-    private fun mayHitWall(source: BookSource): Boolean =
-        !source.loginUrl.isNullOrBlank() || !source.loginUi.isNullOrBlank() ||
-            source.enabledCookieJar == true
-
-    /** 一次抓取、两个词表的结果：[login] / [antiBot] 各是命中的特征词（空串 = 没命中）。 */
-    private data class WallHit(val login: String, val antiBot: String)
-
-    /**
-     * 抓一次搜索页，看是不是登录墙或反爬墙（返回各自命中的特征词）。
-     *
-     * 只看**文本**、不渲染：两类墙的特征词都在静态 HTML 里就有。状态码也要 200——本地回放
-     * 那边 `is_login_wall` 就是这个门槛（403/503 直接按状态分类，不走词表）。
-     * 抓不到页面**不改变结论**（保持原来的 no_result / empty_js_shell），只打一行日志：
-     * 那不能吞成「不是墙」这种肯定断言（AGENTS #4）。
-     */
-    private suspend fun detectWall(source: BookSource, keyword: String): WallHit {
-        return try {
-            val ruleData = RuleData()
-            val analyzeUrl = AnalyzeUrl(
-                mUrl = source.searchUrl.orEmpty(), key = keyword, page = 1,
-                baseUrl = source.bookSourceUrl, source = source, ruleData = ruleData)
-            val res = analyzeUrl.getStrResponseAwait()
-            if (res.code() != 200) WallHit("", "")
-            else WallHit(SourceCookies.loginMarkerOf(res.body),
-                         SourceCookies.antiBotMarkerOf(res.body))
-        } catch (e: Throwable) {
-            System.err.println("[appservice] 登录/反爬墙检测失败（保持原结论）: " +
-                "${e::class.simpleName}: ${e.message?.take(120)}")
-            WallHit("", "")
-        }
     }
 
     /**

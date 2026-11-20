@@ -104,7 +104,7 @@ class HealthTests(unittest.TestCase):
     def test_states_that_speak_for_themselves(self) -> None:
         self.assertEqual(self._h(state="ok"), Health.OK)
         self.assertEqual(self._h(state="login_wall"), Health.AUTH)
-        for state in ("no_result", "timeout", "empty_js_shell", "invalid"):
+        for state in ("no_result", "timeout", "empty_js_shell", "invalid", "unstable"):
             self.assertEqual(self._h(state=state), Health.PENDING)
 
     def test_human_check_is_pending_not_dead_and_says_next_step(self) -> None:

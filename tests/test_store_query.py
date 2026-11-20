@@ -84,6 +84,19 @@ class HealthFilterTests(unittest.TestCase):
             rows = st.query(health="none")
         self.assertEqual([r["source_url"] for r in rows], ["https://never.com"])
 
+    def test_get_source_uses_the_live_row_not_a_recycled_one(self):
+        """同一 URL 同时有在用行和回收站历史行时，读取必须落在在用行。
+
+        删了再导入会合法地留下两行同 URL；`get_source` 若少了 `deleted_at=''`，
+        `fetchone()` 可能返回旧行，界面就显示旧规则，用户会误以为覆盖没生效。
+        """
+        with Store(self.db) as st:
+            st.upsert_sources([make_source("https://same.example", "旧规则")])
+            st.soft_delete(["https://same.example"], "测试")
+            st.upsert_sources([make_source("https://same.example", "新规则")])
+            self.assertEqual(st.get_source("https://same.example")["bookSourceName"],
+                             "新规则")
+
     def test_none_via_count_query_matches(self):
         """列表与计数必须同口径，否则分页会显示「共 1 条」却列出 0 行。"""
         with self._seed() as st:

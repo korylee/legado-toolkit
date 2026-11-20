@@ -3,7 +3,7 @@
 
 import unittest
 
-from core.urls import rule_url, split_url_options
+from core.urls import rule_url, split_url_options, toc_url_looks_like_chapter
 
 
 class SplitUrlOptionsTests(unittest.TestCase):
@@ -61,6 +61,14 @@ class RuleUrlTests(unittest.TestCase):
 
     def test_empty(self):
         self.assertEqual(rule_url(self.BASE, ""), "")
+
+    def test_toc_url_chapter_shape(self):
+        self.assertTrue(toc_url_looks_like_chapter(
+            "/97068-E9Q82/1.html", "https://www.xiaohongman.com/97068-E9Q82"))
+        self.assertFalse(toc_url_looks_like_chapter(
+            "/97068-E9Q82/toc", "https://www.xiaohongman.com/97068-E9Q82"))
+        self.assertFalse(toc_url_looks_like_chapter(
+            "/97068-E9Q82", "https://www.xiaohongman.com/97068-E9Q82"))
 
 
 if __name__ == "__main__":

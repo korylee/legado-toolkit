@@ -4,7 +4,7 @@
 import json
 import re
 from typing import Any, Dict, Tuple
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 #: Legado 的 URL 选项分隔：``url,{json}``。逗号两侧允许空白（实测源里见过）。
 #: 与 ``AnalyzeUrl.paramPattern`` 同语义（钉在 tests/test_checker_judge.py 的 UrlOptionTests）。
@@ -33,6 +33,61 @@ def split_url_options(rule: str) -> Tuple[str, Dict[str, Any]]:
     return url, opt if isinstance(opt, dict) else {}
 
 
+def split_url_options_raw(text: str) -> Tuple[str, "str | None"]:
+    """``(裸地址, 选项原文或 None)``——把「有没有选项」与「选项是什么」分开问。
+
+    为什么不能只用 `split_url_options`：那个函数在**没有选项**和**选项解不出来**两种
+    情况下都返回 `{}`，而这两种对「改写一条 URL 规则」是相反的结论——前者可以直接接
+    一段新选项，后者（已经有一段解不出来的）再接下去，上游只取**第一个** `,{` 之后的
+    内容（`AnalyzeUrl.paramPattern`），我们加的会被静默丢掉。
+    """
+    text = str(text or "")
+    m = _URL_OPTION_RE.search(text)
+    return (text, None) if not m else (text[:m.start()], text[m.end():])
+
+
+def has_option(text: str, name: str) -> bool:
+    """这条地址的选项里**解析得出** `name` 吗（不看子串）。
+
+    `"webView" in url` 对双选项、`##` 被吞、选项落在 URL 中间三种失效全判通过
+    （`backend/jobs/debug_materials._has_webview_option` 的注释里记着实测）。
+    解析不出选项时返回 False——那属于 :func:`ensure_option` 的 ``bad``，不能当「有」。
+    """
+    _bare, opts = split_url_options(str(text or ""))
+    return bool(opts.get(name))
+
+
+def ensure_option(text: str, name: str, value: Any = True) -> Tuple[str, str, str]:
+    """给一条地址保证带 `name: value` → ``(改后, state, reason)``。reason 非空 = 没改。
+
+    state：``already``（已有同值）/ ``appended``（原来没有选项，尾部接一段）/
+    ``merged``（已有一段可解析的选项，并进去）/ ``bad``（选项解不出，不能瞎接）。
+
+    为什么不能只查子串再拼：上游只取**第一个** `,{` 之后的内容，拼成两段会让前一段被
+    静默吃掉；而「解不出」与「没有选项」是相反的处理（前者不许动，后者可以接）——
+    这正是 :func:`split_url_options_raw` 存在的理由。
+    """
+    raw = str(text or "")
+    if not raw.strip():
+        return "", "", "地址为空"
+    bare, tail = split_url_options_raw(raw)
+    if tail is None:
+        payload = json.dumps({name: value}, ensure_ascii=False, separators=(",", ":"))
+        return raw + "," + payload, "appended", ""
+    try:
+        opts = json.loads(tail)
+    except ValueError:
+        return "", "", "已经带了一段选项，但它不是能解析的 JSON"
+    if not isinstance(opts, dict):
+        return "", "", "带的那段选项不是对象"
+    if opts.get(name) == value or (value is True and opts.get(name)):
+        return raw, "already", ""
+    merged = dict(opts)
+    merged[name] = value
+    payload = json.dumps(merged, ensure_ascii=False, separators=(",", ":"))
+    return bare + "," + payload, "merged", ""
+
+
 def abs_url(base_url: str, href: str) -> str:
     href = (href or "").strip()
     if not href:
@@ -42,6 +97,27 @@ def abs_url(base_url: str, href: str) -> str:
     if href.startswith(("http://", "https://")):
         return href
     return urljoin(base_url or "", href)
+
+
+def toc_url_looks_like_chapter(toc_value: str, book_url: str) -> bool:
+    """目录页规则取到的是不是「本书某章节」的地址。
+
+    详情页本身是目录页时，`ruleBookInfo.tocUrl` 应留空；AI 常把第一条章节链接
+    （如 ``/97068-E9Q82/1.html``）当目录页。这里只回答形状，不猜站点：
+    同一本书路径下、最后一段像章节文件（``1.html`` / ``12.php``）就当章节链接。
+    """
+    toc, _ = split_url_options(str(toc_value or ""))
+    book, _ = split_url_options(str(book_url or ""))
+    if not toc.strip() or not book.strip():
+        return False
+    toc_abs = abs_url(book_url, toc)
+    book_abs = abs_url(book_url, book)
+    toc_path = urlparse(toc_abs).path.rstrip("/")
+    book_path = urlparse(book_abs).path.rstrip("/")
+    if not book_path or not toc_path.startswith(book_path + "/"):
+        return False
+    tail = toc_path[len(book_path) + 1:]
+    return bool(re.match(r"^\d+\.(?:html?|php|shtml)$", tail, re.I))
 
 
 def rule_url(base_url: str, raw_value: str) -> str:
