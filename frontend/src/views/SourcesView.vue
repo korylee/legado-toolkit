@@ -23,6 +23,7 @@ import {
   Operation,
   Close,
   WarningFilled,
+  Setting,
 } from "@element-plus/icons-vue";
 import {
   listSources,
@@ -73,6 +74,7 @@ import GroupManagerDrawer from "../components/GroupManagerDrawer.vue";
 import JobsDrawer from "../components/JobsDrawer.vue";
 import TaskDetailDialog from "../components/TaskDetailDialog.vue";
 import CheckJvmForm from "../components/CheckJvmForm.vue";
+import SettingsDrawer from "../components/SettingsDrawer.vue";
 
 const workspace = inject(SOURCE_WORKSPACE_KEY);
 watch(() => workspace?.state.savedAt, (next, previous) => {
@@ -100,6 +102,7 @@ const toolsOpen = ref(false);
 const batchTags = ref([]);
 const tags = ref([]);
 const tagManagerVisible = ref(false);
+const settingsVisible = ref(false);
 const checking = ref(false);
 let stopCheck = null;
 
@@ -1040,6 +1043,9 @@ onUnmounted(() => {
         <el-button size="small" :icon="MagicStick" @click="tidyVisible = true"
           >整理源</el-button
         >
+        <el-button size="small" :icon="Setting" @click="settingsVisible = true"
+          >设置</el-button
+        >
       </div>
     </div>
 
@@ -1151,6 +1157,16 @@ onUnmounted(() => {
           "
         >
           整理源
+        </el-button>
+        <el-button
+          size="small"
+          :icon="Setting"
+          @click="
+            toolsOpen = false;
+            settingsVisible = true;
+          "
+        >
+          设置
         </el-button>
       </div>
     </div>
@@ -1606,6 +1622,7 @@ onUnmounted(() => {
     <ImportDialog v-model="importVisible" @imported="load" />
     <!-- 任务明细弹窗：在跑时是进度条，结束后是结果。列表页的在跑条、结果条、
          批量校验提交后都走这一个，不再各弹一个只报进度的框 -->
+    <SettingsDrawer v-model="settingsVisible" />
     <TaskDetailDialog ref="taskDetailRef" @changed="jobsRef?.refresh()" />
     <JobsDrawer ref="jobsRef" v-model="jobsVisible" />
 

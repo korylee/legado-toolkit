@@ -54,17 +54,6 @@ body {
 /* min-height:0 让 flex 子项能收缩并内部滚动；少了它最外层会冒出滚动条 */
 .app-shell { height: 100%; display: flex; flex-direction: column; }
 
-.app-header {
-  flex: 0 0 52px;
-  display: flex; align-items: center; gap: 14px;
-  padding: 0 var(--app-space-4);
-  background: var(--app-surface);
-  border-bottom: 1px solid var(--app-border-light);
-  z-index: 10;
-}
-.app-header .title { font-size: 16px; font-weight: 600; white-space: nowrap; }
-.app-header .spacer { flex: 1 1 auto; }
-
 .app-body { flex: 1 1 auto; min-height: 0; display: flex; }
 
 .app-main {
@@ -148,8 +137,6 @@ body {
 
 /* ================= 移动端（<=900px） ================= */
 @media (max-width: 900px) {
-  .app-header { padding: 0 12px; gap: 8px; flex-basis: 48px; flex-grow: 0; }
-  .app-header .title { font-size: 15px; }
   .page { padding: 10px; }
   .page-flex { gap: 10px; }
 
