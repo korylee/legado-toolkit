@@ -159,10 +159,12 @@ HOME_ENTRY_REASON = (
     "解析出的条目都指向站点首页——容器选到了导航栏/页脚，不是书/章节列表；"
     "换成包住每条结果的那层"
 )
-#: 上游目录段的兜底记号（`⇒目录N未获取到url,使用baseUrl替代`）——它出现就说明
-#: `chapterUrl` 一条都没取到。**这不是错误行**，所以不会被 `is_error_line` 抓到：
-#: 上游照常往下走、章节照样建出来，只是每条 url 都指向目录页本身。
+#: 上游目录段的兜底记号（`⇒目录N未获取到url,使用baseUrl替代`）——它出现说明
+#: **有**章节条目没取到 url，不等于全部没取到。**这不是错误行**，上游照常往下走、
+#: 章节照样建出来，只是那一条 url 指向目录页本身。
 _CHAPTER_URL_FALLBACK_RE = re.compile(r"^⇒(?:目录|一级目录)\d+未获取到url")
+#: 目录总数（与兜底行一起判「全丢」还是「个别丢」）
+_CHAPTER_TOTAL_RE = re.compile(r"^◇目录总数[:：](\d+)")
 
 
 def content_output(values: List[str]) -> str:
@@ -955,16 +957,47 @@ def build_steps(
                     j.verdict, j.reason, j.shape, notes + [RENDER_FAIL_TODO], j.evidence
                 )
         elif any(_CHAPTER_URL_FALLBACK_RE.match(v) for v in values):
-            # **章节链接兜底不许判 pass**：`chapterUrl` 取不到时上游拿目录页地址顶上
-            # （`BookChapterList`），条目照样建出来、段照样报「解析完成」——真去读就是
-            # 拿目录页当正文。这是**规则错误**（chapterUrl 没选中任何链接），判 fail。
-            j = Q.Judgement(
-                Q.VERDICT_FAIL,
-                CHAPTER_URL_FALLBACK_REASON,
-                Q.SHAPE_TEXT,
-                notes,
-                evidence,
-            )
+            # `chapterUrl` 取不到时上游拿目录页地址顶上。**个别条目**兜底是警告，
+            # **全部条目**兜底才是规则错误：前者目录已经拿到了，整段判 fail 会
+            # 把「第 310 条是分卷标题」误报成「整章目录坏了」。
+            fallback_lines = [v for v in values if _CHAPTER_URL_FALLBACK_RE.match(v)]
+            total = 0
+            for note in notes:
+                m = _CHAPTER_TOTAL_RE.match(note)
+                if m:
+                    total = Q.safe_int(m.group(1), 0)
+            chapters = []
+            if isinstance(seg_structured, dict):
+                chapters = seg_structured.get("chapters") or []
+            real_urls = [str(row.get("chapter_url") or "").strip()
+                         for row in chapters if isinstance(row, dict)]
+            base = str(url or "").rstrip("/")
+            base_path = base.split("://", 1)[-1].split("/", 1)[-1]
+            base_path = "/" + base_path if base_path else "/"
+            real_urls = [u for u in real_urls
+                         if u and u.rstrip("/") != base
+                         and u.rstrip("/") != base_path.rstrip("/")]
+            if total:
+                # 全量目录数优先：结构化 chapters 只留前 20 条样本，不能拿样本判全丢。
+                all_missing = len(fallback_lines) >= total
+            elif chapters:
+                all_missing = not real_urls
+            else:
+                all_missing = True
+            if all_missing:
+                j = Q.Judgement(
+                    Q.VERDICT_FAIL,
+                    CHAPTER_URL_FALLBACK_REASON,
+                    Q.SHAPE_TEXT,
+                    notes,
+                    evidence,
+                )
+            else:
+                warning = ("部分章节链接未取到（%d 条），已用目录页地址兜底；"
+                           "检查 chapterUrl" % len(fallback_lines))
+                j = Q.Judgement(
+                    Q.VERDICT_PASS, "", Q.SHAPE_TEXT, notes + [warning], evidence
+                )
         elif any(_EMPTY_CONTENT_RE.match(v) for v in values):
             # **空 content 规则的短路不许判 pass**：App 会直接拿章节链接当正文
             # （上游 WebBook.getContentAwait），事件里照样有「︽正文页解析完成」——
@@ -999,8 +1032,9 @@ def build_steps(
             j = Q.Judgement(
                 Q.VERDICT_UNKNOWN, "该段没有解析完成信号", Q.SHAPE_TEXT, notes, evidence
             )
-        # 卡片上那行小字：优先失败原因，其次 ◇ 统计（比「20 条事件」有信息量）
-        detail = j.reason or ("；".join(notes) if notes else "%d 条事件" % len(values))
+        # 卡片上那行小字：优先失败原因，其次 j.notes（含分支追加的警告），最后才是
+        # 条数；用局部 notes 会漏掉「部分章节链接兜底」这类警告。
+        detail = j.reason or ("；".join(j.notes) if j.notes else "%d 条事件" % len(values))
         #: 只有**引擎错误行**命中白名单才算可修——其它 fail 分支（章节链接兜底、
         #: 整页 HTML…）是规则病，栈不存在，AI 也没有可读的东西
         fixable = bool(error) and is_fixable_error(error)
