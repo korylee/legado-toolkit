@@ -3,22 +3,31 @@
 
 import unittest
 
-from core.urls import rule_url, split_url_options, toc_url_looks_like_chapter
+from core.urls import (
+    RuleCarrier,
+    parse_rule_options,
+    rule_url,
+    toc_url_looks_like_chapter,
+    with_options,
+)
 
 
 class SplitUrlOptionsTests(unittest.TestCase):
     def test_splits_url_and_options(self):
-        url, opt = split_url_options('/x/1.html,{"webView":true}')
+        carrier = RuleCarrier.parse('/x/1.html,{"webView":true}', strict=False)
+        url, opt = carrier.selector, carrier.options
         self.assertEqual(url, "/x/1.html")
         self.assertEqual(opt, {"webView": True})
 
     def test_no_options(self):
-        self.assertEqual(split_url_options("/x/1.html"), ("/x/1.html", {}))
+        carrier = RuleCarrier.parse("/x/1.html", strict=False)
+        self.assertEqual((carrier.selector, carrier.options), ("/x/1.html", {}))
 
     def test_unparsable_json_still_cuts_the_url(self):
         """对齐 App：先按 paramPattern 切出 urlNoOption，之后才解析选项——
         解析失败只是不应用选项，URL 已经被切了。"""
-        url, opt = split_url_options("/x/1.html,{not json}")
+        carrier = RuleCarrier.parse("/x/1.html,{not json}", strict=False)
+        url, opt = carrier.selector, carrier.options
         self.assertEqual(url, "/x/1.html")
         self.assertEqual(opt, {})
 
@@ -69,6 +78,29 @@ class RuleUrlTests(unittest.TestCase):
             "/97068-E9Q82/toc", "https://www.xiaohongman.com/97068-E9Q82"))
         self.assertFalse(toc_url_looks_like_chapter(
             "/97068-E9Q82", "https://www.xiaohongman.com/97068-E9Q82"))
+
+
+class RuleCarrierTests(unittest.TestCase):
+    """载体接口：`RuleCarrier.parse` / `with_options` 是唯一进出。"""
+
+    def test_parse_keeps_selector_and_canonicalizes_options(self):
+        carrier = parse_rule_options('href##$##, {\n "webView": true , "headers": {"Referer": "x"}}')
+        self.assertEqual(carrier.selector, "href##$##")
+        self.assertEqual(carrier.options, {"webView": True, "headers": {"Referer": "x"}})
+        self.assertEqual(carrier.render(),
+                         'href##$##,{"webView":true,"headers":{"Referer":"x"}}')
+        self.assertEqual(parse_rule_options(with_options("a@href", {"webView": True})).options,
+                         {"webView": True})
+
+    def test_single_quoted_options_are_accepted_like_app(self):
+        # App 的 GSON 宽松分支能读单引号（只打「格式不规范」日志），我们必须同样读出来。
+        carrier = parse_rule_options("a@href##$##,{'webView': true}")
+        self.assertEqual(carrier.options, {"webView": True})
+
+    def test_set_keeps_existing_options(self):
+        carrier = parse_rule_options('a@href##$##,{"method":"POST"}')
+        self.assertEqual(carrier.set("webView", True).render(),
+                         'a@href##$##,{"method":"POST","webView":true}')
 
 
 if __name__ == "__main__":

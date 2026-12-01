@@ -82,6 +82,15 @@ class LandingTests(unittest.TestCase):
             out = DM.apply_webview(source, step)
             self.assertIsNone(out["source"])
 
+    def test_already_configured_reports_already_without_changes(self):
+        source = _src()
+        source["searchUrl"] = 'https://x.com/s?q={{key}},{"webView":true}'
+        out = DM.verify_webview(source, "search")
+        self.assertEqual(out.status, "already")
+        self.assertFalse(out.changed)
+        self.assertEqual(out.before, "")
+        self.assertEqual(out.source["searchUrl"], source["searchUrl"])
+
     def test_multi_line_template_is_patched_line_by_line(self):
         """真实库里 2165 条 exploreUrl 有 1792 条是多行——逐行落，空行不动。"""
         out = DM.apply_webview({"exploreUrl": "https://a.com/1\n\nhttps://a.com/2"}, "explore")
@@ -103,21 +112,22 @@ class VerifyTests(unittest.TestCase):
                                    {"chapter_url": 'https://x.com/1.html,{"webView":true}'}]}}]}
 
         out = DM.verify_webview(_src(), "content", toc_url="https://x.com/toc", runner=fake)
-        self.assertTrue(out["ok"])
-        self.assertTrue(out["produced"])
-        self.assertEqual(out["scope"], "produced-by-toc")
+        self.assertEqual(out.status, "applied")
+        self.assertTrue(out.changed)
+        self.assertTrue(out.produced)
+        self.assertEqual(out.scope, "produced-by-toc")
         # 跑的是**目录步**（chapterUrl 在那里求值）；验的是改后的源
         self.assertEqual(seen["chapterUrl"], 'tag.a@href##$##,{"webView":true}')
         self.assertIn("x.com/toc", seen["key"])
 
     def test_a_swallowed_option_does_not_pass(self):
         """三条失效路径都要判失败：没进产出、**双选项**（解析不出）、这一步变坏。"""
-        for chapters, verdict, why_want in (
-            (["https://x.com/1.html"], "pass", "解析不出 webView"),
+        for chapters, verdict, want_status, why_want in (
+            (["https://x.com/1.html"], "pass", "rejected", "解析不出 webView"),
             # 双选项：上游只取第一个 `,{` 之后的内容 → 整段 JSON 解不出 → webView 丢了
             (['https://x.com/1.html,{"method":"POST"},{"webView":true}'], "pass",
-             "解析不出 webView"),
-            (['https://x.com/1.html,{"webView":true}'], "fail", "内容为空"),
+             "rejected", "解析不出 webView"),
+            (['https://x.com/1.html,{"webView":true}'], "fail", "unverified", "内容为空"),
         ):
             def fake(_s, **_kw):
                 return {"steps": [{"name": "toc", "verdict": verdict, "url": "https://x.com/toc",
@@ -126,9 +136,9 @@ class VerifyTests(unittest.TestCase):
                                                                for c in chapters]}}]}
 
             out = DM.verify_webview(_src(), "content", toc_url="https://x.com/toc", runner=fake)
-            self.assertFalse(out["ok"], chapters)
-            self.assertIsNone(out["source"])
-            self.assertIn(why_want, out["reason"])
+            self.assertEqual(out.status, want_status, chapters)
+            self.assertIsNone(out.source)
+            self.assertIn(why_want, out.reason)
 
     def test_a_run_that_could_not_finish_is_retried_and_never_blamed_on_the_option(self):
         """「验不成」与「验不通过」要分开：站点一次超时不许写成「选项被吞掉」。"""
@@ -144,25 +154,85 @@ class VerifyTests(unittest.TestCase):
                                    {"chapter_url": 'https://x.com/1.html,{"webView":true}'}]}}]}
 
         out = DM.verify_webview(_src(), "content", toc_url="https://x.com/toc", runner=flaky)
-        self.assertTrue(out["ok"], out["reason"])
+        self.assertEqual(out.status, "applied", out.reason)
         self.assertEqual(len(calls), 2, "验不成要再来一次，不是直接判否决")
 
         out2 = DM.verify_webview(
             _src(), "content", toc_url="https://x.com/toc",
             runner=lambda _s, **_k: {"steps": [{"name": "toc", "verdict": "fail",
                                                 "detail": "timeout"}]})
-        self.assertFalse(out2["ok"])
-        self.assertIn("没跑成，验不了", out2["reason"])
-        self.assertNotIn("解析不出", out2["reason"])
+        self.assertEqual(out2.status, "unverified")
+        self.assertIn("没跑成，验不了", out2.reason)
+        self.assertNotIn("解析不出", out2.reason)
 
     def test_next_content_is_refused_while_the_engine_hides_that_address(self):
         """引擎不产出下一页地址 → 复核无从下手 → **先不落**（没闸的改动不进源）。"""
         source = _src()
         source["ruleContent"] = {"nextContentUrl": "class.next@href"}
         out = DM.verify_webview(source, "nextContent", keyword="我")
-        self.assertFalse(out["ok"])
-        self.assertIsNone(out["source"])
-        self.assertIn("不产出这一步的地址", out["reason"])
+        self.assertEqual(out.status, "rejected")
+        self.assertIsNone(out.source)
+        self.assertIn("不产出这一步的地址", out.reason)
+
+
+class CharsetRepairTests(unittest.TestCase):
+    """搜索页编码壳：只给 searchUrl 加 charset，不在测试里绑定任何站点。"""
+
+    def test_apply_charset_adds_the_option(self):
+        out = DM.apply_charset({"searchUrl": "https://example.com/s?q={{key}}"}, "search")
+        self.assertEqual(out["source"]["searchUrl"],
+                         'https://example.com/s?q={{key}},{"charset":"UTF-8"}')
+
+    def test_repair_uses_search_product_as_acceptance(self):
+        result = {
+            "steps": [{"name": "search", "page_id": "p"}],
+            "pages": [{"id": "p", "url": "https://example.com/s?q=中文",
+                       "page_layer": {"navigation": {
+                           "kind": "script_location",
+                           "target": "https://example.com/s?q=%E4%B8%AD%E6%96%87",
+                           "needs_url_encoding": True}}}],
+        }
+
+        def fake(_source, **_kw):
+            return {"steps": [{"name": "search", "verdict": "pass",
+                               "structured": {"items": [{"name": "x",
+                                                         "book_url": "https://example.com/b/1"}]}}]}
+
+        out = DM.repair_search_encoding(
+            {"bookSourceUrl": "https://example.com", "searchUrl": "https://example.com/s?q={{key}}"},
+            result, keyword="中文", runner=fake)
+        self.assertEqual(out.status, "applied")
+        self.assertIn('"charset":"UTF-8"', out.source["searchUrl"])
+
+
+class VerifyKeyTests(unittest.TestCase):
+    """复核 key 构造：搜索/发现步用关键词/发现页 URL；页面步（toc）用地址 + 保存后选项。"""
+
+    def test_search_steps_use_keyword_or_explore_url(self):
+        step, key, why = DM.webview_verify_key(
+            "bookUrl", _src(), keyword="KW", toc_url="https://x.com/toc")
+        self.assertEqual((step, key, why), ("search", "KW", ""))
+        step, key, why = DM.webview_verify_key(
+            "explore", {"exploreUrl": "https://x.com/top"}, keyword="KW")
+        # 发现步的 key 带 EXPLORE_PREFIX（发现::），不是裸地址
+        self.assertEqual((step, key, why), ("explore", "发现::https://x.com/top", ""))
+
+    def test_page_step_uses_url_and_saved_options(self):
+        src = _src()
+        src["ruleBookInfo"]["tocUrl"] = 'class.t@href##$##,{"webView":true}'
+        step, key, why = DM.webview_verify_key(
+            "toc", src, keyword="KW", toc_url="https://x.com/toc")
+        self.assertEqual(step, "toc")
+        self.assertIn("x.com/toc", key)
+        self.assertIn("webView", key)
+        self.assertEqual(why, "")
+
+    def test_missing_inputs_return_reason_not_exception(self):
+        _step, key, why = DM.webview_verify_key("toc", _src(), keyword="", toc_url="")
+        self.assertTrue(why)
+        self.assertEqual(key, "")
+        _step2, _key2, why2 = DM.webview_verify_key("search", _src(), keyword="")
+        self.assertTrue(why2)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 
 import collections
 import gzip
+import json
 import hashlib
 import threading
 import time
@@ -117,6 +118,22 @@ def parse_source_header(raw: str) -> tuple:
         if key and value:
             headers[key] = value
     return headers, ""
+
+
+def merge_header_text(raw: Any, extra: Dict[str, str]) -> Tuple[str, str]:
+    """把所需请求头并进源 header 文本；返回 (合并后的 JSON, 不可合并原因)。
+
+    **解析只有这一份**（本模块 parse_source_header）：JSON/换行/BOM/JS 的边界都在这。
+    源 header 是 @js:/<js> 或解析失败时返回原因，调用方不得覆盖脚本。
+    """
+    if isinstance(raw, dict):
+        base = {str(k): str(v) for k, v in raw.items() if v is not None}
+    else:
+        base, why = parse_source_header(raw if isinstance(raw, str) else str(raw or ""))
+        if why:
+            return "", why
+    merged = {**base, **{str(k): str(v) for k, v in (extra or {}).items()}}
+    return json.dumps(merged, ensure_ascii=False), ""
 
 
 # ------------------------------------------------------------------ 页面缓存

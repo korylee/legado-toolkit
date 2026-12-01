@@ -37,15 +37,13 @@
    记的是「这一轮实际跑没跑搜索」。
 7. **系统标签枚举只在后端定义**（`core/tags.py`、`core/models.py`），
    前端经 `GET /api/sources/tags/meta` 获取，不得再硬编码一份。
-   两边各存一份必然漂移——历史上书源类型就曾把 3 当成视频、还编出过
-   Legado 不存在的 4。调 `splitSystemUser()` **之前必须先 `await ensureTagMeta()`**：
+   两边各存一份必然漂移。调 `splitSystemUser()` **之前必须先 `await ensureTagMeta()`**：
    拆分结果是存下来的快照，枚举没到位就拆会把系统标签存成用户标签且不再纠正。
    （**改词表**比改这份下发更麻烦：存量 `group_name` 里存的是当时的词，见 #17。）
 8. **校验参数的默认值与取值范围只在 `core/settings_store.py` 定义**
    （`DEFAULTS` / `LIMITS` / `PROBE_DEPTHS`）。前端经 `GET /api/settings` 拿值、
-   拿 `limits` 渲染上下界，不得再硬编码一份。历史上并发数曾在 `ops.py`(20)、
-   CLI(50)、`AsyncChecker`(50) 三处各写一遍（后两处已随本地校验链退场），结果是界面上改不动、也没人知道该信哪个——
-   这种漂移靠「对齐数字」修不掉，只能靠**把数字从调用点删掉**。
+   拿 `limits` 渲染上下界，不得再硬编码一份。这种漂移靠「对齐数字」修不掉，
+   只能靠**把数字从调用点删掉**。
 9. **`sources.source_url` 唯一性只在「在用」行（`idx_sources_live_url ... WHERE deleted_at=''`），不加回 `UNIQUE`。**
    全表唯一会让「删旧+导新」撞回收站那行被判冲突（更新/清空/重来三条路全堵死）。
    在用每 URL 至多一行必须保住：App 用 `@Insert(REPLACE)`、键 `bookSourceUrl`，两条同 URL

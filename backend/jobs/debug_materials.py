@@ -11,14 +11,48 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 from fastapi import HTTPException
 
 from core.debug_result import page_map, page_of, step_of
 from core.material import MATERIAL_RENDERED_DOM
+
+
+class RenderOutcome(NamedTuple):
+    """「按步渲染」的结果契约：状态、材料、原因、耗时。
+
+    ``status``：
+      - ``upgraded``  渲染成功，``material`` 可用；
+      - ``already``   这一页本来就是渲染后的材料，不重跑；
+      - ``not_needed``判据说这页不需要渲染；
+      - ``skipped``   渲染不了（没地址 / 引擎失败 / 没成），``reason`` 必带。
+    """
+
+    status: str
+    material: Optional[Dict[str, Any]] = None
+    reason: str = ""
+    cost_sec: float = 0.0
+
+
+class WebViewOutcome(NamedTuple):
+    """webView 落源/复核的唯一结果契约：每条返回路径都有全部字段。"""
+
+    status: str          # applied | already | rejected | skipped | unverified
+    changed: bool
+    path: str = ""
+    before: str = ""
+    after: str = ""
+    shape: str = ""
+    source: Optional[Dict[str, Any]] = None
+    reason: str = ""
+    verdict: str = ""
+    scope: str = ""
+    produced: bool = False
+    result: Optional[Dict[str, Any]] = None
 
 
 def job_source(job: Any) -> Dict[str, Any]:
@@ -220,6 +254,49 @@ def _upgraded_from(got: Any, step: str, url: str, cost: float) -> Tuple[Optional
     }, ""
 
 
+
+
+def render_step(job: Any, job_id: str, stage: str, *,
+                timeout: int = BROWSER_STEP_TIMEOUT, cookie: str = "", proxy: str = "",
+                engine_dir: Any = None, run_dir: Any = None) -> RenderOutcome:
+    """对**某一步**做一次渲染升级——AI 补全读材料时用（界面动作走调试链）。
+
+    判据只有 `core.page_layer.material_verdict`（本函数不再做第二套判断）。
+    成功返回 ``material``（形状同 `debug_step_material`）；失败 ``reason`` 必带原因
+    （AGENTS #4）。**不修改任何规则**——渲染是观测。
+    """
+    from core.jvm_debug import material_kind
+    from core.page_layer import VERDICT_NEEDS_RENDER, material_verdict
+
+    _step_row, page, _result = _step_page(job, job_id, stage)
+    if not page:
+        return RenderOutcome("skipped", reason="这一步没有页面材料，渲染不了")
+    kind = material_kind(page)
+    if kind == MATERIAL_RENDERED_DOM:
+        return RenderOutcome("already", reason="这一页已经是渲染后的材料")
+    if material_verdict((page or {}).get("page_layer"), kind) != VERDICT_NEEDS_RENDER:
+        return RenderOutcome("not_needed", reason="这一页不需要渲染")
+
+    up = upgraded_material(job, job_id, stage, timeout=timeout, cookie=cookie,
+                           proxy=proxy, run_dir=engine_dir)
+    if not up or up.get("skipped"):
+        why = str((up or {}).get("skipped") or "渲染没有返回材料")
+        if run_dir is not None:
+            from backend.jobs import run_events
+
+            run_events.append_state(run_dir, "material", "skipped", stage=stage,
+                                    reason=why[:200])
+        return RenderOutcome("skipped", reason=why,
+                             cost_sec=float((up or {}).get("cost_sec") or 0))
+    if run_dir is not None:
+        from backend.jobs import run_events
+
+        run_events.append_state(run_dir, "material", "rendered", stage=stage,
+                                cost_sec=up.get("cost_sec"), material_kind=up.get("kind"),
+                                settled=up.get("settled"))
+    return RenderOutcome("upgraded", material=up, cost_sec=float(up.get("cost_sec") or 0))
+
+
 def engine_proxy(payload_proxy: Any = "", source: Any = None) -> str:
     """跑引擎用哪个代理。
 
@@ -227,9 +304,6 @@ def engine_proxy(payload_proxy: Any = "", source: Any = None) -> str:
     「需翻墙」**且**代理端口可连时才走代理。没有源信息时退回全局设置——
     手动调试那条路（连 App / 调试面板）没有群组可读，只能听全局。
 
-    为什么要这层兜底：站点被 DNS 污染时必须走本机代理，而**任务行里存的是提交那一刻的值**——
-    旧任务行存的是空串，照着它跑就一直直连、一直失败（实测 2026-10-29：同一个调试任务，
-    调试链走代理通了，AI 那条链的渲染升级与复核却双双超时，因为那两处压根没传代理）。
     """
     from core.proxy_policy import proxy_for_source
 
@@ -260,10 +334,10 @@ _VERIFY_TARGET = {
 }
 
 
-def webview_verify_key(step: str, *, keyword: str = "", toc_url: str = "",
-                       explore_url: str = "") -> Tuple[str, str, str]:
+def webview_verify_key(step: str, source: Dict[str, Any], *, keyword: str = "",
+                       toc_url: str = "", explore_url: str = "") -> Tuple[str, str, str]:
     """复核那一次要跑的 ``(引擎 step, key, 原因)``。原因非空 = 跑不了。"""
-    from core.debug_keys import build_key
+    from core import request_context
 
     target = _VERIFY_TARGET.get(step)
     if not target or not target[0]:
@@ -271,16 +345,23 @@ def webview_verify_key(step: str, *, keyword: str = "", toc_url: str = "",
                         if step == "nextContent" else "没有这一步的复核口径")
     run_step = target[0]
     try:
-        if run_step == "toc":
-            # 目录页地址：`tocUrl` 的产出；为空时 `build_key` 按 App 的方式回落到关键词
-            key = build_key("toc", str(toc_url or ""), keyword=keyword)
-        elif run_step == "explore":
-            key = build_key("explore", "", explore_url=explore_url)
-        else:
-            key = build_key("search", "", keyword=keyword)
+        if run_step in ("search", "explore"):
+            # 搜索/发现步的调试 key 是「关键词 / 发现页 URL」，不是页面地址，没有
+            # webView 选项可挂；保存后条件就是同一个 build_key 输入，不走渲染包装。
+            from core.debug_keys import build_key
+
+            if run_step == "explore" and not explore_url:
+                explore_url = str((source or {}).get("exploreUrl") or "")
+            return run_step, build_key(run_step, "", explore_url=explore_url,
+                                       keyword=keyword), ""
+        # toc（以及将来的 content/chapter 步）：这是页面地址，按「保存后条件」构造
+        # （源里已带 webView 时用渲染形态，保证验收条件 == 保存条件）。
+        ctx = request_context.effective_request(
+            run_step, source, url=str(toc_url or ""), base_url=str(toc_url or ""),
+            keyword=keyword, explore_url=explore_url)
+        return run_step, ctx.key, ctx.error
     except ValueError as exc:
         return "", "", str(exc)
-    return run_step, key, ""
 
 
 def _produced_addresses(step: str, row: Dict[str, Any]) -> List[str]:
@@ -297,11 +378,12 @@ def _has_webview_option(url: str) -> bool:
 
     不看子串：`"webView" in url` 对三种失效全判通过——双选项（上游只取第一个 `,{`，
     我们加的那段被丢）、`##` 段数被吞、选项落在 URL 中间。解析才作数，而解析用全仓
-    剥选项的那一份实现（`core.urls.split_url_options`）。
+    剥选项的那一份实现（`core.urls.RuleCarrier.parse(..., strict=False)`）。
     """
-    from core.urls import split_url_options
+    from core.urls import RuleCarrier
 
-    _bare, opts = split_url_options(url)
+    _carrier = RuleCarrier.parse(url, strict=False)
+    _bare, opts = _carrier.selector, _carrier.options
     return bool(opts.get("webView"))
 
 
@@ -338,6 +420,156 @@ def apply_webview(source: Dict[str, Any], step: str) -> Dict[str, Any]:
             "shape": shape, "reason": ""}
 
 
+def apply_charset(source: Dict[str, Any], step: str = "search") -> Dict[str, Any]:
+    """给产出该步地址的 URL 规则加 charset（当前只用于 searchUrl）。
+
+    与 apply_webview 同一套返回形状；写法复用 core.urls.ensure_option（唯一序列化）。
+    """
+    import copy
+
+    from core.autofill import rule_path_value, set_rule_path_value, webview_rule_path
+    from core.urls import ensure_option
+
+    path = webview_rule_path(source, step)
+    if not path:
+        return {"path": "", "source": None, "before": "", "after": "", "shape": "",
+                "reason": "这一步没有可挂 charset 的 URL 规则"}
+    before = rule_path_value(source, path)
+    after, state, why = ensure_option(before, "charset", "UTF-8")
+    if why:
+        return {"path": path, "source": None, "before": before, "after": "",
+                "shape": "", "reason": why}
+    if state == "already":
+        return {"path": path, "source": None, "before": before, "after": after,
+                "shape": "already", "reason": "这条规则已经带 charset"}
+    patched = copy.deepcopy(source)
+    set_rule_path_value(patched, path, after)
+    return {"path": path, "source": patched, "before": before, "after": after,
+            "shape": state, "reason": ""}
+
+
+def repair_search_encoding(source: Dict[str, Any], result: Any, *,
+                           keyword: str = "", timeout: int = BROWSER_STEP_TIMEOUT,
+                           cookie: str = "", proxy: str = "",
+                           runner: Optional[Callable[..., Dict[str, Any]]] = None
+                           ) -> Optional[WebViewOutcome]:
+    """搜索页是编码跳转壳时，给 searchUrl 落 charset 并重跑搜索验证。
+
+    只从**现有结果**读 navigation 事实，不额外抓页面；验证跑的是 search（产出地址那一步）。
+    None = 不需要这项修复。
+    """
+    from core.debug_result import page_of, step_of
+    from core.quality import segment_usable
+
+    page = page_of(result, step_of(result, "search", {}))
+    nav = ((page or {}).get("page_layer") or {}).get("navigation")
+    if not isinstance(nav, dict) or not nav.get("needs_url_encoding"):
+        return None
+    site_url = str(source.get("bookSourceUrl") or "")
+    source_type = int(source.get("bookSourceType") or 0)
+
+    def accept(got: Dict[str, Any], _run_step: str, _step: str) -> Tuple[bool, str]:
+        return segment_usable("search", got, site_url, source_type=source_type)
+
+    return verify_option(
+        source, "search", apply=lambda src: apply_charset(src, "search"), accept=accept,
+        keyword=keyword, timeout=timeout, cookie=cookie, proxy=proxy, runner=runner)
+
+
+def verify_option(
+    source: Dict[str, Any],
+    step: str,
+    *,
+    apply: Callable[[Dict[str, Any]], Dict[str, Any]],
+    accept: Callable[[Dict[str, Any], str, str], Tuple[bool, str]],
+    keyword: str = "",
+    toc_url: str = "",
+    explore_url: str = "",
+    timeout: int = BROWSER_STEP_TIMEOUT,
+    cookie: str = "",
+    proxy: str = "",
+    runner: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> WebViewOutcome:
+    """落一个 URL 选项 + 跑产出该地址的那一步 + 由调用方判产出是否可用。
+
+    apply 负责改源（返回 apply_webview 同形状）；accept(got, run_step, step) 是这一
+    选项的验收判据（webView 看产出地址里有没有该选项；charset 看搜索有没有条目）。
+    复核跑的是产出地址的那一步，而不是用地址的那一步（理由见 apply_webview 注释）。
+    """
+    out = apply(source)
+    path = str(out.get("path") or "")
+    shape = str(out.get("shape") or "")
+    if not out.get("source"):
+        if shape == "already":
+            return WebViewOutcome(status="already", changed=False, path=path, shape=shape,
+                                  source=source, reason=str(out.get("reason") or ""))
+        return WebViewOutcome(status="rejected", changed=False, path=path, shape=shape,
+                              reason=str(out.get("reason") or "没有可挂的位置"))
+    patched = out["source"]
+    run_step, key, why = webview_verify_key(step, patched, keyword=keyword, toc_url=toc_url,
+                                            explore_url=explore_url)
+    if why:
+        return WebViewOutcome(status="rejected", changed=False, path=path, shape=shape,
+                              reason=why)
+    run = runner
+    if run is None:
+        from core import jvm_debug
+
+        run = jvm_debug.run_jvm_debug
+    last = WebViewOutcome(status="unverified", changed=False, path=path, shape=shape,
+                          scope=run_step, reason="复核没跑成")
+    for _attempt in range(2):
+        try:
+            got = run(patched, key=key, timeout=int(timeout), cookie=str(cookie or ""),
+                      proxy=engine_proxy(proxy, source=source),
+                      run_dir=None, keep_run_dir=False)
+        except Exception as exc:
+            last = WebViewOutcome(status="unverified", changed=False, path=path, shape=shape,
+                                  scope=run_step,
+                                  reason="复核那一次没跑成：%s: %s"
+                                         % (type(exc).__name__, str(exc)[:160]))
+            continue
+        if not isinstance(got, dict):
+            last = WebViewOutcome(status="unverified", changed=False, path=path, shape=shape,
+                                  scope=run_step, reason="复核那一次没有返回结果体")
+            continue
+        row = step_of(got, run_step)
+        if not row:
+            last = WebViewOutcome(status="unverified", changed=False, path=path, shape=shape,
+                                  scope=run_step,
+                                  reason="复核结果里没有 %s 这一步" % run_step)
+            continue
+        verdict = str(row.get("verdict") or "")
+        if verdict != "pass":
+            last = WebViewOutcome(
+                status="unverified", changed=False, path=path, shape=shape,
+                scope=run_step, verdict=verdict,
+                reason="复核那一次 %s 步没跑成，验不了：%s"
+                       % (run_step, str(row.get("detail") or row.get("reason")
+                                        or "verdict=%s" % verdict)[:160]))
+            continue
+        ok, accept_why = accept(got, run_step, step)
+        if ok:
+            return WebViewOutcome(
+                status="applied", changed=True, path=path, before=str(out.get("before") or ""),
+                after=str(out.get("after") or ""), shape=shape, source=patched,
+                verdict=verdict, scope="produced-by-" + run_step, produced=True, result=got)
+        return WebViewOutcome(
+            status="rejected", changed=False, path=path, shape=shape, verdict=verdict,
+            scope="produced-by-" + run_step, produced=False, reason=accept_why)
+    return last
+
+
+def _accept_webview(got: Dict[str, Any], run_step: str, step: str) -> Tuple[bool, str]:
+    row = step_of(got, run_step)
+    addresses = _produced_addresses(step, row)
+    if any(_has_webview_option(u) for u in addresses):
+        return True, ""
+    return False, ("%s 步跑成了，但它产出的 %d 条地址里解析不出 webView 选项"
+                   "——规则被改坏、选项被上游吞掉，或选项落在了地址中间"
+                   % (run_step, len(addresses)))
+
+
 def verify_webview(
     source: Dict[str, Any],
     step: str,
@@ -349,89 +581,12 @@ def verify_webview(
     cookie: str = "",
     proxy: str = "",
     runner: Optional[Callable[..., Dict[str, Any]]] = None,
-) -> Dict[str, Any]:
-    """落改动 + 跑**产出那个地址的那一步**，验两件：选项真进了产出 + 那一步没变坏。
-
-    入参是**原始源**：函数自己调 :func:`apply_webview`——传原始源就不会出现「验的是改前
-    那份」（那种错误看不出来：复核"通过"了，而源其实没改）。
-
-    为什么不去跑**用地址的那一步**（如正文步）：那一步的地址是我们喂给引擎的，规则
-    根本没参与求值——`"选项进了产出"` 就成了自问自答（实测 2026-10-29：喂带选项的地址
-    恒判通过，喂裸地址恒判失败，而源在两例里都是改对的）。**产出地址的那一步**才有
-    规则参与，也只有它能看见改动生效。
-    """
-    out = apply_webview(source, step)
-    if not out.get("source"):
-        already = out.get("shape") == "already"
-        return {"ok": already, "scope": "noop", "path": out.get("path") or "",
-                "shape": out.get("shape") or "",
-                "reason": out.get("reason") or "没有可挂的位置",
-                "source": source if already else None}
-    patched = out["source"]
-    run_step, key, why = webview_verify_key(step, keyword=keyword, toc_url=toc_url,
-                                            explore_url=explore_url)
-    if why:
-        return {"ok": False, "scope": "", "path": out["path"], "shape": out["shape"],
-                "source": None, "reason": why}
-    run = runner
-    if run is None:
-        from core import jvm_debug
-
-        run = jvm_debug.run_jvm_debug
-
-    # **两次机会**，因为「验不成」与「验不通过」是两件事：
-    #   - 那一步自己没跑成（请求超时、浏览器抖）→ 我们拿不到结论，重试一次；
-    #   - 那一步跑成了、产出里就是没有选项 → **确定性的否决**，重试没有意义。
-    # 混成一句话会把站点的一次超时说成「选项被吞掉」，归因正好说反（AGENTS #4）。
-    last: Dict[str, Any] = {"ok": False, "scope": run_step, "path": out["path"],
-                            "shape": out["shape"], "source": None,
-                            "reason": "复核没跑成"}
-    for _attempt in range(2):
-        try:
-            got = run(patched, key=key, timeout=int(timeout), cookie=str(cookie or ""),
-                      proxy=engine_proxy(proxy, source=source),
-                      run_dir=None, keep_run_dir=False)
-        except Exception as exc:
-            last = {"ok": False, "scope": run_step, "path": out["path"],
-                    "shape": out["shape"], "source": None,
-                    "reason": "复核那一次没跑成：%s: %s" % (type(exc).__name__,
-                                                            str(exc)[:160])}
-            continue
-        if not isinstance(got, dict):
-            last = {"ok": False, "scope": run_step, "path": out["path"],
-                    "shape": out["shape"], "source": None,
-                    "reason": "复核那一次没有返回结果体"}
-            continue
-        row = step_of(got, run_step)
-        if not row:
-            last = {"ok": False, "scope": run_step, "path": out["path"],
-                    "shape": out["shape"], "source": None,
-                    "reason": "复核结果里没有 %s 这一步" % run_step}
-            continue
-        verdict = str(row.get("verdict") or "")
-        if verdict != "pass":
-            # 没跑成 → 拿不到结论（不是「改动不行」），原因照抄那一步自己的
-            last = {"ok": False, "scope": run_step, "path": out["path"],
-                    "shape": out["shape"], "source": None, "verdict": verdict,
-                    "reason": "复核那一次 %s 步没跑成，验不了：%s"
-                              % (run_step, str(row.get("detail") or row.get("reason")
-                                               or "verdict=%s" % verdict)[:160])}
-            continue
-        addresses = _produced_addresses(step, row)
-        produced = any(_has_webview_option(u) for u in addresses)
-        if produced:
-            return {"ok": True, "scope": "produced-by-" + run_step, "verdict": verdict,
-                    "produced": True, "path": out["path"], "shape": out["shape"],
-                    "before": out["before"], "after": out["after"],
-                    "source": patched, "reason": ""}
-        # 那一步跑成了、产出里却没有选项：确定性的否决，不再重试
-        return {"ok": False, "scope": "produced-by-" + run_step, "verdict": verdict,
-                "produced": False, "path": out["path"], "shape": out["shape"],
-                "source": None,
-                "reason": ("%s 步跑成了，但它产出的 %d 条地址里解析不出 webView 选项"
-                           "——规则被改坏、选项被上游吞掉，或选项落在了地址中间"
-                           % (run_step, len(addresses)))}
-    return last
+) -> WebViewOutcome:
+    """webView 的落源/复核：apply_webview + verify_option（唯一落源实现）。"""
+    return verify_option(
+        source, step, apply=lambda src: apply_webview(src, step), accept=_accept_webview,
+        keyword=keyword, toc_url=toc_url, explore_url=explore_url,
+        timeout=timeout, cookie=cookie, proxy=proxy, runner=runner)
 
 
 def verify_inputs(source: Dict[str, Any], result: Any, payload: Dict[str, Any],
@@ -454,31 +609,6 @@ def verify_inputs(source: Dict[str, Any], result: Any, payload: Dict[str, Any],
                        or (steps.get("bookUrl") or {}).get("url") or ""),
         "explore_url": str(source.get("exploreUrl") or ""),
     }
-
-
-def apply_and_verify(source: Dict[str, Any], step: str, *,
-                     keyword: str = "", toc_url: str = "", explore_url: str = "",
-                     cookie: str = "", proxy: str = "",
-                     timeout: int = BROWSER_STEP_TIMEOUT,
-                     runner: Optional[Callable[..., Dict[str, Any]]] = None,
-                     ) -> Dict[str, Any]:
-    """落 webView 改动 + 复核**产出那个地址的那一步**；**只有复核通过才返回改后的源**。
-
-    复核失败 = 回滚（不返回 ``source``）：宁可这一轮不给这个改动，也不能把源改坏。
-    判据全在 :func:`verify_webview`（产出的地址**解析得出** webView、且那一步没变坏）。
-    这是「加 webView」的**唯一动作实现**——AI 链与工作台端点都调它，别处不再抄。
-    """
-    checked = verify_webview(source, step, keyword=keyword, toc_url=toc_url,
-                             explore_url=explore_url, timeout=timeout,
-                             cookie=cookie, proxy=proxy, runner=runner)
-    if not checked.get("ok"):
-        return {"ok": False, "path": checked.get("path") or "",
-                "reason": "复核没过：%s" % (checked.get("reason")
-                                          or "verdict=%s" % (checked.get("verdict")
-                                                             or "（没有这一步）"))}
-    return {"ok": True, "path": checked["path"], "before": checked["before"],
-            "after": checked["after"], "shape": checked.get("shape") or "",
-            "source": checked["source"], "reason": ""}
 
 
 def debug_step_material(job: Any, job_id: str,

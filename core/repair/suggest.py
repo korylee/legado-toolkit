@@ -1180,12 +1180,35 @@ def _sec_keyword(ctx: Dict[str, Any]) -> Optional[List[str]]:
             "书名应与它包含或直接相关；与关键词无关的条目（导航/页脚/推荐）不是搜索结果。"]
 
 
+def _sec_img_probe(ctx: Dict[str, Any]) -> Optional[List[str]]:
+    """图片地址探测（本机事实）：只给事实与下一步，不当判据；absent 不在这里出。"""
+    fact = ctx.get("img_probe")
+    if not isinstance(fact, dict):
+        return None
+    verdict = str(fact.get("verdict") or "")
+    if verdict not in ("usable", "unverifiable"):
+        return None
+    lines = ["", "【图片地址探测（本机事实，不是判据）】"]
+    note = str(fact.get("note") or "")
+    if note:
+        lines.append(note)
+    if verdict == "usable":
+        hdr = fact.get("required_header")
+        if isinstance(hdr, dict) and hdr:
+            lines.append("可用请求头：%s" % "、".join("%s=%s" % (k, v) for k, v in hdr.items()))
+        lines.append("可据此写 webJs/正文；需要的请求头写进源 header（需用户确认）。")
+    else:
+        lines.append("本机全部打不开：可能是防盗链/签名过期/需 App。不要据此判规则坏，也不要臆造 header。")
+    return lines
+
+
 SECTIONS: Tuple[Callable[[Dict[str, Any]], Optional[List[str]]], ...] = (
     _sec_fields,
     _sec_keyword,
     # 顺序段紧跟字段段：「先写哪个」依赖「这一步有哪些字段」，读者（模型）按顺序读
     _sec_script_step,
     _sec_header,
+    _sec_img_probe,
     _sec_page_layer,
     _outline_section,
     _sec_js_globals,

@@ -88,6 +88,8 @@ function agentStateLine(ev) {
     if (to === "derived") return { text: `${who}：已按 webJs 输出派生规则`, tone: "info" };
     if (to === "skipped") return { text: `${who}：候选跳过${data.reason ? "：" + data.reason : ""}`, tone: "warn" };
     if (to === "weak") return { text: `${who}：证据不足`, tone: "warn" };
+    if (to === "provisional") return { text: `${who}：目录暂定，待正文确认`, tone: "info" };
+    if (to === "fallback") return { text: `${who}：换下一个候选`, tone: "warn" };
   }
   return { text: `${entity}.${to}`, tone: "info" };
 }
@@ -99,16 +101,9 @@ export function agentEventLine(ev = {}) {
 
 /** 一轮的事件账本 → 逐字段状态（`{field, label, state, tries, count, error, rule}`）。
  *
- * 状态判据（**只有这一份**）：
- *   accepted  `ai_accepted` 落到这个字段，且快验答得忠实——规则写进去了、验过了；
- *   pending_engine  `ai_accepted` 但快验答不了（材料种类 × 规则形态不匹配）——规则写了，
- *             还没被引擎验收，不能显示成「已写入」（D1：快验只有否决权）；
- *   failed    `ai_failed`，或者 `ai_try` 过但没被接受——都是「这条取不到」；
- *   need_material  结果是「材料不够」：不是取不到，是**先要做一步**（给的是动作）；
- *   proposed  有 `ai_try` 但还没有结论；
- *   pending   一个事件都没提到——待补全。
- * 没有事件的字段不编状态：`fields` 由调用方给（首屏要显示全部字段），没人提过就是
- * pending，而不是从「没有失败」推出来的 accepted。
+ * 状态判据**以结果体为准**：终态码由后端 `stage_pipeline.field_states` 给
+ * （verified / empty / unverified / no_rule / blocked），经 `attempts[field].state` 落到行上；
+ * 事件只给过程（pending 待补全 / proposed 有候选待结论）。没有事件的字段不编状态。
  */
 //: 逐字段四态的取词与配色（**唯一一份**）：明细弹窗与工作台里的内联过程条都读它。
 //: 状态码由 `foldAgentFields` 产出，这里是给用户看的那一层。
@@ -119,12 +114,18 @@ export const STATE_TEXT = FIELD_STATE_TEXT;
 //: 「验证中」没有语义词，落 info（中性）；「待引擎验收」与「先取材料」用 warning——
 //: 前者规则落了但结论没出，后者不是失败而是下一步动作。
 export const STATE_TONE = {
+  verified: "success",
+  unverified: "warning",
+  empty: "danger",
+  no_rule: "danger",
+  blocked: "warning",
+  proposed: "info",
+  pending: "info",
+  // 旧码（存量结果体）
   accepted: "success",
   pending_engine: "warning",
   need_material: "warning",
   failed: "danger",
-  proposed: "info",
-  pending: "info",
 };
 
 export function foldAgentFields(events, fields) {
@@ -161,7 +162,8 @@ export function foldAgentFields(events, fields) {
           target.error = String(data.error || "");
         }
       } else if (to === "accepted") {
-        target.state = data.pending_engine ? "pending_engine" : "accepted";
+        // 事件里带 state 就用（确定性候选由引擎验过），否则按「未验」处理。
+        target.state = String(data.state || "unverified");
         target.rule = String(data.rule || target.rule);
         target.count = Number(data.count || target.count || 0);
         target.error = "";
@@ -190,15 +192,41 @@ export function mergeResultRows(events, result, fields) {
       target.error = rr.error;
     }
   }
-  return rows;
+  return applyAttempts(rows, result);
 }
 
-/** 结果体兜底：事件漏了（流接晚了）也要给出同样的四态，外加**再补哪些字段**。
+/** 把结果体的 attempts[field] 贴到行上：终态 + 试过什么 + 观测。
  *
- * 与 `foldAgentFields` 同一套状态判据，输入从事件换成 `run_loop` 的返回行：
- * `rule` + `pending_engine` = pending_engine（落了、快验测不了）；`rule` + `try_result.ok`
- * = accepted；`ai_failed` / `reason` = failed。
- * 规则文本也带出来——调用方据此把验过的提议落进草稿。
+ * 数据源是后端的尝试记录（agent_loop_job 从事件归出），前端不再自己从事件里推终态——
+ * 事件只给过程，结论以结果体为准（事件漏了也兜得住）。
+ */
+function applyAttempts(rows, result) {
+  const attempts = (result && result.attempts && typeof result.attempts === "object")
+    ? result.attempts : {};
+  const list = Array.isArray(rows) ? rows : [];
+  // 后端的结果行只带「落了规则」的字段；失败字段在 attempts 里，补成行才看得见
+  const known = new Set(list.map((r) => String((r && r.field) || "")));
+  for (const field of Object.keys(attempts)) {
+    if (known.has(field)) continue;
+    list.push({ field, label: fieldLabelOf(field), state: "pending",
+                tries: 0, count: 0, error: "", rule: "" });
+    known.add(field);
+  }
+  for (const row of list) {
+    const a = attempts[row.field];
+    if (!a || typeof a !== "object") continue;
+    // 终态码也只有一个来源：后端 attempts[field].state。
+    if (a.state) row.state = String(a.state);
+    row.observed = String(a.observed || "");
+    row.tried = Array.isArray(a.tried) ? a.tried : [];
+  }
+  return list;
+}
+
+/** 结果体兜底：事件漏了（流接晚了）也要给出同一份字段行。
+ *
+ * 状态**不再从快验推**：`row.state` 原样带出（后端 `field_states` 是唯一出处，AGENTS #24/#25），
+ * `count` 也是后端实测值。规则文本一并带出——调用方据此把验过的提议落进草稿。
  */
 export function resultAgentFields(result, fields) {
   const given = Array.isArray(fields) ? fields : [];
@@ -210,37 +238,15 @@ export function resultAgentFields(result, fields) {
   for (const row of (result && result.fields) || []) {
     const target = index.get(String(row.field || ""));
     if (!target) continue;
-    const checked = row.try_result || null;
-    const passed = !!(checked && checked.ok && row.rule);
-    if (row.rule && (row.pending_engine || (checked && checked.unfaithful))) {
-      target.state = "pending_engine";
-      target.rule = String(row.rule);
-      target.count = 0;
-      target.error = "";
-    } else if (passed) {
-      target.state = "accepted";
-      target.rule = String(row.rule);
-      target.count = Number(checked.count || 0);
-      target.error = "";
-    } else if (row.rule || row.ai_failed || row.reason) {
-      // 有规则却没验过（或验了没选中）、或者根本没出规则：都是「这一行没补上」。
-      // 单独一个 `rule` 不能算补上——落进输入框的必须是验过的（同 agent_loop 的纪律）
-      target.state = "failed";
-      target.rule = "";
-      // 材料不够是**可执行的下一步**，不是「取不到」：照实标出来，界面给的是动作
-      if (row.fail_code === "need_material") target.state = "need_material";
-      target.error = String(row.reason || (checked && checked.error) || "这条规则没选中");
-    }
+    // 结论只有后端给：`state` 原样用，缺省也不猜（AGENTS #24/#25）。
+    target.state = String(row.state || "unverified");
+    target.rule = String(row.rule || "");
+    target.count = Number(row.count || 0);
+    target.error = "";
   }
   return out;
 }
 
-/** 这一轮该「再补」的字段（还没取到、也没有正在跑）：空数组 = 不渲染那个按钮。 */
-export function retryFields(rows) {
-  return (Array.isArray(rows) ? rows : [])
-    .filter((r) => r && (r.state === "failed" || r.state === "pending") && r.field)
-    .map((r) => r.field);
-}
 
 /** 预算触顶与整体停止原因（`ai_done.stop` 与结果体的 `budget` 是同一件事的两处证据）。 */
 export function agentBudgetNotes(result) {

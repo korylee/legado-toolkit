@@ -203,7 +203,7 @@ def classify_with_scripts(
     """
     from core.page_layer import classify_page
 
-    verdict = classify_page(html, want)
+    verdict = classify_page(html, want, page_url=base_url)
     out: Dict[str, Any] = {
         "verdict": verdict,
         "light_layer": verdict.get("layer", ""),
@@ -222,5 +222,5 @@ def classify_with_scripts(
         }
     )
     if got["docs"]:
-        out["verdict"] = classify_page(html, want, js_docs=got["docs"])
+        out["verdict"] = classify_page(html, want, js_docs=got["docs"], page_url=base_url)
     return out

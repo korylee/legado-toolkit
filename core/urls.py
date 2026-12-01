@@ -3,6 +3,7 @@
 
 import json
 import re
+from dataclasses import dataclass, field
 from typing import Any, Dict, Tuple
 from urllib.parse import urljoin, urlparse
 
@@ -11,50 +12,131 @@ from urllib.parse import urljoin, urlparse
 _URL_OPTION_RE = re.compile(r"\s*,\s*(?=\{)")
 
 
-def split_url_options(rule: str) -> Tuple[str, Dict[str, Any]]:
-    """把 ``url,{json}`` 拆成 ``(url, 选项 dict)``。
 
-    **JSON 解不出来时照样把 URL 切下来**、选项当空——这是**对齐 App**，不是随手：
-    Legado 先按 `paramPattern` 切出 `urlNoOption` 拿去发请求，**之后**才解析选项；
-    解析失败只是不应用选项，URL 已经被切了（`AnalyzeUrl.kt:219-231`）。
 
-    从 checker 抽来：它是对 URL 语法的解析，不是校验逻辑，而补抓
-    （core/app_debug.py）也要用它且不该为此拉进 checker 的依赖链。
+
+
+
+
+def inherit_rule_options(new_rule: str, old_rule: str) -> str:
+    """新规则只给了选择器时，**保留原规则尾部的 URL 选项**（如 `,{"webView":true}`）。
+
+    为什么必须继承：URL 选项是**源的请求策略**，不是选择器的一部分。候选/模型只提议
+    `a@href`，落源时直接赋值会把 `a@href##$##,{"webView":true}` 的选项抹掉——章节页
+    不再渲染，正文规则（`webJs` + `@js:result`）拿到整页 HTML（实测小爱漫画）。
+
+    返回新规则：旧选项在前、新选项覆盖同名键；新规则自己没带 `##$##` 而旧规则带时，
+    按旧规则的形态补上分隔符（`##$##` 是规则形态追加选项的唯一写法）。
     """
-    text = rule or ""
-    m = _URL_OPTION_RE.search(text)
-    if not m:
-        return text, {}
-    url = text[:m.start()]
-    try:
-        opt = json.loads(text[m.end():])
-    except Exception:
-        return url, {}
-    return url, opt if isinstance(opt, dict) else {}
+    new = str(new_rule or "")
+    old = str(old_rule or "")
+    if not new or not old:
+        return new
+    new_carrier = RuleCarrier.parse(new, strict=False)
+    old_carrier = RuleCarrier.parse(old, strict=False)
+    new_base, new_opts = new_carrier.selector, new_carrier.options
+    old_base, old_opts = old_carrier.selector, old_carrier.options
+    if not old_opts:
+        return new
+    merged = {**old_opts, **new_opts}
+    if "##$##" in new_base:
+        sep = ""
+    elif "##" not in new_base and "##$##" in old_base:
+        sep = "##$##"
+    else:
+        # 新规则自带别的 `##` 改写段：不猜怎么并，按原样放过（选项由调用方另行处理）。
+        return new
+    return with_options(new_base + sep, merged)
 
 
-def split_url_options_raw(text: str) -> Tuple[str, "str | None"]:
-    """``(裸地址, 选项原文或 None)``——把「有没有选项」与「选项是什么」分开问。
 
-    为什么不能只用 `split_url_options`：那个函数在**没有选项**和**选项解不出来**两种
-    情况下都返回 `{}`，而这两种对「改写一条 URL 规则」是相反的结论——前者可以直接接
-    一段新选项，后者（已经有一段解不出来的）再接下去，上游只取**第一个** `,{` 之后的
-    内容（`AnalyzeUrl.paramPattern`），我们加的会被静默丢掉。
+
+
+class RuleOptionError(ValueError):
+    """URL 规则尾部的选项不是合法 JSON 对象。
+
+    与 `RuleCarrier.parse(..., strict=False)` 的「解不出就当没有」不同：这里是**判定**，解析失败必须
+    让调用方看到原因（AGENTS #4），不能静默按无选项发请求。
     """
-    text = str(text or "")
-    m = _URL_OPTION_RE.search(text)
-    return (text, None) if not m else (text[:m.start()], text[m.end():])
+
+    code = "RULE_OPTION_JSON_INVALID"
+
+    def __init__(self, rule: str, detail: str = "", problem: str = "json"):
+        self.rule = str(rule or "")
+        self.detail = str(detail or "")
+        self.problem = problem          # "json"（解不出）/ "object"（不是 dict）
+        super().__init__("%s：%s" % (self.code, self.detail or self.rule[:120]))
 
 
-def has_option(text: str, name: str) -> bool:
-    """这条地址的选项里**解析得出** `name` 吗（不看子串）。
+@dataclass
+class RuleCarrier:
+    """一条 URL 规则的**唯一中间表示**：选择器/地址 + 选项对象。
 
-    `"webView" in url` 对双选项、`##` 被吞、选项落在 URL 中间三种失效全判通过
-    （`backend/jobs/debug_materials._has_webview_option` 的注释里记着实测）。
-    解析不出选项时返回 False——那属于 :func:`ensure_option` 的 ``bad``，不能当「有」。
+    解析（文本 → 对象）与序列化（对象 → 文本）都只经这一个类型，别处不再自己
+    `json.loads`/拼 `,{}`。`selector` 原样保留（含 `##$##` 等改写段）。
     """
-    _bare, opts = split_url_options(str(text or ""))
-    return bool(opts.get(name))
+
+    selector: str
+    options: Dict[str, Any] = field(default_factory=dict)
+
+    @staticmethod
+    def split_raw(text: str) -> Tuple[str, "str | None"]:
+        """``(裸地址, 选项原文或 None)``——把「有没有选项」与「选项是什么」分开问。"""
+        value = str(text or "")
+        m = _URL_OPTION_RE.search(value)
+        return (value, None) if not m else (value[:m.start()], value[m.end():])
+
+    @classmethod
+    def parse(cls, rule: str, *, strict: bool = True) -> "RuleCarrier":
+        """唯一解析入口。strict=True 判错（保存/提交边界）；False 对齐 App 的宽松切分。"""
+        text = str(rule or "")
+        bare, raw = cls.split_raw(text)
+        if raw is None:
+            return cls(bare)
+        try:
+            opts = json.loads(raw)
+        except Exception:
+            # App 先用 GSONStrict、失败再用**宽松 GSON**（AnalyzeUrl.kt:230-235）：
+            # 单引号/无引号键在 App 里是能读的，只是会打一条「格式不规范」的日志。
+            # 这里必须跟着读得出来，否则「App 带 webView、我们当没有」。
+            try:
+                opts = json.loads(raw.replace("'", '"'))
+            except Exception as exc:
+                if strict:
+                    raise RuleOptionError(text, "选项不是合法 JSON（%s）" % exc, "json") from exc
+                return cls(bare)
+        if not isinstance(opts, dict):
+            if strict:
+                raise RuleOptionError(text, "选项不是 JSON 对象", "object")
+            return cls(bare)
+        return cls(bare, opts)
+
+    def set(self, name: str, value: Any) -> "RuleCarrier":
+        merged = dict(self.options)
+        merged[name] = value
+        return RuleCarrier(self.selector, merged)
+
+    def render(self) -> str:
+        if not self.options:
+            return self.selector
+        return self.selector + "," + json.dumps(
+            self.options, ensure_ascii=False, separators=(",", ":"))
+
+
+
+
+
+def parse_rule_options(rule: str) -> RuleCarrier:
+    """严格解析 ``selector,{json}``；失败抛 :class:`RuleOptionError`（供边界判定）。"""
+    return RuleCarrier.parse(rule, strict=True)
+
+
+def with_options(selector: str, options: Dict[str, Any]) -> str:
+    """由选择器与选项对象生成规则文本（**唯一序列化入口**，只产合法 JSON）。"""
+    return RuleCarrier(str(selector or ""), dict(options or {})).render()
+
+
+
 
 
 def ensure_option(text: str, name: str, value: Any = True) -> Tuple[str, str, str]:
@@ -65,27 +147,23 @@ def ensure_option(text: str, name: str, value: Any = True) -> Tuple[str, str, st
 
     为什么不能只查子串再拼：上游只取**第一个** `,{` 之后的内容，拼成两段会让前一段被
     静默吃掉；而「解不出」与「没有选项」是相反的处理（前者不许动，后者可以接）——
-    这正是 :func:`split_url_options_raw` 存在的理由。
+    这正是 `RuleCarrier.split_raw` 存在的理由。
     """
     raw = str(text or "")
     if not raw.strip():
         return "", "", "地址为空"
-    bare, tail = split_url_options_raw(raw)
+    bare, tail = RuleCarrier.split_raw(raw)
     if tail is None:
-        payload = json.dumps({name: value}, ensure_ascii=False, separators=(",", ":"))
-        return raw + "," + payload, "appended", ""
+        return with_options(raw, {name: value}), "appended", ""
     try:
-        opts = json.loads(tail)
-    except ValueError:
-        return "", "", "已经带了一段选项，但它不是能解析的 JSON"
-    if not isinstance(opts, dict):
-        return "", "", "带的那段选项不是对象"
+        carrier = RuleCarrier.parse(raw, strict=True)
+    except RuleOptionError as exc:
+        return "", "", ("已经带了一段选项，但它不是能解析的 JSON"
+                        if exc.problem == "json" else "带的那段选项不是对象")
+    opts = carrier.options
     if opts.get(name) == value or (value is True and opts.get(name)):
         return raw, "already", ""
-    merged = dict(opts)
-    merged[name] = value
-    payload = json.dumps(merged, ensure_ascii=False, separators=(",", ":"))
-    return bare + "," + payload, "merged", ""
+    return with_options(carrier.selector, {**opts, name: value}), "merged", ""
 
 
 def abs_url(base_url: str, href: str) -> str:
@@ -106,8 +184,8 @@ def toc_url_looks_like_chapter(toc_value: str, book_url: str) -> bool:
     （如 ``/97068-E9Q82/1.html``）当目录页。这里只回答形状，不猜站点：
     同一本书路径下、最后一段像章节文件（``1.html`` / ``12.php``）就当章节链接。
     """
-    toc, _ = split_url_options(str(toc_value or ""))
-    book, _ = split_url_options(str(book_url or ""))
+    toc = RuleCarrier.parse(str(toc_value or ""), strict=False).selector
+    book = RuleCarrier.parse(str(book_url or ""), strict=False).selector
     if not toc.strip() or not book.strip():
         return False
     toc_abs = abs_url(book_url, toc)
@@ -133,5 +211,5 @@ def rule_url(base_url: str, raw_value: str) -> str:
     与 `core/app_debug.py` 里那条**保留选项尾巴**的用法不同：那边要把 URL 连同
     选项一起当身份存起来（`absolute + tail`），这里只要一个能发的地址。
     """
-    pure, _opts = split_url_options(str(raw_value or ""))
+    pure = RuleCarrier.parse(str(raw_value or ""), strict=False).selector
     return abs_url(base_url, pure)

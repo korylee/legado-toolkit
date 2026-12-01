@@ -41,3 +41,26 @@ export function generateUnrun(result, stageNames) {
     .map((n) => STEP_LABELS[n] || n)
     .join("、");
 }
+
+/** 生成链的图片地址结论（content_outcome）：让「图片打不开」在明细里看得见，不静默。 */
+export function generateImageNote(result) {
+  const stage = ((result && result.stages) || []).find((s) => s && s.content_outcome);
+  if (!stage) return "";
+  const out = stage.content_outcome || {};
+  const status = String(out.status || "");
+  if (status === "usable") {
+    const hdr = out.required_header || {};
+    const text = Object.entries(hdr).map(([k, v]) => k + "=" + v).join("；");
+    // 生成链已经把探测结论落进源（`header_apply`）：这里报**结果**，不再留待办。
+    const applied = (stage.header_apply || {}).status === "applied";
+    if (applied) {
+      return (stage.header_apply.scope === "image"
+        ? "图片地址可加载；已补上图片 Referer（写进正文规则）"
+        : "图片地址可加载；已补上请求头（写进扩展配置 · header）");
+    }
+    return text ? "图片地址可加载；需要请求头：" + text : "图片地址可加载";
+  }
+  if (status === "unverifiable") return "图片地址本机打不开：" + String(out.why || "无法判定") + "（不判规则坏）";
+  if (status === "failed") return "图片地址判定失败：" + String(out.why || "");
+  return "";
+}

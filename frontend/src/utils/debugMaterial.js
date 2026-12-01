@@ -153,7 +153,7 @@ export function materialOrigin(page) {
   if (origin === "engine") {
     // 不给 hint：同一句话已经作为材料栏的注脚显示在标签下面（`pageOriginNote`），
     // 悬停里再说一遍是复述
-    return { kind: "engine", label: "引擎那份（0 请求）", hint: "" };
+    return { kind: "engine", label: "本机引擎已抓取 · 校验复用，不再请求", hint: "" };
   }
   if (origin === "fetch") {
     const when = String(page.fetched_at || "");
@@ -235,7 +235,7 @@ export const UNFAITHFUL_TEXT = {
   result_absent: "材料里没有脚本产出",
   page_vars_absent: "没采到页面变量，快验跑不了这段脚本——让引擎重跑一次才采得到",
   needs_container: "这是条目内规则，要连着本段的列表容器一起验（补全整段时会自动带上）",
-  target_in_runtime: "这一页的目标由运行时对象或接口给出，这份材料里读不到它——不是规则没选中。要看它，去连 App 调试或让本机引擎渲染这一页",
+  target_in_runtime: "正文在页面脚本里，先运行渲染",
 };
 
 //: 侧车 `shadow_last_reason` 的码 → 人话。**认不出的原样显示**：那是「对端多了一个码」，

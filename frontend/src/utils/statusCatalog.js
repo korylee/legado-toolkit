@@ -31,12 +31,20 @@ export const JOB_PHASE_TEXT = {
 };
 
 export const FIELD_STATE_TEXT = {
+  // 终态码由后端 `stage_pipeline.field_states` 给：verified / empty / unverified / no_rule / blocked。
+  verified: "已验过",
+  unverified: "未验证",
+  empty: "验过没取到",
+  no_rule: "没出规则",
+  blocked: "材料不够",
+  // 过程态（事件流给，尚未有终态）
+  proposed: "验证中",
+  pending: "待补全",
+  // 旧码：存量结果体里还有，取词保留
   accepted: "已写入",
   pending_engine: "待引擎验证",
   need_material: "需先取材料",
   failed: "未取到",
-  proposed: "验证中",
-  pending: "待补全",
 };
 
 export function jobStatusText(status) {

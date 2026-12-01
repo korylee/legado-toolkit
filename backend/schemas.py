@@ -447,6 +447,11 @@ class AutofillRunRequest(BaseModel):
     #: 整链复核必失败（「没有可用的搜索关键词」），改动就永远落不进源。
     #: 前端把「调试选项」里此刻的关键词带上（那是用户刚用过的真事实）。
     keyword: str = ""
+    #: 手动 loop 的**上一轮** ``agent_loop`` 任务号：重试时据此从它的**结果体 attempts**
+    #: 重建负样本（``attempts[field].tried`` 里试过、引擎没选中的规则 + observed），
+    #: 让这一轮的提示词与上一轮不同。空 = 首轮（无反馈）。重建判据只在后端
+    #: ``agent_loop_job._rejected_from_prev_job``。
+    prev_job_id: str = ""
 
 
 class OutlineRequest(BaseModel):
@@ -454,6 +459,17 @@ class OutlineRequest(BaseModel):
 
     job_id: str = ""
     step: str = "bookUrl"
+
+
+class ImageProbeRequest(BaseModel):
+    """图片地址能力探测：前端把已抽好的图片地址交上来，后端统一走代理/header/合并。"""
+
+    source: Dict[str, Any] = Field(default_factory=dict)
+    urls: List[str] = Field(default_factory=list)
+    page_url: str = ""
+    force: bool = False
+    #: `/rules/apply-header` 要写进源的头（探测给出的 `required_header`）。
+    required_header: Dict[str, str] = Field(default_factory=dict)
 
 
 class RuleTryRequest(BaseModel):

@@ -160,6 +160,35 @@ class SegmentTocOffSiteTests(unittest.TestCase):
         self.assertTrue(ok, why)
 
 
+class SegmentTocSiblingTests(unittest.TestCase):
+    """toc 段：与书页同级的其他书（推荐卡片）不是章节。"""
+
+    @staticmethod
+    def _result(chapters):
+        return {"steps": [{"name": "toc", "verdict": "pass",
+                           "structured": {"chapters": chapters,
+                                          "chapter_list": chapters,
+                                          "total": len(chapters)}}]}
+
+    def test_book_siblings_are_not_usable(self):
+        chapters = [{"chapter_name": "NO 1", "chapter_url": "/manhua/422658"},
+                    {"chapter_name": "NO 2", "chapter_url": "/manhua/422382"}]
+        ok, why = Q.segment_usable(
+            "toc", self._result(chapters), "https://www.ttkmh.com",
+            book_url="https://www.ttkmh.com/manhua/621319")
+        self.assertFalse(ok)
+        self.assertIn("推荐卡片", why)
+
+    def test_blob_only_images_are_not_usable(self):
+        result = {"steps": [{"name": "content", "verdict": "pass",
+                             "values": ["┌获取正文内容",
+                                        '└<div id="c"><img src="blob:https://x/1"></div>']}]}
+        ok, why = Q.segment_usable("content", result, source_type=2,
+                                   rule="id.c@html")
+        self.assertFalse(ok)
+        self.assertIn("临时图片", why)
+
+
 class ContentSourceTypeTests(unittest.TestCase):
     def test_text_source_empty_rule_is_fail(self):
         j = content_judge(0, [], rule="")

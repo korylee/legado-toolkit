@@ -20,6 +20,7 @@ from backend.schemas import (
     CandidatesRequest,
     CandidateVerifyRequest,
     GenerateSourceRequest,
+    ImageProbeRequest,
     JvmDebugRequest,
     OutlineRequest,
     RuleTryRequest,
@@ -50,6 +51,48 @@ def _require_source_url(source: Dict[str, Any]) -> str:
     if not tag:
         raise HTTPException(400, "缺少 bookSourceUrl")
     return tag
+
+
+@router.post("/image-probe")
+async def image_probe_endpoint(body: ImageProbeRequest):
+    """图片地址探测（按需/调试后）：同一份 core.image_probe，带源代理与 header 合并。"""
+    from core.image_probe import probe_source_images
+
+    probe = probe_source_images(body.source, body.urls, body.page_url, force=bool(body.force))
+    fact = probe.fact
+    return {"verdict": fact.verdict, "note": fact.note,
+            "required_header": dict(fact.required_header),
+            "merged_header": probe.merged_header, "header_error": probe.header_error,
+            "evidence": fact.evidence[:12]}
+
+
+@router.post("/apply-header")
+async def apply_header_endpoint(body: ImageProbeRequest):
+    """把探测给出的请求头落进源（**唯一实现**在 `core.header_apply`）。
+
+    复核判据是**这件事自己的目标**：落完之后这些图片地址必须真的能加载；加载不了就回滚，
+    不让「加了个头」变成新的坏源。
+    """
+    from core.header_apply import apply_required_header
+    from core.image_probe import probe_source_images
+
+    source = body.source if isinstance(body.source, dict) else {}
+    urls = body.urls or []
+    required = dict(body.required_header or {})
+    if not urls:
+        raise HTTPException(400, "缺少图片地址：先调试正文，再补请求头")
+
+    def verify(patched):
+        again = probe_source_images(patched, urls, body.page_url, force=True)
+        ok = str(again.fact.verdict) == "usable"
+        return ok, "" if ok else str(again.fact.note or "图片仍然打不开")
+
+    outcome = await asyncio.to_thread(apply_required_header, source, required,
+                                      verify=verify)
+    return {"status": outcome.status, "scope": outcome.scope,
+            "written": outcome.written, "changed": outcome.changed,
+            "source": outcome.source, "merged_header": outcome.merged_header,
+            "reason": outcome.reason}
 
 
 @router.get("/meta")
@@ -466,7 +509,8 @@ async def agent_loop(body: AutofillRunRequest, st=Depends(get_store)):
     return {"job_id": runner.submit(
         "agent_loop",
         {"debug_job_id": body.job_id, "step": body.step,
-         "fields": fields, "keyword": body.keyword})}
+         "fields": fields, "keyword": body.keyword,
+         "prev_job_id": body.prev_job_id})}
 
 @router.post("/generate-source", status_code=202)
 async def generate_source(body: GenerateSourceRequest):

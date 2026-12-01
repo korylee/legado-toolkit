@@ -89,6 +89,8 @@ function formatStateEvent(ev, opts = {}) {
     if (to === "debugging") return { text: `${head}调试页面`, tone: "info" };
     if (to === "debugged") return { text: `${head}调试完成${sec(data.cost_sec)}`, tone: "info" };
     if (to === "debug_retry") return { text: `${head}直连失败，切代理重试`, tone: "warn" };
+    if (to === "confirmed") return { text: `${head}已由正文确认`, tone: "info" };
+    if (to === "fallback_failed") return { text: `${head}候选回退失败`, tone: "warn" };
   }
   if (entity === "material") {
     if (to === "blocked") return { text: `${head}材料被拦截，先过验证`, tone: "warn" };
@@ -96,6 +98,10 @@ function formatStateEvent(ev, opts = {}) {
     if (to === "unsettled") return { text: `${head}渲染后数据还在填，可能是半成品`, tone: "warn" };
     if (to === "skipped") return { text: `${head}渲染升级跳过${data.reason ? "：" + data.reason : ""}`, tone: "info" };
     if (to === "webview_applied") return { text: `已给 ${data.path || "URL 规则"} 加 webView（复核通过）`, tone: "info" };
+    if (to === "header_applied") {
+      const head2 = data.scope === "image" ? "已把图片请求头写进正文规则" : "已把请求头写进扩展配置";
+      return { text: data.status === "applied" ? head2 : `请求头没落成：${data.reason || "复核没过"}`, tone: data.status === "applied" ? "info" : "warn" };
+    }
     if (to === "webview_rejected") return { text: `webView 复核没过，已退回：${data.reason || "原因未记录"}`, tone: "warn" };
     if (to === "webview_skipped") return { text: `没有自动改源：${data.reason || "没有可挂位置"}`, tone: "info" };
   }

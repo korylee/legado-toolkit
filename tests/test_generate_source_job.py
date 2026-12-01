@@ -28,12 +28,30 @@ SOURCE = {
 }
 
 
+
+
+async def _fill_stage(source, url, stage, timeout, job_id, run_dir,
+                      rejected=None, *, guard_html=""):
+    """用例侧入口：生成链已没有这层包装，改成「取材料 → 判一段」两步。"""
+    st = await gen.read_material(source, url, stage, timeout, job_id, run_dir, rejected,
+                                 guard_html=guard_html)
+    return await gen.plan_stage(st)
+
+def _material(**over):
+    """`read_material` 的替身：只喂 `plan_stage` 需要的形状，不碰引擎。"""
+    base = dict(source=dict(SOURCE), url="", stage="", timeout=5, job_id="j",
+                run_dir=pathlib.Path("."), rejected=None, result={}, result2={},
+                html="", base_url="", kind="", structured={}, runtime={},
+                facts={}, page_stats={})
+    base.update(over)
+    return stage_pipeline.StageMaterial(**base)
+
 def _no_stages():
     """四段**一条都不许跑**：这里是单元测试，联网调模型会把它变成集成测试（实测 80 秒）。
 
     对「预热失败」那个用例它同时是判据本身——准备失败还往下跑，就会撞上这个断言。
     """
-    return mock.patch.object(gen, "_fill_stage",
+    return mock.patch.object(gen, "read_material",
                              side_effect=AssertionError("预热失败不该跑四段"))
 
 
@@ -82,7 +100,7 @@ class GenerateFailureTests(unittest.TestCase):
                              "detail": "java.net.ConnectException: proxy refused"}], "pages": []}
         with mock.patch.object(stage_pipeline, "_debug_once", new=mock.AsyncMock(return_value=result)):
             with self.assertRaisesRegex(RuntimeError, "proxy refused"):
-                asyncio.run(gen._fill_stage(SOURCE, "x", "search", 5, "j", pathlib.Path('.')))
+                asyncio.run(_fill_stage(SOURCE, "x", "search", 5, "j", pathlib.Path('.')))
 
     def test_fill_failure_reason_reaches_result(self):
         with tempfile.TemporaryDirectory() as tmp, \
@@ -90,7 +108,9 @@ class GenerateFailureTests(unittest.TestCase):
              mock.patch.object(gen.runner, "update_phase"), \
              mock.patch.object(gen.runner, "update_stage"), \
              mock.patch.object(gen, "_prepare_engine", new=mock.AsyncMock(return_value={"outcome": "ready"})), \
-             mock.patch.object(gen, "_fill_stage", new=mock.AsyncMock(
+             mock.patch.object(gen, "read_material",
+                               new=mock.AsyncMock(return_value=_material())), \
+             mock.patch.object(gen, "plan_stage", new=mock.AsyncMock(
                  return_value=gen.StageFill({}, [], "缺少目标材料"))):
             out = asyncio.run(gen.run_generate_job("reason", _Store(), {
                 "url": "https://example.com/s?q=x", "keyword": "x", "source": dict(SOURCE)}))
@@ -131,7 +151,7 @@ class ContentShapeGenerationTests(unittest.TestCase):
                             return_value=material), \
                  mock.patch("core.repair.llm.LLMClient.chat",
                             side_effect=AssertionError("形态可判定时不该调模型")):
-                return asyncio.run(gen._fill_stage(
+                return asyncio.run(_fill_stage(
                     dict(SOURCE), "--https://x/1.html", "content", 5, "j", run_dir))
 
     def test_multiple_dom_candidates_are_arbitrated(self):
@@ -205,7 +225,7 @@ class ProxyRetryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ListArbiterFillTests(unittest.TestCase):
-    """search/toc：多条候选过硬约束时由 agent 选；单条不调裁决。"""
+    """search：多条候选过硬约束时由 agent 选；单条不调裁决。"""
 
     HTML = ('<div class="nav"><a href="/custom/1">作品要求</a>'
             '<a href="/custom/2">漫画签约</a></div>'
@@ -225,17 +245,17 @@ class ListArbiterFillTests(unittest.TestCase):
             run_dir = pathlib.Path(tmp)
             with mock.patch.object(stage_pipeline, "_debug_once", return_value=probe), \
                  mock.patch.object(stage_pipeline, "segment_usable", return_value=(True, "")), \
-                 mock.patch("core.repair.arbiter.pick_entries",
+                 mock.patch("core.repair.arbiter.pick_search_entries",
                             mock.AsyncMock(side_effect=pick)), \
                  mock.patch("core.repair.llm.LLMClient.chat",
                             side_effect=AssertionError("不该调模型")), \
                  mock.patch("backend.jobs.debug_materials.debug_step_material",
                             return_value=material):
-                return asyncio.run(gen._fill_stage(dict(SOURCE), "绍宋", "search",
+                return asyncio.run(_fill_stage(dict(SOURCE), "绍宋", "search",
                                                    5, "j", run_dir))
 
     def test_arbiter_picks_list(self):
-        async def pick(stage, options, context):
+        async def pick(options, keyword=""):
             return 0
 
         fill = self._fill(self.HTML, pick)
@@ -286,14 +306,97 @@ class StageFailureTests(unittest.TestCase):
         self.assertIn("验不过", reason)
 
 
-class WeakListEvidenceTests(unittest.TestCase):
-    def test_toc_unrelated_is_weak(self):
-        self.assertTrue(gen._weak_list_evidence("toc", {"items": 10, "same_book": 0.0}))
-        self.assertFalse(gen._weak_list_evidence("toc", {"items": 10, "same_book": 0.9}))
 
-    def test_search_unrelated_is_weak(self):
-        self.assertTrue(gen._weak_list_evidence("search", {"items": 4, "keyword_hits": 0.0}))
-        self.assertFalse(gen._weak_list_evidence("search", {"items": 1, "keyword_hits": 1.0}))
+class TocProvisionalFlowTests(unittest.TestCase):
+    """toc 由正文确认：正文通过即确认，失败可回退候选。"""
+
+    def _res(self, stage, structured, url):
+        return {"steps": [{"name": stage, "url": url, "structured": structured}], "pages": []}
+
+    def _run(self, fills, debug_result, content_results, expect):
+        """目录段落规则后必重验一次；守卫样本不测（选书另有单测）。"""
+        queue = list(content_results)
+
+        def _usable(*args, **kwargs):
+            stage = str(args[0]) if args else str(kwargs.get("stage") or "")
+            if stage == "toc":
+                return (True, "")
+            return queue.pop(0) if queue else (True, "")
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = pathlib.Path(tmp) / "run"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            with mock.patch.object(gen, "run_dir_of", return_value=run_dir), \
+                 mock.patch.object(gen.runner, "update_phase"), \
+                 mock.patch.object(gen.runner, "update_stage"), \
+                 mock.patch.object(gen, "_prepare_engine", new=mock.AsyncMock(return_value={"outcome": "ready"})), \
+                 mock.patch.object(gen, "read_material",
+                                   new=mock.AsyncMock(return_value=_material())), \
+                 mock.patch.object(gen, "plan_stage", new=mock.AsyncMock(side_effect=fills)), \
+                 mock.patch.object(gen, "_debug_once", new=mock.AsyncMock(return_value=debug_result)), \
+                 mock.patch.object(gen, "_pick_books_for_toc",
+                                   new=mock.AsyncMock(return_value={"primary": "",
+                                                                    "guard": "",
+                                                                    "scores": {}})), \
+                 mock.patch.object(gen, "segment_usable", side_effect=_usable), \
+                 mock.patch.object(stage_pipeline, "content_outcome_for", return_value={"status": "usable"}):
+                out = asyncio.run(gen.run_generate_job("toc-flow", _Store(), {
+                    "url": "https://example.com/search?q=x", "keyword": "x",
+                    "source": dict(SOURCE), "timeout": 5,
+                }))
+            events = [json.loads(line) for line in
+                      (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+                      if line.strip()]
+        expect(out, events)
+
+    def test_content_confirms_provisional_toc(self):
+        search = self._res("search", {"items": [{"name": "x", "book_url": "https://example.com/book/1"}]}, "https://example.com/search?q=x")
+        book = self._res("bookUrl", {"toc_url": "https://example.com/book/1"}, "https://example.com/book/1")
+        toc = self._res("toc", {"chapters": [{"chapter_name": "第1话", "chapter_url": "/chapter/1"}]}, "https://example.com/book/1")
+        content = self._res("content", {}, "https://example.com/chapter/1")
+        rows = [{"field": "chapter_list", "rule": "ul.chapter > li"}]
+        fills = [
+            gen.StageFill(search, [{"field": "book_list", "rule": "ul > li"}], verified=True),
+            gen.StageFill(book, [{"field": "name", "rule": "h1@text"}], verified=True),
+            gen.StageFill(toc, rows, verified=True, provisional=True),
+            gen.StageFill(content, [{"field": "content", "rule": "@js:result"}], verified=True),
+        ]
+
+        def expect(out, events):
+            self.assertTrue(out["passed"])
+            toc_entry = next(s for s in out["stages"] if s["stage"] == "toc")
+            self.assertFalse(toc_entry.get("provisional"))
+            self.assertTrue(any(e.get("entity") == "stage" and e.get("to") == "confirmed"
+                                for e in events))
+
+        self._run(fills, content, [], expect)
+
+    def test_content_failure_falls_back_to_alternatives(self):
+        search = self._res("search", {"items": [{"name": "x", "book_url": "https://example.com/book/1"}]}, "https://example.com/search?q=x")
+        book = self._res("bookUrl", {"toc_url": "https://example.com/book/1"}, "https://example.com/book/1")
+        toc = self._res("toc", {"chapters": [{"chapter_name": "第1话", "chapter_url": "/chapter/1"}]}, "https://example.com/book/1")
+        alt = self._res("toc", {"chapters": [{"chapter_name": "第1话", "chapter_url": "/chapter/alt"}]}, "https://example.com/book/1")
+        content = self._res("content", {}, "https://example.com/chapter/1")
+        rows = [{"field": "chapter_list", "rule": "ul.chapter > li"}]
+        alt_rows = [{"field": "chapter_list", "rule": "ul.real > li"}]
+        fills = [
+            gen.StageFill(search, [{"field": "book_list", "rule": "ul > li"}], verified=True),
+            gen.StageFill(book, [{"field": "name", "rule": "h1@text"}], verified=True),
+            gen.StageFill(toc, rows, verified=True, provisional=True,
+                          alternatives=(alt_rows,)),
+            gen.StageFill(content, [{"field": "content", "rule": "@js:result"}], verified=False),
+            gen.StageFill(content, [], "重试无规则"),
+            gen.StageFill(content, [{"field": "content", "rule": "@js:result"}], verified=True),
+        ]
+
+        def expect(out, events):
+            self.assertTrue(out["passed"])
+            self.assertTrue(any(e.get("entity") == "candidate" and e.get("to") == "fallback"
+                                for e in events))
+
+        self._run(fills, alt, [(False, "正文失败")], expect)
+
+
+
 
 
 if __name__ == "__main__":

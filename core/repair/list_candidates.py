@@ -15,7 +15,48 @@ from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
 
-from core.repair.dom import selector_for
+from core.repair.dom import shape_selector, stable_selector_for
+
+#: 「同形状容器有多个」时的容器选取：按**本书链接**计数取最完整的一个（没有则按条目数）。
+#: 纯 CSS 表达不了「哪一个才是完整目录」——实测小爱漫画长书页有完整列表块、短书页只有
+#: 「最新章节」，页面末尾还有「猜你喜欢」的同类 ul，按位置或 id 都会选错。
+_DATA_CRITERION = (
+    "@js:(function(){var m=/([^/]+)$/.exec(String(baseUrl));var t=m?m[1]:'';"
+    "var us=java.getElement('%s');var b=null,n=-1;"
+    "for(var i=0;i<us.size();i++){var u=us.get(i);"
+    "var c=t?u.select('a[href*=\"/'+t+'/\"]').size():u.select('li').size();"
+    "if(c>n){n=c;b=u;}}return b?b.select('li'):null;})()")
+
+
+def data_criterion_rule(shape_sel: str) -> str:
+    """多个同构容器时，用数据判据选「最完整」的那个（不在 CSS 里赌位置）。"""
+    return _DATA_CRITERION % str(shape_sel or "")
+
+
+def css_holds_on(html: str, rules: Dict[str, str]) -> bool:
+    """这条 **CSS** 列表规则在这个页面上是否仍然成立。
+
+    成立 = 容器**只命中一个**且取得到条目；否则换一条页面就会取 0 条（TocEmpty）
+    或把别处的列表并进来（重复章节）。数据判据（``@js:``）本来就自适应，一律判成立。
+
+    纯函数：抓页面是调用方的事（只有生成链有书单）。
+    """
+    rule = str((rules or {}).get("chapter_list") or (rules or {}).get("book_list") or "")
+    if not rule:
+        return False
+    if rule.startswith("@js:"):
+        return True
+    container, _, item_tag = rule.partition(" > ")
+    if not container or not item_tag:
+        return False
+    from bs4 import BeautifulSoup
+
+    try:
+        soup = BeautifulSoup(html or "", "html.parser")
+        return len(soup.select(container)) == 1 and \
+            len(soup.select("%s > %s" % (container, item_tag))) > 0
+    except Exception:
+        return False
 
 #: 条目数门限。toc 要 3 个：两个链接常是「上一页/下一页」；搜索页 2 个也可能成立。
 MIN_ITEMS = {"toc": 3, "search": 2}
@@ -95,6 +136,41 @@ def _rules_for(stage: str, container_sel: str, item_tag: str) -> Dict[str, str]:
     return {"book_list": item, "book_url": "a@href", "name": "a@text"}
 
 
+def _positional_candidate(group: List[Dict[str, Any]],
+                         stage: str) -> "Dict[str, Any] | None":
+    """同形容器**分处同构父块**时，用「倒数第 N 个父块」定位——比 JS 轻得多。
+
+    判据只认结构事实：这些容器各自的父节点同标签、同父级，且父块在父级里是同级兄弟。
+    成立时返回一条普通 CSS（`section.mt-8:nth-last-of-type(2) > ul.grid > li`），
+    与其它 CSS 一样由跨书守卫验；验不过就退回数据判据，不在这里赌。
+    """
+    richest = max(group, key=lambda r: len(r["items"]))
+    el = richest["el"]
+    parent = getattr(el, "parent", None)
+    grand = getattr(parent, "parent", None) if parent is not None else None
+    ptag = str(getattr(parent, "name", "") or "")
+    if parent is None or grand is None or not ptag:
+        return None
+    for row in group:
+        p = getattr(row["el"], "parent", None)
+        if getattr(p, "name", "") != ptag or getattr(p, "parent", None) is not grand:
+            return None
+    sibs = [c for c in grand.find_all(recursive=False)
+            if getattr(c, "name", None) == ptag]
+    if len(sibs) < 2 or not any(s is parent for s in sibs):
+        return None
+    rank = len(sibs) - next(i for i, s in enumerate(sibs) if s is parent)
+    classes = [str(c) for c in (parent.get("class") or []) if str(c)]
+    psel = ptag + (("." + ".".join(classes)) if classes else "")
+    inner = shape_selector(el)
+    if not inner:
+        return None
+    return {"rules": _rules_for(stage, "%s:nth-last-of-type(%d) > %s" % (psel, rank, inner),
+                                richest["tag"]),
+            "items": len(richest["items"]), "prefix": richest["prefix"],
+            "why": "同形区块分处同构父块，取倒数第 %d 个（其余容器没有本书链接）" % rank}
+
+
 def list_candidates(stage: str, html: str, keyword: str = "") -> List[Dict[str, Any]]:
     """按条目数排序的候选：``[{"rules", "items", "prefix", "why"}]``。
 
@@ -112,8 +188,7 @@ def list_candidates(stage: str, html: str, keyword: str = "") -> List[Dict[str, 
         return []
     single_ok = stage == "search" and bool(str(keyword or "").strip())
     min_items = 1 if single_ok else MIN_ITEMS[stage]
-    out: List[Dict[str, Any]] = []
-    seen = set()
+    rows: List[Dict[str, Any]] = []
     for el in soup.find_all(CONTAINER_TAGS):
         kids = [k for k in el.find_all(recursive=False) if getattr(k, "name", None)]
         if len(kids) < min_items:
@@ -134,15 +209,45 @@ def list_candidates(stage: str, html: str, keyword: str = "") -> List[Dict[str, 
             prefix = _link_prefix(items)
             if not prefix:
                 continue
-            sel = selector_for(el, soup)
-            if not sel:
+            rows.append({"el": el, "tag": tag, "items": items, "prefix": prefix})
+
+    out: List[Dict[str, Any]] = []
+    seen = set()
+
+    # 同一形状出现多个容器时，CSS 选不出「完整的那一个」：改交数据判据。
+    # 判据只看事实（哪个容器里指向本书的链接最多），不赌 id、不赌位置。
+    if stage == "toc":
+        by_shape: Dict[str, List[Dict[str, Any]]] = {}
+        for row in rows:
+            shape_sel = shape_selector(row["el"])
+            if shape_sel:
+                by_shape.setdefault(shape_sel, []).append(row)
+        for shape_sel, group in by_shape.items():
+            if len(group) < 2:
                 continue
-            key = (sel, tag)
-            if key in seen:
-                continue
-            seen.add(key)
-            rules = _rules_for(stage, sel, tag)
-            out.append({"rules": rules, "items": len(items), "prefix": prefix,
-                        "why": "重复条目 %d 个、链接同前缀 %s" % (len(items), prefix[:60])})
-    out.sort(key=lambda c: (-c["items"], -len(c["prefix"])))
+            richest = max(group, key=lambda r: len(r["items"]))
+            pos = _positional_candidate(group, stage)
+            if pos is not None:
+                out.append(pos)
+            out.append({
+                "rules": {"chapter_list": data_criterion_rule(shape_sel),
+                          "chapter_name": "a@text", "chapter_url": "a@href"},
+                "items": len(richest["items"]), "prefix": richest["prefix"],
+                "why": "同形状容器 %d 个，按本书链接取最完整的一个" % len(group)})
+
+    for row in rows:
+        sel = stable_selector_for(row["el"], soup)
+        if not sel:
+            continue
+        key = (sel, row["tag"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"rules": _rules_for(stage, sel, row["tag"]),
+                    "items": len(row["items"]), "prefix": row["prefix"],
+                    "why": "重复条目 %d 个、链接同前缀 %s"
+                           % (len(row["items"]), row["prefix"][:60])})
+    # id 选择器排在 class 之后：它是「这一页的偶然」，换书可能不存在。
+    out.sort(key=lambda c: ("#" in str((c["rules"].get("chapter_list") or c["rules"].get("book_list"))),
+                            -c["items"], -len(c["prefix"])))
     return out[:MAX_CANDIDATES]

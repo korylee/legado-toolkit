@@ -217,7 +217,12 @@ watch(aiRunning, (v, old) => {
 /** 字段写入的唯一入口：规则页签拿它当 `updateField`（AI 建议值与 AI 补全落框都走这里） */
 function setPath(path, value) {
     const [group, key] = String(path || "").split(".");
-    if (!group || !key) return;
+    if (!group) return;
+    // 顶层标量（如 header）没有 `.key`：直接替换这个键；规则组仍走整对象替换
+    if (!key) {
+        form.value = { ...form.value, [group]: value };
+        return;
+    }
     // 整对象替换（不是就地改）：watch(form) 才认得出这次改动并落草稿
     form.value = {
         ...form.value,

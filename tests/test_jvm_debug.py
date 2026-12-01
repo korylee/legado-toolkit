@@ -272,7 +272,8 @@ class PlaceholderRuleTests(_RunCase):
         step = next((s for s in got["steps"] if s.get("name") == "content"), {})
         self.assertEqual(step.get("verdict"), "unknown")
         self.assertFalse(step.get("ok"))
-        self.assertIn("临时占位规则", step.get("detail", ""))
+        self.assertTrue(step.get("probe_only"))
+        self.assertEqual(step.get("detail", ""), "")
         # 事实留在结果里（消费方据此知道这次正文没验证）
         self.assertEqual(got.get("placeholder_rule"), jvm_debug.PLACEHOLDER_CONTENT_RULE)
         # 调用方那份一个字都不许动

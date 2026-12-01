@@ -38,21 +38,6 @@
 验收：分页 JS 源上，正文段落点复核通过（产出的下一页地址里解析出 webView）。
 指针：core/autofill.py `STEP_URL_RULE`；backend/jobs/debug_materials.py `_VERIFY_TARGET`；appservice/test/io/legado/app/service/StructuredResult.kt
 
-### 条目：material-json-live · JSON 材料要拿真实接口站验一遍
-状态：todo
-依赖：无
-优先级：P2
-背景：JSON 材料（`MATERIAL_JSON`）的链路已通：整页能解析成 JSON 就认作 `json_body`，
-  `json_outline` 给出 `$.` 形状，提示词按材料分派写 JSONPath，`rule_shape` 认
-  `$.` / `$[` / `@json:`，快验用 `@js:result` 当条目内探测规则（空 `item_rule` 的缺省
-  `text` 对 JSON 恒空，那是 DOM 口径）。合成响应体上已实测：`book_list='$.data.list[*]'`
-  能收下、`name` / `author` 给出正确的 `$.` 路径。**缺的是真实站点那一步**。
-剩下一件事：拿一个活的接口站（`searchUrl` 指向 `/api/...`）走完 搜索 → 详情，
-确认 AI 给的 JSONPath 落源后引擎 `structured.items` 真有值。
-约束：**验收代码不该需要改动**——JSON 与 DOM 共用同一份 `structured` 判据。若真站点上
-  发现要改验收，说明当初「拿引擎 structured 当判据」的前提有问题，那要先停下来说明。
-验收：真实接口站的搜索段补全后 `verdict=pass` 且 `structured.items` 非空。
-指针：core/jvm_debug.py `MATERIAL_JSON`；core/repair/evidence.py `json_outline`；core/rule_try.py `rule_shape`
 
 ### 条目：jvm-range-disabled-source · 校验时把「已停用」与「不存在」分开说
 状态：todo
@@ -89,28 +74,9 @@
 验收：一次调用能把某一步的可验字段全跑完，逐字段回结论（含各自的 `unfaithful` 码）。
 指针：core/rule_try.py（`single` / `list`），backend/api/rules.py（rule-try）
 
-### 条目：edit-workbench-narrow · 合并后的一屏在窄屏与实机上走一遍（P5）
-状态：todo
-依赖：无
-优先级：P2
-背景：编辑与调试已合成一屏（`RuleWorkbench.vue`），两栏断开阈值 1040px 落在它自己的
-  scoped 样式里。剩下的是**验收**而不是功能：窄屏（<=1040px 堆叠、<=720px 移动端布局）
-  与实机手工过一遍——改字段自动重验、AI 补全落框、单步调试（按钮按步骤取名）、跑整链、看这次任务、
-  证据四档。
-约束：无浏览器实机点验的条件下，用 `vite build` + 组件模板绑定扫描代替；别为它新增状态。
-验收：窄屏下两栏正确堆叠、右栏两个表不横向硬挤；上述动作各走通一次。
-指针：frontend/src/components/RuleWorkbench.vue、EvidencePanel.vue
 
 ## 2 · 按需
 
-### 条目：s5a-a1 · A1 唯一没做完的验收：与设备 WS 逐事件对拍
-状态：todo
-依赖：无
-优先级：P2
-背景：结构同构已由契约测试保证；逐事件对拍需要手机开着 Web 服务，等设备在场时补。
-约束：对拍要逐事件，不接受「结构同构」代替。
-验收：设备在场时跑一次逐事件对拍，差异逐条有归因。
-指针：tests/test_jvm_debug_contract.py
 
 ### 条目：source-edges · 源关系边表：合并 / 换址 / 忽略记成一张账
 状态：todo
@@ -130,24 +96,7 @@
   导出正确过滤正典行，软删 / 回收站行为不变。
 指针：core/store.py，services/merge_sources.py
 
-### 条目：webview-material · 设备不在场时的运行时 DOM 材料（原 webview-material-fallback）
-状态：todo
-依赖：agent-layer-router, agent-action-schema
-优先级：P1
-背景：设备不在场时，撞 WebView 能力边界的源要能拿到**渲染后的运行时 DOM** 材料——CDP 桥本来就在渲染、`EngineHtmlCollector` 本来就在收整页，几乎零新基建。同族还差两处：撞边界而 App 通道不可用时那个按钮点了没用；`matched`（命中回填）阶段的缺口只影响证据、不影响结论，不该占首屏判据位。
-约束：**只出材料、不判结论**（判定仍回 App 或交人工 / AI）；材料口径用 `MATERIAL_KINDS` 的 `runtime_dom`，不新造第三种语义；不许把「材料」说成「验证」；App 通道不可用时改给「本机渲染取材料」或明说原因，不给点了没用的动作（判据 context 里已有 `capabilities`）；`matched` 阶段缺口只进证据区提示；判据仍然只有 `core/agent_plan` 一处；运行时 DOM、命中片段和框选高亮必须来自同一份运行时材料，不能把静态补抓冒充 App 页面；静态网页视图不能框选时给出**取证**动作，不许写成解决方案（口径见 AGENTS #24）。
-验收：设备不在场时，撞边界的源仍能拿到渲染后的运行时 DOM 材料，界面明确标这是取证而不是结论；撞边界且 App 通道不可用时，界面给的是能执行的动作或明确原因；`matched` 阶段缺口不出现在五格主动作位；若取得运行时 DOM，命中源码与框选高亮使用同一份材料。
-指针：core/js_hints.py，frontend/src/utils/webviewCapability.js，tests/test_page_layer.py，
-skills/legado-book-source/SKILL.md
 
-### 条目：webview-render-fidelity · 渲染自有 html 时上游语义还没对齐的几处
-状态：todo
-依赖：无
-优先级：P2
-背景：`render(content=…)` 的两条分支里，**无 baseUrl 那一支（`Page.setDocumentContent`）没法声明编码**：CDP 这个命令没有 charset 参数，而 html 自带 `<meta charset="gbk">` 时浏览器会按 gbk 解析我们送去的 UTF-8 字节 → 乱码。`Fetch` 那一支不受影响（响应头 `Content-Type: …; charset=utf-8` 在 HTML 的编码判定里优先于 meta）。同主题还有三处上游语义没对齐，都是**所有渲染共用**的老缺口、不是这次引入：`blockNetworkImage = true`（上游拦图片）、UA 取自 `headerMap`、`cacheFirst` 的缓存优先。
-约束：修编码要**始终按 UTF-8 送**并用前 1024 字节内的 `<meta charset="utf-8">` 强制解析——照搬 `encode` 去转码反而会把已解码的字符串弄坏；图片/UA/缓存三处要么照上游实现、要么在注释里写明是近似，别让人读成「已完全对齐」。
-验收：一个自带 gbk 声明的 html 走无 baseUrl 分支，取回的文本与原文逐字一致；另三处各自有明确的「实现或标注为近似」的结论。
-指针：appservice/test/io/legado/app/service/BrowserBridge.kt，上游 `BackstageWebView.kt`
 
 ## 3 · 待决策
 
@@ -168,44 +117,8 @@ skills/legado-book-source/SKILL.md
   `no_result` 复核批次——单关键词无结果的源经多词复核后才判坏。
 指针：AGENTS.md #5b，core/jvm_health.py
 
-### 条目：xa-1111 · XPath 规则在引擎侧的结论
-状态：todo
-依赖：无
-优先级：P2
-背景：本地回放器退场后，XPath 是否被支持**只由 App 引擎决定**：`//` 开头的规则在
-  `AnalyzeRule` 上是走 XPath 还是被当成 CSS 失败，要给一条实测结论。
-约束：别在 Python 侧再补一个 XPath 判断（那正是这次删掉的东西）；结论以引擎实测为准，
-  取不到时原因要一路走到用户眼前（AGENTS #4）。
-验收：一条带 `//` 规则的源在本机引擎下的实测结论 + 界面上的归因。
-指针：core/jvm_debug.py
 
-### 条目：explore-depth · 批量校验要不要加「发现页」深度档
-状态：todo
-依赖：无
-优先级：P2
-背景：上游校验有五开关（搜索/发现/详情/目录/正文，`checkDiscovery` 级联到发现页
-  第一个分类）；本机引擎的 depth 只有 search/toc/content 三档，死在发现页的源
-  （exploreUrl 配错/失效）验不出来。
-约束：`PROBE_DEPTHS` 是「只增不减、编号含义稳定」的轴，加档必须 bump
-  `CACHE_VERSION`（AGENTS #5b）；失败归因走 root_kind/health_for 那一份，引擎侧
-  别另造判词；先实测「库里带 exploreUrl 且搜索通过」的源规模，没有数量就不值得加。
-验收：给出一次实测的规模数字 + 用户拍板；若做，新档位有正反例测试与
-  `ServiceJson` 形状钉，结论行的 `stage` 词表同步扩。
-指针：appservice/test/io/legado/app/service/ValidateService.kt，core/settings_store.py，
-AGENTS.md #5b，core/settings_store.py
 
-### 条目：structured-provenance · structured 材料的请求来源记进侧车
-状态：todo
-依赖：无
-优先级：P2
-背景：structured 二次解析用的规则可能带 `@js:`，里面的 `java.ajax` 会**新发请求**——
-  structured 的值可能来自事件流之外的另一次抓取，与「用引擎手上那页」的注释承诺
-  有出入，侧车里没有记录材料来自哪次请求。
-约束：失败纪律同 matched（只记 fails 不动判定）；不要为了记录去改上游 Debug 流。
-验收：侧车里能看出 structured 各段的页是事件流那次还是另发的请求；出现第一例
-  「structured 值与事件对不上」时这条是排查入口。
-指针：appservice/test/io/legado/app/service/DebugService.kt（runStructuredWithPhase），
-StructuredResult.kt，core/app_debug.py
 
 ### 条目：sidecar-per-page-render-facts · 侧车按页记渲染事实
 状态：todo
@@ -238,18 +151,4 @@ tests/test_jvm_debug_contract.py
 指针：frontend/src/utils/steps.js（RULE_FIELD_DEFS），core/autofill.py（FILL_SPECS），
 core/app_debug.py（page_layer）
 
-### 条目：human-verification-is-the-only-app-only-gap · 人机校验本机无解
-状态：todo
-依赖：无
-优先级：P2
-背景：本机通道**唯一真验不了**的一类，是要求人在浏览器里点选 / 认图形验证码的源
-  （上游 `BrowserRequiredException`，归因码 `core.jvm_health.CAUSE_BROWSER`）：本机无人
-  可等。其余三类都只是我们自己的覆盖度，不是「必须连 App」——① webJs 规则要用页面环境
-  （侧车已有一条真浏览器 shadow，现在是 `recordUnsupported("unsupported_is_rule")` 显式
-  拒绝）② 登录态（shadow 已会注入 cookie，缺的是 cookie 来源；而**登录态在源上是可配的**，
-  用户自己填 `header`/`loginUrl` 就能覆盖，不需要我们做）③ 补抓依赖模板/JS 的 POST body
-  （交给引擎求值即可，只影响材料补抓）。
-约束：不要把「换通道（连 App）」当成默认答案——只有人机校验这一类成立。判据用
-  `CAUSE_BROWSER`，不要在别处再判一遍「要不要连 App」。
-验收：某段真撞上人机校验时，界面给的是「连 App 过这一次」，不是「去改规则」。
-指针：core/jvm_health.py（CAUSE_BROWSER），core/agent_plan.py（换通道那一档）
+

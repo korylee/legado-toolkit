@@ -23,11 +23,11 @@ from core.quality import content_placeholder_reason, segment_usable
 from core.urls import toc_url_looks_like_chapter
 
 
+
 class StageFill(NamedTuple):
     """一段补全的结果。
 
-    **用名字取，不靠位置数**：这一段有五个结论，位置元组让调用方只能靠顺序记忆；
-    加一个结论就得改 8 处 return + 7 处解包（改错过一次）。
+    **用名字取，不靠位置数**：字段会继续增加；位置元组让调用方只能靠顺序记忆。
 
     ``blocked``：空串 = 正常；``interstitial`` = 这一段的材料是拦截页，
     **本段没让模型写任何规则**。主循环据此落源级过验证规则再重跑。
@@ -40,6 +40,10 @@ class StageFill(NamedTuple):
     blocked: str = ""
     #: 这一段的规则是**在渲染后的材料**上写出来的 → App 里必须挂 webView 才成立。
     needs_webview: bool = False
+    #: toc 候选只是暂定，等正文段确认；正文通过后由 job 改回 False。
+    provisional: bool = False
+    #: toc 其余已通过引擎的候选规则（正文失败时回退）。
+    alternatives: Tuple[List[Dict[str, Any]], ...] = ()
 
 
 class StageMaterial(NamedTuple):
@@ -66,6 +70,9 @@ class StageMaterial(NamedTuple):
     rendered: bool = False
     #: 渲染完成了但侧车判**未稳定**（图片地址还在变）——用的是填充中的快照。
     render_unsettled: bool = False
+    #: 调用方带来的**另一本书页** HTML（跨页证据）。只有生成链有书单，单页补全为空。
+    #: 它只用来**否决**「只在这一页成立」的列表选择器，规划层自己不抓网络。
+    guard_html: str = ""
 
 
 _Stage = StageMaterial
@@ -75,7 +82,8 @@ async def read_material(source: Dict[str, Any], url: str, stage: str, timeout: i
                         job_id: str, run_dir: pathlib.Path,
                         rejected: Optional[List[Dict[str, Any]]] = None,
                         *, result: Optional[Dict[str, Any]] = None,
-                        cookie: str = "", proxy: str = "") -> StageMaterial:
+                        cookie: str = "", proxy: str = "",
+                        guard_html: str = "") -> StageMaterial:
     """取这一段的结果与材料，并判「这份材料是不是站点的正常数据」。
 
     拦截（`blocked` 非空）就直接交回：命中任一路判据都不让模型按这份材料写选择器
@@ -85,10 +93,10 @@ async def read_material(source: Dict[str, Any], url: str, stage: str, timeout: i
     渲染升级用的 cookie/proxy 也由调用方给（生成链按源、调试链按任务 payload）。
     """
     from backend.jobs.debug_materials import debug_step_material, step_health
-    from core.page_layer import VERDICT_NEEDS_RENDER, material_facts
-
+    from core.page_layer import material_facts
     inputs = dict(source=source, url=url, stage=stage, timeout=timeout,
-                  job_id=job_id, run_dir=run_dir, rejected=rejected)
+                  job_id=job_id, run_dir=run_dir, rejected=rejected,
+                  guard_html=guard_html)
 
     def _stage(**kw: Any) -> StageMaterial:
         return StageMaterial(**inputs, **kw)
@@ -128,28 +136,29 @@ async def read_material(source: Dict[str, Any], url: str, stage: str, timeout: i
     facts = material_facts(page.get("page_layer"), kind)
     stats = (page.get("page_layer") or {}).get("stats")
     upgraded = base._replace(facts=facts, page_stats=stats)
-    # 判成「先渲染」→ 真渲染一次（生成链/调试链同一套）。
-    # 搜索段的「url」是**关键词**不是页面地址，渲染不了，跳过（走原来的搜索）。
-    if facts.get("verdict") == VERDICT_NEEDS_RENDER and stage != "search":
-        from backend.jobs.debug_materials import engine_proxy, upgraded_material
+    # 渲染升级的唯一判据在 `render_step` 里（`material_verdict == needs_render`）：这里不再
+    # 先判一遍——同一条判据两处写，改一处就会分叉。搜索段的「url」是关键词不是地址，跳过。
+    if stage != "search":
+        from backend.jobs.debug_materials import engine_proxy, render_step
         from core.debug_keys import render_key
-        from core.urls import split_url_options
+        from core.urls import RuleCarrier
 
         pseudo = {"id": job_id,
                   "payload": json.dumps({"source": source}, ensure_ascii=False),
                   "result_json": json.dumps(result, ensure_ascii=False)}
-        up = await asyncio.to_thread(
-            upgraded_material, pseudo, job_id, stage,
+        ro = await asyncio.to_thread(
+            render_step, pseudo, job_id, stage,
             cookie=cookie, proxy=proxy or str(engine_proxy(source=source) or ""),
-            run_dir=run_dir / "render")
-        if up and not up.get("skipped"):
+            engine_dir=run_dir / "render", run_dir=run_dir)
+        up = ro.material if ro.status == "upgraded" else None
+        if up:
             rkind = str(up.get("kind") or "")
             rpage = up.get("page") or {}
             rfacts = material_facts(rpage.get("page_layer"), rkind)
             base_for_key = str(up.get("base_url") or "")
             if not base_for_key:
                 raw = str(url)
-                base_for_key = split_url_options(raw[2:] if raw.startswith("--") else raw)[0]
+                base_for_key = RuleCarrier.parse(raw[2:] if raw.startswith("--") else raw, strict=False).selector
             try:
                 rkey = render_key(stage, base_for_key)
             except ValueError:
@@ -168,18 +177,11 @@ async def read_material(source: Dict[str, Any], url: str, stage: str, timeout: i
                 rendered=True,
                 render_unsettled=(settled is False),
             )
-            run_events.append_state(run_dir, "material", "rendered", stage=stage,
-                                    cost_sec=up.get("cost_sec"), material_kind=rkind,
-                                    settled=settled)
             if settled is False:
                 run_events.append_state(
                     run_dir, "material", "unsettled", stage=stage,
                     reason="渲染完成但未稳定（图片地址仍在变），可能是填充中的快照",
                     settle_samples=up.get("settle_samples"))
-        else:
-            run_events.append_state(run_dir, "material", "skipped", stage=stage,
-                                    reason=str((up or {}).get("skipped")
-                                               or "渲染升级没有返回材料"))
     return upgraded
 
 
@@ -271,14 +273,11 @@ async def _debug_once(source: Dict[str, Any], url: str, stage: str, timeout: int
 
 
 def _entry_facts(stage: str, out: Dict[str, Any], cand: Dict[str, Any],
-                 keyword: str = "", book_url: str = "") -> Dict[str, Any]:
-    """从**引擎实际取到的条目**里提裁决证据：条数、样例、关键词命中、同书占比。
+                 keyword: str = "") -> Dict[str, Any]:
+    """从**引擎实际取到的条目**里提搜索证据：条数、样例、关键词命中。
 
-    关键词命中/同书占比只是**证据**，不再是硬判据（模糊搜索、API 型章节地址都会
-    让它们不成立）；硬约束由 `segment_usable` 判。
+    关键词命中只是**证据**，不再是硬判据；toc 的正确性交给正文段确认。
     """
-    from core.quality import _book_token
-
     step = step_of(out, stage, {})
     structured = step.get("structured") or {}
     entries = (structured.get("items") if stage == "search"
@@ -293,27 +292,18 @@ def _entry_facts(stage: str, out: Dict[str, Any], cand: Dict[str, Any],
     want = "".join(str(keyword or "").split()).casefold()
     hits = (sum(1 for n in names if want and want in "".join(n.split()).casefold())
             / len(names)) if names else 0.0
-    token = _book_token(book_url) if stage == "toc" else ""
-    same = (sum(1 for u in urls if token and token in u) / len(urls)) if urls else 0.0
     list_key = "book_list" if stage == "search" else "chapter_list"
     return {"selector": str((cand.get("rules") or {}).get(list_key) or ""),
             "items": len(entries),
             "samples": [{"name": n[:24], "url": u[:60]}
                         for n, u in zip(names, urls)][:3],
-            "keyword_hits": round(hits, 2), "same_book": round(same, 2)}
+            "keyword_hits": round(hits, 2)}
 
 
 
-def _strong_list_evidence(stage: str, facts: Dict[str, Any]) -> bool:
-    """引擎取到的事实是否已经**足以拍板**（够强就不用第二候选、不用裁决）。
-
-    这是可核事实，不是语义猜测：toc 的章节几乎全含书页 id；search 的条目几乎全含
-    搜索词。实测 2026-11-08 包子/benzhu：toc 命中率 100%，省掉一次引擎调用与一次裁决。
-    """
-    items = int(facts.get("items") or 0)
-    if stage == "toc":
-        return items >= 3 and float(facts.get("same_book") or 0) >= 0.8
-    return items >= 2 and float(facts.get("keyword_hits") or 0) >= 0.5
+def _strong_search_evidence(facts: Dict[str, Any]) -> bool:
+    """搜索段：条目几乎全含搜索词时可直接拍板。toc 不再走这里。"""
+    return int(facts.get("items") or 0) >= 2 and float(facts.get("keyword_hits") or 0) >= 0.5
 
 
 
@@ -331,20 +321,105 @@ def _stage_failure(rows: List[Dict[str, Any]], why: str) -> Tuple[str, bool, Lis
     return (("%s：%s" % (head, why)) if why else head), unverified, fail_codes
 
 
+#: 字段终态码 —— **唯一出处**（AGENTS #24：后端出码，取词在消费侧）。
+#: 界面原样显示这五个词，不再自己推断、不再拼文案。
+TERMINAL_STATES = {
+    # 快验通过 ≠ 引擎验收（AGENTS #3）：模型提议只要没跑过引擎，一律未验。
+    "accepted": "unverified",
+    "pending_engine": "unverified",
+    "need_material": "blocked",
+    "no_candidate": "empty",
+    "shape_wrong": "empty",
+    "model_unavailable": "no_rule",
+}
 
-def _weak_list_evidence(stage: str, facts: Dict[str, Any]) -> bool:
-    """单候选时，引擎事实是否**弱到不足以落源**。
 
-    - toc：一半以上章节链接不含书页 id/slug → 多半选中了推荐/日更列表；
-    - search：一半以上书名不含搜索词 → 多半选中了导航/页脚。
+def mark_engine(rows: List[Dict[str, Any]], *, state: str = "",
+                count: Optional[int] = None, count_field: str = "") -> List[Dict[str, Any]]:
+    """只有**真跑过引擎**的验收点能调它：给行打上 `engine_ok`（以及实测条数）。"""
+    for r in rows:
+        if not str(r.get("rule") or "").strip():
+            continue
+        r["engine_ok"] = True
+        if state:
+            r["state"] = state
+        # 条数只属于「列表那条规则」：同候选的 chapter_name/url 不该跟着报 N 条。
+        if count is not None and (not count_field
+                                  or str(r.get("field") or "") == count_field):
+            r["count"] = int(count)
+    return rows
 
-    多候选由裁决看证据；这里管「只有一条、且证据弱」——语义闸移出
-    `segment_usable` 之后，这类单候选原本会直接落源（实测 2026-11-08 benzhu 页脚链接）。
+
+def _inherit_url_options(fill: StageFill, st: "_Stage") -> StageFill:
+    """URL 字段的规则**继承源里原有的选项**（`##$##,{"webView":true}` 之类）。
+
+    候选/模型只提议选择器（`a@href`）。选项属于源的请求策略，落源时必须保留——
+    否则 `webView` 被抹掉，正文规则（`webJs` + `@js:result`）拿到整页 HTML。
+    落点由 `core.autofill.rule_path` 给（唯一一份），这里只做「新规则 + 旧选项」的合并。
     """
-    items = int(facts.get("items") or 0)
-    if stage == "toc":
-        return items >= 2 and float(facts.get("same_book") or 0) < 0.5
-    return items >= 1 and float(facts.get("keyword_hits") or 0) < 0.5
+    from core.autofill import rule_path
+    from core.urls import inherit_rule_options
+
+    source = st.source if isinstance(st.source, dict) else {}
+
+    def fix(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            path = rule_path(st.stage, str(row.get("field") or ""))
+            group, _, key = path.partition(".")
+            holder = source.get(group) if group else None
+            old = (holder or {}).get(key) if isinstance(holder, dict) else ""
+            rule = row.get("rule")
+            if old and rule:
+                merged = inherit_rule_options(rule, old)
+                if merged and merged != rule:
+                    row = {**row, "rule": merged}
+            out.append(row)
+        return out
+
+    alternatives = tuple(fix(list(alt)) for alt in (fill.alternatives or ()))
+    return fill._replace(rows=fix(list(fill.rows)), alternatives=alternatives)
+
+
+def field_states(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """把补全产出的行折成**结果体字段行**：`{field, rule, state[, count]}`。
+
+    证据只认引擎：`engine_ok` 只由 `mark_engine`（真跑过引擎的验收点）打上；
+    `count` 只在该规则能数条目时给。状态取五个之一：
+    `verified`（引擎验过、取到条目）/ `empty`（引擎验过、0 条）/
+    `unverified`（规则已落、没跑过引擎）/ `no_rule`（没生成出规则）/
+    `blocked`（材料不够，写不了）。
+    """
+    out: List[Dict[str, Any]] = []
+    for r in rows or []:
+        rule = str(r.get("rule") or "")
+        count = r.get("count")
+        if str(r.get("state") or ""):
+            state = str(r["state"])
+        elif r.get("fail_code") == "need_material" or r.get("needs_material"):
+            state = "blocked"
+        elif not rule:
+            state = "no_rule"
+        elif r.get("pending_engine") or not r.get("engine_ok"):
+            state = "unverified"
+        elif count is not None and int(count) <= 0:
+            state = "empty"
+        else:
+            state = "verified"
+        row: Dict[str, Any] = {"field": str(r.get("field") or ""), "rule": rule,
+                               "state": state}
+        if str(r.get("why") or ""):
+            row["why"] = str(r["why"])
+        if count is not None and state in ("verified", "empty"):
+            row["count"] = int(count)
+        out.append(row)
+    return out
+
+
+
+def _weak_search_evidence(facts: Dict[str, Any]) -> bool:
+    """搜索段：书名一半以上不含搜索词时，多半选中了导航/页脚。toc 不在这里判。"""
+    return int(facts.get("items") or 0) >= 1 and float(facts.get("keyword_hits") or 0) < 0.5
 
 
 #: 写 `loginCheckJs` 的提示词。**要点是给出可执行的条件，而不是只摆一份样例材料**：
@@ -382,57 +457,236 @@ async def _probe_candidate(st: _Stage, rows: List[Dict[str, Any]], probe_url: st
     return out, bool(ok), str(why or "")
 
 
+def _content_probe_url(st: _Stage, has_webjs: bool) -> Tuple[str, str]:
+    """正文步探针地址：条件只从 core.request_context 取（debug/verify/apply 同一份）。
 
-async def _fill_list(st: _Stage) -> Optional[StageFill]:
-    """列表段（search/toc）：确定性候选**逐条交引擎验硬约束**（语义只作证据）；
-    多条通过时由 agent 在验过的候选里选，选不出来按旧谓词偏好回退并标注。
-
-    ``None`` = 没有可落源的候选，调用方继续走模型补全。
+    裸地址会被 App 当书 URL（@js:result 不执行）；源里这步带 webView 或用了 webJs
+    时，探针必须同样挂 webView，否则「验过」的是另一份材料（JSON vs HTML）。
     """
-    from core.repair.arbiter import pick_entries
+    from core import request_context
+
+    ctx = request_context.effective_request(
+        st.stage, st.source, material_kind=st.kind, rendered=st.rendered,
+        url=st.url, base_url=st.base_url, has_webjs=has_webjs)
+    return ctx.key, ctx.error
+
+
+def _mark_content_failed(rows: List[Dict[str, Any]], why: str) -> None:
+    """把正文相关行判失败：清规则文本（不落已知不可用的规则），标 content_shape。"""
+    for r in rows:
+        if not r or r.get("field") not in ("content", "webJs"):
+            continue
+        r["rule"] = ""
+        r["ai_failed"] = True
+        r["fail_code"] = "content_shape"
+        r["reason"] = str(why or "正文不可读")
+
+
+def _probe_images_for(source, base_url, stage, out, facts=None):
+    """图片源正文：抽出实际 <img src> 交给 image_probe（只作事实，不在这里判坏）。"""
+    import re as _re
+
+    if int((source or {}).get("bookSourceType") or 0) != 2:
+        return None
+    structured = (step_of(out, stage, {}) or {}).get("structured") or {}
+    text = str(structured.get("content") or "")
+    urls = _re.findall(r'<img[^>]+src="([^"]+)"', text)
+    if not urls:
+        urls = _re.findall(r'https?://[^\s"\'<>]+', text)
+    if not urls:
+        return None
+    from core.image_probe import probe_source_images
+
+    return probe_source_images(source, urls, page_url=base_url or "", facts=facts)
+
+
+def _probe_content_images(st: _Stage, out: Dict[str, Any]):
+    return _probe_images_for(st.source, st.base_url or str(st.url), st.stage, out, st.facts)
+
+
+def _content_outcome(probe, webjs, content, *, shape_verified: bool = False) -> Dict[str, Any]:
+    if probe is None:
+        return {"status": "usable", "why": "引擎验收通过", "required_header": {}}
+    fact = probe.fact
+    outcome = {"status": fact.verdict, "why": fact.note,
+               "required_header": dict(fact.required_header),
+               "img_probe": {"verdict": fact.verdict, "note": fact.note,
+                             "required_header": dict(fact.required_header),
+                             "evidence": fact.evidence[:6]}}
+    if fact.verdict == "usable" and fact.required_header:
+        if probe.header_error:
+            outcome["header_error"] = probe.header_error
+        elif probe.merged_header:
+            outcome["merged_header"] = probe.merged_header
+    # unverifiable 是“本机打不开图片”，不是“规则形状未验”。
+    # 规则形状已由引擎验过时，保留 accepted；图片可达性单独作为 warning。
+    if fact.verdict == "unverifiable" and not shape_verified:
+        for r in (webjs, content):
+            if r is not None:
+                r["pending_engine"] = True
+    return outcome
+
+
+def content_outcome_for(source, base_url, stage, out, facts=None, *,
+                        shape_verified: bool = False) -> Dict[str, Any]:
+    """给生成链/其它调用方用：**只做图片能力探测**并归一为 outcome（不跑引擎）。
+
+    ``shape_verified`` 是调用方对这轮的**声明**：引擎已经验过规则形状时才传 True；
+    本函数自己不跑引擎，不能替调用方假设。传 False 时图片不可达会把规则标成
+    `pending_engine`（未验证），而不是悄悄当成已验过。
+    """
+    return _content_outcome(_probe_images_for(source, base_url, stage, out, facts), None, None,
+                            shape_verified=bool(shape_verified))
+
+
+async def verify_content_step(st: _Stage, rows: List[Dict[str, Any]], *,
+                              pre_ok: bool = False, out: Optional[Dict[str, Any]] = None
+                              ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """正文验收三态：usable / unverifiable / failed。pre_ok=True 表示引擎已验过、不再重跑。"""
+    content = next((r for r in rows if r.get("field") == "content" and r.get("rule")), None)
+    if not content:
+        return rows, {"status": "absent", "why": "没有可验的 content 规则", "required_header": {}}
+    webjs = next((r for r in rows if r.get("field") == "webJs" and r.get("rule")), None)
+    if pre_ok and out is not None:
+        mark_engine([r for r in (webjs, content) if r is not None])
+        return rows, _content_outcome(_probe_content_images(st, out), webjs, content,
+                                      shape_verified=True)
+    probe_url, opt_why = _content_probe_url(st, bool(webjs))
+    if opt_why:
+        return rows, {"status": "failed", "why": opt_why, "required_header": {}}
+    probe_rows = [{"field": "content", "rule": str(content["rule"])}]
+    if webjs:
+        probe_rows.insert(0, {"field": "webJs", "rule": str(webjs["rule"])})
+    out, ok, why = await _probe_candidate(st, probe_rows, probe_url, rule=str(content["rule"]))
+    if not ok:
+        _mark_content_failed([webjs, content], why)
+        mark_engine([r for r in (webjs, content) if r is not None], state="empty")
+        run_events.append_state(st.run_dir, 'candidate', 'skipped', stage=st.stage,
+                                reason="正文验收不过：%s" % str(why or "")[:120])
+        return rows, {"status": "failed", "why": str(why or ""), "required_header": {}}
+    mark_engine([r for r in (webjs, content) if r is not None])
+    return rows, _content_outcome(_probe_content_images(st, out), webjs, content,
+                                  shape_verified=True)
+
+
+async def _probe_list_candidates(st: _Stage, *, stop_on_strong: bool = False,
+                                candidates: Optional[List[Dict[str, Any]]] = None):
+    """列表候选逐条交引擎验；返回 (通过项, 命中的强证据项)。
+
+    ``candidates`` 给定时用它（目录段要先过「换一本书还成立吗」的守卫，再交引擎）。
+    """
     from core.repair.list_candidates import list_candidates
 
     stage, run_dir = st.stage, st.run_dir
     kw = str(st.url) if stage == "search" else ""
     passed: List[Dict[str, Any]] = []
-    # 预算：最多验 2 条（每条一次引擎）。候选已按条目数/前缀排序；
-    # 第一条证据够强就早退——不用第二候选，也不用裁决。
-    for cand in list_candidates(stage, st.html, keyword=kw)[:2]:
+    pool = candidates if candidates is not None else list_candidates(stage, st.html, keyword=kw)
+    for cand in pool[:2]:
         rows = [{"field": k, "rule": v, "why": cand["why"]}
                 for k, v in cand["rules"].items()]
         probe_out, ok, _why = await _probe_candidate(st, rows, st.url)
-        facts = _entry_facts(stage, probe_out, cand, keyword=kw,
-                             book_url=str(st.url) if stage == "toc" else "")
-        run_events.append_state(run_dir, 'candidate', 'tried', stage=stage, selector=facts["selector"][:60], items=facts["items"], ok=bool(ok), keyword_hits=facts["keyword_hits"], same_book=facts["same_book"])
+        facts = _entry_facts(stage, probe_out, cand, keyword=kw)
+        run_events.append_state(run_dir, 'candidate', 'tried', stage=stage, selector=facts["selector"][:60], items=facts["items"], ok=bool(ok), keyword_hits=facts["keyword_hits"])
         if not ok:
             continue
+        list_key = "book_list" if stage == "search" else "chapter_list"
+        mark_engine(rows, count=int(facts.get("items") or 0), count_field=list_key)
         passed.append({"cand": cand, "rows": rows, "out": probe_out,
                        "facts": facts})
-        if _strong_list_evidence(stage, facts):
-            run_events.append_state(run_dir, 'candidate', 'strong', stage=stage, items=facts["items"])
-            return StageFill(passed[-1]["out"], passed[-1]["rows"], verified=True)
+        if stop_on_strong and _strong_search_evidence(facts):
+            return passed, passed[-1]
+    return passed, None
+
+
+
+
+async def _fill_toc(st: _Stage) -> Optional[StageFill]:
+    """目录：候选顺序先试，正文失败再回退其余候选。"""
+    from core.repair.list_candidates import (css_holds_on, data_criterion_rule,
+                                            list_candidates)
+
+    cands = list_candidates("toc", st.html)
+    # 跨页证据由**调用方**带进来（只有生成链有书单）：这里只做纯判断，不抓网络。
+    if cands and st.guard_html:
+        shaped: List[Dict[str, Any]] = []
+        for cand in cands:
+            if css_holds_on(st.guard_html, cand.get("rules") or {}):
+                shaped.append(cand)
+                continue
+            from core.repair.dom import shape_selector
+            from bs4 import BeautifulSoup
+
+            rule = str((cand.get("rules") or {}).get("chapter_list") or "")
+            container = rule.partition(" > ")[0]
+            el = (BeautifulSoup(st.html, "html.parser").select_one(container)
+                  if container else None)
+            shape = shape_selector(el) if el is not None else ""
+            if not shape:
+                continue
+            shaped.append({**cand,
+                           "rules": {**(cand.get("rules") or {}),
+                                     "chapter_list": data_criterion_rule(shape)},
+                           "why": "%s；换一本书站不住，改用按数据取最完整容器" % cand.get("why")})
+            run_events.append_state(st.run_dir, 'candidate', 'fallback', stage=st.stage,
+                                    reason="目录容器换书不成立，改用数据判据")
+        seen = set()
+        cands = []
+        for cand in shaped:
+            text = str((cand.get("rules") or {}).get("chapter_list") or "")
+            if text in seen:
+                continue
+            seen.add(text)
+            cands.append(cand)
+    passed, _ = await _probe_list_candidates(st, candidates=cands)
+    if not passed:
+        return None
+    alternatives = tuple(p["rows"] for p in passed[1:])
+    run_events.append_state(st.run_dir, 'candidate', 'provisional', stage=st.stage,
+                            index=1, options=len(passed),
+                            alternatives=len(alternatives))
+    return StageFill(passed[0]["out"], passed[0]["rows"], verified=True,
+                     provisional=True, alternatives=alternatives)
+
+
+async def _fill_search(st: _Stage) -> Optional[StageFill]:
+    """搜索：条目命中搜索词时可直接拍板，否则交给裁决或按命中率回退。"""
+    from core.repair.arbiter import pick_search_entries
+
+    passed, strong = await _probe_list_candidates(st, stop_on_strong=True)
+    if strong is not None:
+        run_events.append_state(st.run_dir, 'candidate', 'strong',
+                                stage=st.stage, items=strong["facts"]["items"])
+        return StageFill(strong["out"], strong["rows"], verified=True)
     if len(passed) == 1:
         facts = passed[0]["facts"]
-        if _weak_list_evidence(stage, facts):
-            # 单候选但证据弱：**不落源**，把这一事实交出去，让模型带着关键词再试
-            # （提示词已带「本次搜索关键词」）；模型也不给就如实停（原因码在事件里）。
-            run_events.append_state(run_dir, 'candidate', 'weak', stage=stage, items=facts["items"], keyword_hits=facts["keyword_hits"], same_book=facts["same_book"])
+        if _weak_search_evidence(facts):
+            run_events.append_state(st.run_dir, 'candidate', 'weak', stage=st.stage,
+                                    items=facts["items"], keyword_hits=facts["keyword_hits"])
         else:
-            run_events.append_state(run_dir, 'candidate', 'accepted', stage=stage, index=1, options=1)
+            run_events.append_state(st.run_dir, 'candidate', 'accepted',
+                                    stage=st.stage, index=1, options=1)
             return StageFill(passed[0]["out"], passed[0]["rows"], verified=True)
     if len(passed) > 1:
-        pick = await pick_entries(stage, [p["facts"] for p in passed],
-                                  {"keyword": kw})
+        kw = str(st.url)
+        pick = await pick_search_entries([p["facts"] for p in passed], keyword=kw)
         if pick is not None and 0 <= pick < len(passed):
-            run_events.append_state(run_dir, 'candidate', 'accepted', stage=stage, index=pick + 1, options=len(passed))
+            run_events.append_state(st.run_dir, 'candidate', 'accepted',
+                                    stage=st.stage, index=pick + 1, options=len(passed))
             return StageFill(passed[pick]["out"], passed[pick]["rows"], verified=True)
-        # 裁决不可用时的回退偏好：旧谓词降级成「排序依据」，不再当硬判据
-        evidence_key = "keyword_hits" if stage == "search" else "same_book"
         pick = max(range(len(passed)),
-                   key=lambda i: passed[i]["facts"].get(evidence_key) or 0)
-        run_events.append_state(run_dir, 'candidate', 'fallback', stage=stage, reason="裁决不可用（超时/解析失败）", index=pick + 1, options=len(passed))
+                   key=lambda i: passed[i]["facts"].get("keyword_hits") or 0)
+        run_events.append_state(st.run_dir, 'candidate', 'fallback',
+                                stage=st.stage, reason="裁决不可用（超时/解析失败）",
+                                index=pick + 1, options=len(passed))
         return StageFill(passed[pick]["out"], passed[pick]["rows"], verified=True)
     return None
+
+
+async def _fill_list(st: _Stage) -> Optional[StageFill]:
+    """列表段入口：search 走裁决，toc 走正文确认。"""
+    if st.stage == "toc":
+        return await _fill_toc(st)
+    return await _fill_search(st)
 
 
 
@@ -446,7 +700,6 @@ async def _fill_content(st: _Stage) -> Optional[StageFill]:
     from core.proxy_policy import proxy_for_source
     from core.repair.arbiter import pick_content
     from core.repair.content_shapes import candidates as content_candidates
-    from core.debug_keys import build_key
 
     stage, run_dir = st.stage, st.run_dir
     raw_url = str(st.url)[2:] if str(st.url).startswith("--") else str(st.url)
@@ -457,7 +710,14 @@ async def _fill_content(st: _Stage) -> Optional[StageFill]:
 
     tried = {str(e.get("rule") or "") for e in (st.rejected or [])}
     passed: List[Dict[str, Any]] = []
-    cand_list = content_candidates(st.html, raw_url, fetch_js=_fetch_js)
+    # 只有「材料确为 json_body、且源里这一步不走 webView/渲染」才用 JSON 解析候选；
+    # 否则 JSON 解析规则在保存后的源上会拿到 HTML（实测漫画团：Unexpected token <）。
+    from core import request_context
+
+    json_ok = request_context.json_candidate_allowed(
+        st.kind, st.source, st.stage, rendered=st.rendered)
+    cand_list = content_candidates(st.html, raw_url, fetch_js=_fetch_js,
+                                   runtime=st.runtime, json_ok=json_ok)
     for cand in cand_list[:2]:
         if str(cand.get("content") or "") in tried:
             continue
@@ -468,21 +728,14 @@ async def _fill_content(st: _Stage) -> Optional[StageFill]:
         if cand.get("webJs"):
             rows.insert(0, {"field": "webJs", "rule": cand["webJs"],
                             "why": cand.get("why") or ""})
-        probe_url = str(st.url)
-        # content 段必须从章节点起跑（App 靠 key 的 `--` 前缀分派）；只给详情/章节
-        # 裸地址会被当书 URL，content 规则根本不会执行，webJs 也就无从派生正文。
-        probe_url = build_key("content", probe_url)
-        if cand.get("webJs"):
-            from core.urls import ensure_option
-
-            after, _state, why = ensure_option(probe_url, "webView", True)
-            if why:
-                raise RuntimeError("这一页的地址带了解不出的选项：%s" % why)
-            probe_url = after
+        probe_url, opt_why = _content_probe_url(st, bool(cand.get("webJs")))
+        if opt_why:
+            raise RuntimeError("这一页的地址带了解不出的选项：%s" % opt_why)
         out, ok, why = await _probe_candidate(
             st, rows, probe_url, rule=str(cand.get("content") or ""))
         run_events.append_state(run_dir, 'candidate', 'tried', stage=stage, selector=str(cand.get("selector") or "")[:60], images=(cand.get("facts") or {}).get("images"), ok=bool(ok), why=str(why or "")[:80])
         if ok:
+            mark_engine(rows)
             passed.append({"cand": cand, "rows": rows, "out": out})
     if len(passed) == 1:
         run_events.append_state(run_dir, 'candidate', 'accepted', stage=stage, shape=passed[0]["cand"]["shape"])
@@ -494,42 +747,46 @@ async def _fill_content(st: _Stage) -> Optional[StageFill]:
             return StageFill(passed[pick]["out"], passed[pick]["rows"], verified=True)
         run_events.append_state(run_dir, 'candidate', 'fallback', stage=stage, reason="裁决不可用（超时/解析失败）", options=len(passed))
         return StageFill(passed[0]["out"], passed[0]["rows"], verified=True)
+    if st.kind == "rendered_dom":
+        runtime = st.runtime if isinstance(st.runtime, dict) else {}
+        page_vars = runtime.get("page_vars") if isinstance(runtime.get("page_vars"), dict) else {}
+        if not page_vars:
+            return StageFill({}, [], "当前渲染页没有正文数据，不调用模型")
     return None
 
 
 
-async def _derive_content_for_webjs(st: _Stage, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+async def _derive_content_for_webjs(st: _Stage, rows: List[Dict[str, Any]]
+                                      ) -> Tuple[List[Dict[str, Any]], bool]:
     """A′：`webJs` 只取数；跑一次 `@js:result` 看真实输出，按形状派生 `content`。
 
     这一步的内容只在页面运行时/加密里时，content 让模型写会去猜 `result` 的形状
     （实测把 URL 字符串当 `{html,images}` → 内容为空）。这里用引擎观察 webJs 的
     真实产出再派生：HTML/文本→`@js:result`；**裸地址行 → 判失败**（webJs 必须直接产最终 `<img>` 正文）。
     """
-    from core.debug_keys import render_key
     from core.repair.content_shapes import derive_content_from_result
 
     webjs = next((r for r in rows
                   if r.get("field") == "webJs" and r.get("rule")), None)
     if not webjs:
-        return rows
-    from core.debug_keys import build_key
-
-    probe_url = str(st.url)
-    if not st.rendered:
-        try:
-            probe_url = render_key(st.stage, str(st.base_url or ""))
-        except ValueError:
-            probe_url = str(st.url)
-    # A′ 自己的探针也要用「正文步」key：裸地址会被 App 当书 URL，
-    # @js:result 不会执行，结果永远是空（实测 koudai 正文补全）。
-    probe_url = build_key(st.stage, probe_url)
+        return rows, False
+    probe_url, opt_why = _content_probe_url(st, True)
+    if opt_why:
+        _mark_content_failed([webjs], opt_why)
+        run_events.append_state(st.run_dir, 'candidate', 'skipped', stage=st.stage, reason=opt_why[:120])
+        return rows, False
     probe_rows = [{"field": "webJs", "rule": str(webjs["rule"])},
                   {"field": "content", "rule": "@js:result"}]
-    out, _ok, _why = await _probe_candidate(st, probe_rows, probe_url, rule="@js:result")
+    out, ok, why = await _probe_candidate(st, probe_rows, probe_url, rule="@js:result")
     raw = str((step_of(out, st.stage, {}).get("structured") or {}).get("content") or "")
     if not raw.strip():
         run_events.append_state(st.run_dir, 'candidate', 'skipped', stage=st.stage, reason="webJs 的 @js:result 输出为空，无法派生 content")
-        return rows
+        return rows, False
+    if not ok:
+        _mark_content_failed([webjs], why)
+        run_events.append_state(st.run_dir, 'candidate', 'skipped', stage=st.stage,
+                                reason="webJs 产出的结果不是可读正文：%s" % str(why or "")[:120])
+        return rows, False
     rule = derive_content_from_result(raw)
     if not rule:
         run_events.append_state(st.run_dir, "candidate", "skipped", stage=st.stage,
@@ -545,7 +802,7 @@ async def _derive_content_for_webjs(st: _Stage, rows: List[Dict[str, Any]]) -> L
     for k in ("ai_failed", "fail_code", "reason", "needs_material"):
         content.pop(k, None)
     run_events.append_state(st.run_dir, 'candidate', 'derived', stage=st.stage, content_rule=rule[:40], observed_len=len(raw))
-    return rows
+    return rows, True
 
 
 
@@ -607,9 +864,10 @@ async def _fill_model(st: _Stage, *, on_event: Optional[Callable[..., None]] = N
                 if not (r.get("field") == "content"
                         and content_placeholder_reason(st.html, r.get("rule")))]
 
+    derived_ok = False
     if stage == "content" and any(r.get("field") == "webJs" and r.get("rule")
                                   for r in rows):
-        rows = await _derive_content_for_webjs(st, rows)
+        rows, derived_ok = await _derive_content_for_webjs(st, rows)
     run_events.append_state(run_dir, 'ai_call', 'done', stage=stage, written=len(rows), budget=out.get("budget") or {})
     reason = str((out.get("budget") or {}).get("model_stop") or "")
     if not reason:
@@ -620,7 +878,8 @@ async def _fill_model(st: _Stage, *, on_event: Optional[Callable[..., None]] = N
     needs_webview = stage == "content" and any(
         str(r.get("field") or "") == "webJs" and str(r.get("rule") or "").strip()
         for r in rows)
-    return StageFill(st.result2, rows, reason, needs_webview=needs_webview)
+    return StageFill(st.result2, rows, reason, verified=bool(derived_ok),
+                     needs_webview=needs_webview)
 
 
 
@@ -634,6 +893,10 @@ async def plan_stage(st: StageMaterial, *,
     只读 ``st``，不改源；``on_event``/``on_llm`` 由 job 适配层提供（调试 job 用自己
     的事件账/llm 账；生成链不传，默认写本任务运行目录）。
     """
+    # 材料被站点拦住（验证页/挑战页，不是站点数据）：**不按这份材料写规则**。
+    # 这条判据放这里，是因为它读的就是材料事实；放在各个 job 里会让同一条判据散成两份。
+    if st.blocked:
+        return StageFill(st.result, [], blocked=st.blocked)
     fill: Optional[StageFill] = None
     if st.stage in ("search", "toc") and not st.rejected:
         fill = await _fill_list(st)
@@ -654,4 +917,5 @@ async def plan_stage(st: StageMaterial, *,
             notes.append("材料侧：" + "、".join(evidence))
         if notes:
             fill = fill._replace(reason=("%s；%s" % (fill.reason, "；".join(notes)))[:300])
-    return fill
+    # URL 选项是源的请求策略：任何一条补全路径（候选/模型）都要把它继承回来。
+    return _inherit_url_options(fill, st)

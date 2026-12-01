@@ -48,7 +48,7 @@ export function runFacts({ run = null, page = null } = {}) {
     });
   }
   const origin = materialOrigin(page);
-  if (origin) tokens.push({ text: "材料：" + origin.label, hint: origin.hint || "" });
+  if (origin) tokens.push({ text: "来源：" + origin.label, hint: origin.hint || "" });
   const render = renderLine(page);
   if (render) tokens.push({ text: render.text, hint: render.hint || "" });
   const login = loginFact(run);

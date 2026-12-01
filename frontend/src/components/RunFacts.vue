@@ -22,7 +22,7 @@ const tokens = computed(() => {
   const m = props.material;
   if (!m) return list;
   const text = m.ready ? String(m.text || "") : String(m.hint || "");
-  return text ? [{ text: "调试：" + text, hint: "" }, ...list] : list;
+  return text ? [{ text: "材料：" + text, hint: "" }, ...list] : list;
 });
 </script>
 

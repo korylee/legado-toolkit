@@ -191,6 +191,9 @@ def image_content_reason(text: str) -> str:
     lazy = _lazy_placeholder_reason(text)
     if lazy:
         return lazy
+    blob_only = [u for u in urls if u.lower().startswith(("blob:", "data:"))]
+    if blob_only and not [u for u in urls if u.lower().startswith(("http://", "https://"))]:
+        return "正文只有浏览器临时图片地址（%s），App 无法加载" % blob_only[0][:60]
     placeholders = [u for u in urls if _PLACEHOLDER_IMG_RE.search(u)]
     if placeholders:
         return "正文只有占位图（%s），没有读到真实图片" % placeholders[0][:60]
@@ -537,23 +540,31 @@ def chapters_off_site(chapters: Any, site_url: str) -> bool:
     return off * 2 >= len(urls)
 
 
-#: 书页路径里的通用末段：它们不是「书的 id/slug」，拿它们做相关性 token 会误判。
-_GENERIC_PATH_TOKENS = {
-    "chapters", "chapter", "list", "toc", "index", "info", "page", "comic",
-    "book", "manga", "read", "search", "home", "detail", "view",
-}
+def chapters_are_book_siblings(chapters: Any, book_url: str) -> bool:
+    """章节链接是不是与书页同级的其他书（推荐卡片），而不是本书章节。
 
+    判据只有形状：绝对化后路径段数与书页相同、父路径也相同。真章节要么更深
+    （/book/123/1.html），要么在另一条路径下（/chapter/123/456）。
+    实测 2026-11-30 天天看：目录选中猜你喜欢，章节地址全是 /manhua/<别的书 id>。
+    """
+    from urllib.parse import urljoin, urlsplit
 
-def _book_token(page_url: str) -> str:
-    """从书页地址里取「书的 id/slug」：路径末段去扩展名，太短或通用词返回空。"""
-    from urllib.parse import urlsplit
-
-    path = urlsplit(str(page_url or "")).path.rstrip("/")
-    last = path.rsplit("/", 1)[-1] if path else ""
-    last = re.sub(r"\.(?:html?|php|shtml)$", "", last, flags=re.I)
-    if len(last) < 4 or last.lower() in _GENERIC_PATH_TOKENS:
-        return ""
-    return last
+    if not isinstance(chapters, list) or not chapters or not str(book_url or "").strip():
+        return False
+    base = str(book_url)
+    book_parts = [p for p in urlsplit(base).path.split("/") if p]
+    if not book_parts:
+        return False
+    urls = [str(c.get("chapter_url") or c.get("url") or "").strip()
+            for c in chapters if isinstance(c, dict)]
+    urls = [u for u in urls if u]
+    if not urls:
+        return False
+    for url in urls:
+        parts = [p for p in urlsplit(urljoin(base, url)).path.split("/") if p]
+        if len(parts) != len(book_parts) or parts[:-1] != book_parts[:-1]:
+            return False
+    return True
 
 
 def interstitial_marker(html: str) -> str:
@@ -963,7 +974,7 @@ STAGE_ENTRY = {
 
 def segment_usable(stage: str, result: Any, site_url: str = "",
                    source_type: Optional[int] = None,
-                   rule: str = "") -> Tuple[bool, str]:
+                   rule: str = "", book_url: str = "") -> Tuple[bool, str]:
     """这一段**验收通过了吗**：返回 ``(通过, 原因)``。空串原因 = 通过。
 
     判据全是引擎侧的现成事实（``steps[].verdict`` 与 ``structured``），不另设一套：
@@ -984,13 +995,19 @@ def segment_usable(stage: str, result: Any, site_url: str = "",
     ``source_type`` / ``rule`` 是**可选**的：不给就退回旧行为（只判 ``verdict`` +
     ``STAGE_ENTRY``）——老调用方零影响，也让「正文形态」这一档的启用点显式可见。
 
-    **语义类（书名含关键词 / 章节同书）不在这里当硬闸**：它们是候选裁决的证据
-    （`backend.jobs.generate_source_job._entry_facts` 的 `keyword_hits` / `same_book`），
-    因为模糊搜索、API 型地址都会让命中率不成立——用它判死会把好源判坏（AGENTS #4）。
+    **语义类（关键词命中）不在这里当硬闸**：它只是搜索候选的证据
+    （`backend.jobs.generate_source_job._entry_facts` 的 `keyword_hits`），
+    因为模糊搜索会让命中率不成立——用它判死会把好源判坏（AGENTS #4）。
     """
     if not isinstance(result, dict):
         return False, "没有拿到调试结果"
     step = step_of(result, stage, {})
+    if stage == "toc" and not book_url:
+        book_items = (step_of(result, "bookUrl", {}).get("structured") or {}).get("items") or []
+        for row in book_items:
+            if isinstance(row, dict) and row.get("book_url"):
+                book_url = str(row["book_url"])
+                break
     verdict = str(step.get("verdict") or "")
     if verdict != "pass":
         return False, str(step.get("detail")
@@ -1012,7 +1029,9 @@ def segment_usable(stage: str, result: Any, site_url: str = "",
                or structured.get("chapter_list") or [])
     if site_url and entries_point_home(entries, site_url):
         return False, "解析出的条目指向站点首页——容器选到了导航栏，不是书/章节列表"
-    if stage == "toc" and chapters_off_site(
-            structured.get("chapters") or structured.get("chapter_list"), site_url):
+    chapters = structured.get("chapters") or structured.get("chapter_list")
+    if stage == "toc" and chapters_are_book_siblings(chapters, book_url):
+        return False, "章节链接全是与书页同级的其他书（推荐卡片），不是本书章节"
+    if stage == "toc" and chapters_off_site(chapters, site_url):
         return False, "章节链接大多指向站外——容器选到了推荐位，不是本书目录"
     return True, ""

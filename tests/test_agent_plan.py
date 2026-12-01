@@ -285,6 +285,7 @@ class AgentPlanRouteTests(unittest.TestCase):
         self.assertEqual(out["probe"], {"kind": "jvm", "render": True})
 
 
+
 class FrontendWordTableParityTests(unittest.TestCase):
     """跨语言契约：后端出的**缺口码**，前端消费方必须逐项覆盖。
 

@@ -37,7 +37,7 @@ _LIST_PROMPT = """下面每组条目都已通过引擎验证「能取到」。�
 
 【判断依据】
 - %s
-- 条目名应与搜索词相关；链接应属于同一本书/同一目录；
+- 条目名应与搜索词相关；链接应是书籍详情页；
 - 导航、帮助、页脚、推荐位、日更榜都不是目标列表。
 
 【候选】
@@ -46,12 +46,8 @@ _LIST_PROMPT = """下面每组条目都已通过引擎验证「能取到」。�
 只输出 JSON：{"index": 1, "reason": "一句话理由"}；判断不了就 {"index": 0}。
 """
 
-_LIST_ROLE = {
-    "search": ("找出**搜索结果里的书**（不是导航/页脚链接）",
-               "书名应包含搜索词，链接应是书籍详情页"),
-    "toc": ("找出**这本书的目录**（不是推荐位/日更榜）",
-            "章节名应是章节标题，章节链接应属于这本书（含书页路径里的 id/slug）"),
-}
+_ROLE = "找出**搜索结果里的书**（不是导航/页脚链接）"
+_HINT = "书名应包含搜索词，链接应是书籍详情页"
 
 
 def _option_lines(options: List[Dict[str, Any]]) -> str:
@@ -108,32 +104,29 @@ def _entry_lines(options: List[Dict[str, Any]]) -> str:
                                        str(s.get("url") or "")[:48])
                          for s in samples[:3] if isinstance(s, dict))
         lines.append(
-            "%d. 容器=%s；条数=%s；样例：%s；关键词命中=%s；同书=%s；站外=%s"
+            "%d. 容器=%s；条数=%s；样例：%s；关键词命中=%s；站外=%s"
             % (i, str(opt.get("selector") or "")[:60], opt.get("items"),
                shown or "（无）",
                "%d%%" % round(100 * float(opt.get("keyword_hits") or 0)),
-               "%d%%" % round(100 * float(opt.get("same_book") or 0)),
                "%d%%" % round(100 * float(opt.get("off_site") or 0))))
     return "\n".join(lines)
 
 
-async def pick_entries(stage: str, options: List[Dict[str, Any]],
-                       context: Optional[Dict[str, Any]] = None,
-                       timeout: float = 30.0) -> Optional[int]:
-    """列表段（search/toc）裁决：返回 **0 基**下标；``None`` = 不裁决。
+async def pick_search_entries(options: List[Dict[str, Any]], *,
+                           keyword: str = "", timeout: float = 30.0) -> Optional[int]:
+    """搜索段候选裁决：返回 **0 基**下标；``None`` = 不裁决。
 
-    关键词命中、章节是否含书页 id 这些**不再当硬判据**，只作为证据交 here 判断
-    （它们是词法/弱结构信号，模糊搜索或 API 型章节地址都可能不满足）。
+    关键词命中只是证据，不当硬判据；模糊搜索时模型自行判断。
     """
     if len(options) < 2:
         return 0 if options else None
-    role, hint = _LIST_ROLE.get(stage, ("找出正确的列表", "综合判断"))
-    kw = str((context or {}).get("keyword") or "").strip()
+    hint = _HINT
+    kw = str(keyword or "").strip()
     if kw:
         hint = "%s；本次搜索词是「%s」" % (hint, kw)
     from core.repair.llm import LLMClient
 
-    prompt = _LIST_PROMPT % (role, hint, _entry_lines(options))
+    prompt = _LIST_PROMPT % (_ROLE, hint, _entry_lines(options))
     try:
         text = await asyncio.wait_for(
             LLMClient().chat(_LIST_SYSTEM, prompt, temperature=0), timeout=timeout)

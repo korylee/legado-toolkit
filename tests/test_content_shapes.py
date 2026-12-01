@@ -4,7 +4,8 @@ import base64
 import unittest
 
 from core.repair.content_shapes import (candidates, content_value_is_structural,
-                                         detect, detect_api_images, rule_for)
+                                         detect, detect_api_images,
+                                         detect_json_images, detect_runtime_images, rule_for)
 
 URLS = ["https://img.example.com/%d.jpg" % i for i in range(12)]
 B64 = base64.b64encode("$qingtiandy$".join(URLS).encode()).decode()
@@ -173,6 +174,62 @@ class CandidatesTests(unittest.TestCase):
     def test_none_when_nothing_matches(self):
         self.assertEqual(candidates("<p>hi</p>", "https://x/1",
                                     fetch_js=lambda u: ""), [])
+
+
+
+class JsonRuntimeImageTests(unittest.TestCase):
+    def test_json_images_detected_and_rule(self):
+        import json
+        body = json.dumps({"cdnurl": "", "chapter_images": URLS,
+                           "comic_image": "https://tu/x.webp"})
+        got = detect_json_images(body)
+        self.assertEqual((got["shape"], got["key"]), ("json_images", "chapter_images"))
+        rule = rule_for(got)["content"]
+        self.assertTrue(rule.startswith("@js:"))
+        self.assertIn("chapter_images", rule)
+
+    def test_runtime_images_needs_owner(self):
+        rt = {"globals": [{"name": "params", "keys": ["chapter_images"]}],
+              "page_vars": {"chapter_images": {"type": "Array", "n": len(URLS),
+                                               "first": URLS[0]}}}
+        got = detect_runtime_images(rt)
+        self.assertEqual((got["obj"], got["key"]), ("params", "chapter_images"))
+        webjs = rule_for(got)["webJs"]
+        self.assertTrue(webjs.startswith("result = "))
+        self.assertIn("chapter_images", webjs)
+        # 没有明确属主：不写死变量名，宁可不认（回退模型）
+        self.assertIsNone(detect_runtime_images(
+            {"page_vars": {"x": {"type": "Array", "n": 9, "first": URLS[0]}},
+             "globals": []}))
+
+    def test_json_images_gated_by_flag(self):
+        """json_body 候选可被 json_ok=False 关掉（源走 webView 时不能用 JSON 解析）。"""
+        import json
+        body = json.dumps({"chapter_images": URLS})
+        self.assertEqual(candidates(body, "https://x/chapter/1", json_ok=False), [])
+        self.assertEqual(candidates(body, "https://x/chapter/1", json_ok=True)[0]["shape"],
+                         "json_images")
+
+    def test_json_images_prefers_nonempty_array(self):
+        """空数组（chapter_local_images）不参与，选到有真地址的 chapter_images。"""
+        import json
+        body = json.dumps({"chapter_local_images": [], "images_base64": False,
+                           "chapter_images": URLS})
+        got = detect_json_images(body)
+        self.assertEqual(got["key"], "chapter_images")
+        self.assertFalse(got["b64"])
+
+    def test_json_images_base64_gateway_uses_host(self):
+        """images_base64=True 且值是裸 base64：规则用 images_hosts + '/' + 值。"""
+        import json
+        body = json.dumps({"images_base64": True,
+                           "images_hosts": ["https://two.mhpic.net"],
+                           "chapter_images": ["L3Njb21pYy93b3hpYW5n", "L3Njb21pYy93b3hpYW4y"]})
+        got = detect_json_images(body)
+        self.assertEqual((got["b64"], got["host"]), (True, "https://two.mhpic.net"))
+        rule = rule_for(got)["content"]
+        self.assertIn("two.mhpic.net", rule)
+        self.assertIn("chapter_images", rule)
 
 
 if __name__ == "__main__":

@@ -22,7 +22,7 @@ import pathlib
 import time
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
-from backend.jobs import runner, run_events
+from backend.jobs import runner, run_events, stage_pipeline
 from backend.jobs.stage_pipeline import (
     StageFill,
     StageMaterial as _Stage,
@@ -33,7 +33,8 @@ from backend.jobs.stage_pipeline import (
     _entry_facts,
     _rejected_evidence,
     _stage_failure,
-    _weak_list_evidence,
+    _weak_search_evidence,
+    field_states,
 )
 from core.debug_result import page_of, step_of
 from core.paths import data_dir, job_run_dir
@@ -151,9 +152,9 @@ def _abs_url(url: str, base: str) -> str:
     不补绝对则正文段会拿相对路径起跑，App 判不出它「从章节点起跑」——实测
     2026-10-27 结果里根本没有 content 步。
     """
-    from core.urls import abs_url, split_url_options_raw
+    from core.urls import RuleCarrier, abs_url
 
-    bare, tail = split_url_options_raw(str(url or ""))
+    bare, tail = RuleCarrier.split_raw(str(url or ""))
     if not bare:
         return ""
     out = abs_url(str(base or ""), bare)
@@ -214,22 +215,112 @@ async def _add_login_check(source: Dict[str, Any], url: str, stage: str, timeout
     return rule
 
 
-async def _fill_stage(source: Dict[str, Any], url: str, stage: str, timeout: int,
-                      job_id: str, run_dir: pathlib.Path,
-                      rejected: Optional[List[Dict[str, Any]]] = None,
-                      ) -> StageFill:
-    """一段：取材料 → 候选/模型补全 → 返回 :class:`StageFill`。
 
-    ``verified``：确定性候选在本段里**已经落规则跑过引擎并过验收**——调用方落规则后
-    不必再跑一遍（同一份规则，浪费一次引擎调用）。模型补全那条路仍是 ``False``。
 
-    **本函数不改 ``source`` 入参**：源级字段的修改集中在累积 `source` 的主循环。
+
+async def _retry_toc_candidate(source: Dict[str, Any], alt: List[Dict[str, Any]],
+                                toc_start: str, *, timeout: int, job_id: str,
+                                run_dir: pathlib.Path, site_url: str,
+                                current_url: str) -> Dict[str, Any]:
+    """应用一个 toc 备选并重跑目录；成功返回新源与下一段入口。"""
+    source = _apply_rules(source, "toc", alt)
+    toc_result = await _debug_once(source, toc_start, "toc", timeout, job_id, run_dir)
+    toc_ok, toc_why = segment_usable(
+        "toc", toc_result, site_url,
+        source_type=int(source.get("bookSourceType") or 0),
+        rule=str((source.get("ruleContent") or {}).get("content") or ""))
+    if not toc_ok:
+        return {"ok": False, "source": source, "why": toc_why}
+    step = step_of(toc_result, "toc", {})
+    return {"ok": True, "source": source, "url": str(step.get("url") or ""),
+            "next_url": _next_url("toc", step.get("structured") or {}, current_url)}
+
+
+async def _pick_books_for_toc(source: Dict[str, Any], structured: Dict[str, Any],
+                             proxy: str, run_dir: pathlib.Path) -> Dict[str, Any]:
+    """从搜索结果里挑**样本书**：章节最多的（主样本）与最少的（守卫样本）。
+
+    为什么不是「第一条」：目录规则要在一整个站的模板上成立，而模板的差异恰好体现在
+    「章节多 / 章节少」两端——长书页多一个完整目录区块，短书页只有「最新章节」。只在一条
+    样本上验过的规则，换一本书就会取 0 条（实测小爱漫画：长书 33 话有 `#chapter-grid`，
+    短书 7 话没有这个 id，`ul#chapter-grid > li` 直接 TocEmpty）。
+
+    这里只做静态抓取 + 本地数条目（不跑引擎），所以可以一次看 4~5 本；引擎只在最终
+    候选确定后跑两次（主样本 + 守卫样本）。
     """
-    st = await read_material(source, url, stage, timeout, job_id, run_dir, rejected)
-    if st.blocked:
-        return StageFill(st.result, [], blocked=st.blocked)
-    return await plan_stage(st)
+    from core.fetch import fetch as _fetch
+    from core.proxy_policy import proxy_for_source
+    from core.repair.list_candidates import list_candidates
 
+    urls = [str(it.get("book_url") or "").strip() for it in (structured.get("items") or [])
+            if isinstance(it, dict)]
+    urls = [u for u in urls if u][:5]
+    if len(urls) < 2:
+        return {"primary": urls[0] if urls else "", "guard": "", "scores": {}}
+    px = proxy or str(proxy_for_source(source) or "")
+    scores: Dict[str, int] = {}
+    htmls: Dict[str, str] = {}
+    for u in urls:
+        try:
+            # `core.fetch.fetch` 直接返回 HTML 字符串（要 metadata 用 `fetch_ex`）。
+            html = str(await asyncio.to_thread(_fetch, u, source=source,
+                                              proxy=px) or "")
+            htmls[u] = html
+            cands = list_candidates("toc", html)
+            scores[u] = int(cands[0]["items"]) if cands else 0
+        except Exception:
+            scores[u] = 0
+    # 静态抓取全都失败（分数全 0）：**不选书**——不能因为抓不到就悄悄换掉入口，
+    # 用户看到的「从搜索结果第一条开始」必须保持。
+    if not any(scores.values()):
+        run_events.append_state(run_dir, 'candidate', 'skipped', stage="toc",
+                                reason="静态抓取不可用，未选书（仍用搜索结果第一条）")
+        return {"primary": "", "guard": "", "guard_html": "", "scores": scores}
+    best = max(scores, key=lambda k: scores[k])
+    worst = min(scores, key=lambda k: scores[k])
+    run_events.append_state(run_dir, 'candidate', 'accepted', stage="toc",
+                            note="选书：主样本 %s（%d 条）、守卫 %s（%d 条）"
+                                 % (best, scores[best], worst, scores[worst]))
+    guard = worst if worst != best else ""
+    return {"primary": best, "guard": guard,
+            "guard_html": htmls.get(guard, "") if guard else "", "scores": scores}
+
+async def _apply_required_header(source: Dict[str, Any], outcome: Dict[str, Any],
+                                 start: str, stage: str, timeout: int,
+                                 job_id: str, run_dir: pathlib.Path) -> Dict[str, Any]:
+    """把探测给出的请求头落进源，并复核；返回 ``{status, source, scope, reason}``。
+
+    复核判据按落点分：图片级只影响图片请求，重探一次即可；源级会带到所有请求，
+    必须跑整链。复核不过就回滚（``source`` 保持原样），并在事件里说清。
+    """
+    from core.header_apply import apply_required_header, plan_scope
+
+    required = dict((outcome or {}).get("required_header") or {})
+    if str((outcome or {}).get("status") or "") != "usable" or not required:
+        return {"status": "already", "source": source, "scope": "", "reason": ""}
+
+    # 复核粒度由**落点**决定，而落点由 `plan_scope` 声明（不再回头嗅探规则文本）。
+    scope = plan_scope(source, required)
+
+    async def verify(patched: Dict[str, Any]):
+        if scope == "image":
+            checked = await _debug_once(patched, start, stage, timeout, job_id, run_dir)
+            reprobe = await asyncio.to_thread(
+                stage_pipeline.content_outcome_for, patched, start, stage, checked,
+                shape_verified=True)
+            ok = str(reprobe.get("status") or "") == "usable"
+            return ok, "" if ok else "图片地址仍未通过复核"
+        after = await _debug_once(patched, start, "search", timeout, job_id, run_dir)
+        ok, why = segment_usable("search", after, str(patched.get("bookSourceUrl") or ""),
+                                 source_type=int(patched.get("bookSourceType") or 0))
+        return ok, why
+
+    applied = apply_required_header(source, required, scope=scope, verify=verify)
+    run_events.append_state(run_dir, 'material', 'header_applied', stage=stage,
+                            status=applied.status, scope=applied.scope,
+                            written=applied.written, reason=applied.reason[:160])
+    return {"status": applied.status, "source": applied.source or source,
+            "scope": applied.scope, "reason": applied.reason}
 
 @runner.register("generate_source")
 async def run_generate_job(job_id: str, st: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -275,7 +366,15 @@ async def run_generate_job(job_id: str, st: Any, payload: Dict[str, Any]) -> Dic
     stages_out: List[Dict[str, Any]] = []
     stop_reason = ""
     current_url = url
-    for stage_index, (stage, _group, _key, how) in enumerate(STAGES):
+    content_index = next(i for i, row in enumerate(STAGES) if row[0] == "content")
+    toc_entry_index = -1
+    toc_alternatives: List[Dict[str, Any]] = []
+    guard_book_url = ""
+    guard_html = ""
+    toc_start = ""
+    stage_index = 0
+    while stage_index < len(STAGES):
+        stage, _group, _key, how = STAGES[stage_index]
         # 起跑点分派（判据都在 `core.debug_keys`）：
         #   keyword —— 搜索目标的 key 是**关键词原文**，App 按源里的 searchUrl 自己搜
         #   chapter —— 正文目标要 `--` 前缀，不然 App 把它当书 URL 重走详情链
@@ -296,7 +395,9 @@ async def run_generate_job(job_id: str, st: Any, payload: Dict[str, Any]) -> Dic
         runner.update_stage(job_id, stage_index, len(STAGES), stage)
         run_events.append_state(run_dir, 'stage', 'running', stage=stage, action='started', start=start)
         try:
-            fill = await _fill_stage(source, start, stage, timeout, job_id, run_dir)
+            fill = await plan_stage(await read_material(
+                source, start, stage, timeout, job_id, run_dir,
+                guard_html=guard_html if stage == "toc" else ""))
         except Exception as e:  # 原因要走到界面（AGENTS #4）
             stop_reason = "%s 段补全没跑成：%s: %s" % (stage, type(e).__name__, str(e)[:160])
             run_events.append_state(run_dir, 'stage', 'failed', stage=stage, reason=stop_reason)
@@ -311,7 +412,8 @@ async def run_generate_job(job_id: str, st: Any, payload: Dict[str, Any]) -> Dic
             if written:
                 source = dict(source, loginCheckJs=written)
                 run_events.append_state(run_dir, 'login_check', 'done', stage=stage, rule=written)
-                fill = await _fill_stage(source, start, stage, timeout, job_id, run_dir)
+                fill = await plan_stage(await read_material(
+                    source, start, stage, timeout, job_id, run_dir))
         if fill.blocked:
             # 走到这里说明：源里本来有 loginCheckJs 却仍被拦，或刚写的那条也没能过验证。
             # 两种情况下一步都相同——交给人工，不在自动链里反复重试。
@@ -320,7 +422,28 @@ async def run_generate_job(job_id: str, st: Any, payload: Dict[str, Any]) -> Dic
             run_events.append_state(run_dir, 'stage', 'failed', stage=stage, reason=stop_reason)
             stages_out.append({"stage": stage, "ok": False, "reason": stop_reason})
             break
+        if stage == "search" and not fill.rows:
+            from backend.jobs.debug_materials import repair_search_encoding
+
+            repaired = repair_search_encoding(source, fill.result, keyword=keyword,
+                                              timeout=timeout)
+            if repaired is not None:
+                if repaired.status == "applied":
+                    source = repaired.source or source
+                    fill = await plan_stage(await read_material(
+                        source, start, stage, timeout, job_id, run_dir,
+                        result=repaired.result))
+                    run_events.append_state(run_dir, 'stage', 'charset_applied', stage=stage)
+                else:
+                    stop_reason = ("搜索页是编码跳转壳，但 charset 落源未通过：%s"
+                                   % repaired.reason)
+                    run_events.append_state(run_dir, 'stage', 'failed', stage=stage,
+                                            reason=stop_reason)
+                    stages_out.append({"stage": stage, "ok": False, "reason": stop_reason})
+                    break
         result, rows, fill_reason, verified = (fill.result, fill.rows, fill.reason, fill.verified)
+        provisional = bool(fill.provisional)
+        content_outcome = None
         # **先把这一轮接受的规则写进源，再重跑**——验收的对象是「落了规则的源」，
         # 而不是「还没写规则的源」。顺序反了会把「规则还没生效」判成「这一段不合格」
         # （实测 2026-10-27：补全出了 book_list，却因为源里还没有它而 verdict=unknown）。
@@ -338,20 +461,36 @@ async def run_generate_job(job_id: str, st: Any, payload: Dict[str, Any]) -> Dic
             if state != "already":
                 start = after
                 run_events.append_state(run_dir, 'stage', 'running', stage=stage, action='webview_url', url=start[:140])
+        if stage == "toc":
+            toc_start = start
         if not rows:
             stop_reason = fill_reason or "没有可用的规则"
             run_events.append_state(run_dir, 'stage', 'failed', stage=stage, reason=stop_reason)
             stages_out.append({"stage": stage, "ok": False, "reason": stop_reason})
             break
-        if verified:
+        if verified and not provisional:
             # 补全段已经把这份规则落到源上跑过引擎并过验收；同一份规则不必再跑一遍。
             ok, why = True, ""
             run_events.append_state(run_dir, 'stage', 'done', stage=stage)
         else:
-            result = await _debug_once(source, start, stage, timeout, job_id, run_dir)
-            ok, why = segment_usable(stage, result, site_url,
+            # 这一段**重验一次**（暂定结论必须落规则后再验）：`result` 仍用补全段的那份，
+            # 它才是「这一段取到了什么」的产物；重验结果只用来判 ok/why。
+            checked = await _debug_once(source, start, stage, timeout, job_id, run_dir)
+            ok, why = segment_usable(stage, checked, site_url,
                                      source_type=int(source.get("bookSourceType") or 0),
                                      rule=str((source.get("ruleContent") or {}).get("content") or ""))
+            guard = await _debug_once(source, "++" + guard_book_url, "toc",
+                                     timeout, job_id, run_dir)
+            g_ok, g_why = segment_usable(
+                "toc", guard, site_url,
+                source_type=int(source.get("bookSourceType") or 0),
+                rule=str((source.get("ruleContent") or {}).get("content") or ""))
+            if not g_ok:
+                ok = False
+                why = ("目录规则只在「章节最全」的书上成立（另一本取到 0 条）：%s"
+                       % str(g_why or "")[:120])
+                run_events.append_state(run_dir, 'candidate', 'weak', stage="toc",
+                                        reason=why[:160])
         # 模型有随机性（同一个提示词，`book_list` 有时给对的、有时给导航栏——实测
         # 2026-10-27 五次里错两次）。落规则后不通过就**再补一轮**：一轮补全 = 一次模型
         # 调用 + 几次快验，代价远小于把整条生成判死。上限两轮，仍不过就如实停在这里。
@@ -364,8 +503,8 @@ async def run_generate_job(job_id: str, st: Any, payload: Dict[str, Any]) -> Dic
             evidence = _rejected_evidence(stage, rows, result)
             run_events.append_state(run_dir, 'stage', 'running', stage=stage, action='retry', round=_retry, reason=why[:120], rejected=[e["rule"] for e in evidence])
             try:
-                retry = await _fill_stage(source, start, stage, timeout, job_id, run_dir,
-                                          rejected=evidence)
+                retry = await plan_stage(await read_material(
+                    source, start, stage, timeout, job_id, run_dir, evidence))
             except Exception as exc:
                 why = "重试没跑成：%s" % str(exc)[:120]
                 break
@@ -380,23 +519,77 @@ async def run_generate_job(job_id: str, st: Any, payload: Dict[str, Any]) -> Dic
             else:
                 result = await _debug_once(source, start, stage, timeout, job_id, run_dir)
                 ok, why = segment_usable(stage, result, site_url,
-                                         source_type=int(source.get("bookSourceType") or 0),
-                                         rule=str((source.get("ruleContent") or {}).get("content") or ""))
-        # 证据层硬闸：列表段即便引擎 pass，若书名大半不含搜索词 / 章节大半不含书页 id，
-        # 也不落源——这类错非空、同站、不是首页，事实判据看不出来（AGENTS #4）。
-        if ok and stage in ("search", "toc"):
-            facts = _entry_facts(stage, result, {}, keyword=keyword,
-                                 book_url=start if stage == "toc" else "")
-            if _weak_list_evidence(stage, facts):
+                                 source_type=int(source.get("bookSourceType") or 0),
+                                 rule=str((source.get("ruleContent") or {}).get("content") or ""))
+        header_apply = None
+        if stage == "content" and ok:
+            from backend.jobs.stage_pipeline import content_outcome_for
+
+            content_outcome = content_outcome_for(source, start, stage, result, facts={},
+                                                    shape_verified=True)
+            if content_outcome.get("status") == "unverifiable":
+                run_events.append_state(run_dir, 'candidate', 'skipped', stage=stage,
+                                        reason="图片地址本机无法判定：%s" % str(content_outcome.get("why") or "")[:120])
+            # 探测给出的「源需要的头」直接落进源：生成出来的源不该留一个待办给用户。
+            # 复核在 apply 内部：图片级只重探，源级跑整链；不过就回滚。
+            header_apply = await _apply_required_header(
+                source, content_outcome, start, stage, timeout, job_id, run_dir)
+            source = header_apply.get("source") or source
+        # search 仍有硬闸（书名不命中搜索词多半是导航/页脚）；toc 不再在这里判死：
+        # 目录正确性由正文段确认，失败时回退 fill.alternatives。
+        if ok and stage == "search":
+            facts = _entry_facts(stage, result, {}, keyword=keyword)
+            if _weak_search_evidence(facts):
                 ok = False
-                why = ("证据不足：书名与搜索词的相关性过低（可能选中导航/页脚）"
-                       if stage == "search" else
-                       "证据不足：章节链接与本书的相关性过低（可能选中推荐/日更列表）")
-                run_events.append_state(run_dir, 'candidate', 'weak', stage=stage, items=facts["items"], keyword_hits=facts["keyword_hits"], same_book=facts["same_book"])
-        stages_out.append({"stage": stage, "ok": ok, "reason": why,
-                           "fields": [{k: r.get(k) for k in
-                                       ("field", "rule", "pending_engine", "fail_code")}
-                                      for r in rows]})
+                why = "证据不足：书名与搜索词的相关性过低（可能选中导航/页脚）"
+                run_events.append_state(run_dir, 'candidate', 'weak', stage=stage, items=facts["items"], keyword_hits=facts["keyword_hits"])
+        if stage == "toc" and provisional:
+            toc_entry_index = len(stages_out)
+            toc_alternatives = list(fill.alternatives)
+        entry = {"stage": stage, "ok": ok, "reason": why,
+                 "content_outcome": content_outcome,
+                 "header_apply": header_apply,
+                 "fields": field_states(rows)}
+        if provisional:
+            entry["provisional"] = True
+        stages_out.append(entry)
+        # 正文通过 = 目录确认；toc 暂定不在这里判死。
+        if stage == "content" and ok and toc_entry_index >= 0:
+            toc_entry = stages_out[toc_entry_index]
+            if toc_entry.get("provisional"):
+                toc_entry["provisional"] = False
+                toc_entry["confirmed_by"] = "content"
+                run_events.append_state(run_dir, 'stage', 'confirmed', stage="toc", by="content")
+        if not ok and stage == "content" and toc_alternatives:
+            content_entry = stages_out.pop()
+            retried = False
+            while toc_alternatives:
+                alt = toc_alternatives.pop(0)
+                attempt = await _retry_toc_candidate(
+                    source, alt, toc_start, timeout=timeout, job_id=job_id,
+                    run_dir=run_dir, site_url=site_url, current_url=current_url)
+                if not attempt["ok"]:
+                    run_events.append_state(run_dir, 'stage', 'fallback_failed',
+                                            stage="toc", reason=str(attempt["why"])[:120])
+                    continue
+                source = attempt["source"]
+                stage_urls["toc"] = attempt["url"]
+                current_url = attempt["next_url"]
+                stages_out[toc_entry_index] = {
+                    "stage": "toc", "ok": True, "reason": "目录候选已回退",
+                    "content_outcome": None, "provisional": True,
+                    "alternatives_left": len(toc_alternatives),
+                    "fields": field_states(alt),
+                }
+                run_events.append_state(run_dir, 'candidate', 'fallback', stage="toc",
+                                        reason="正文失败，换下一目录候选",
+                                        alternatives_left=len(toc_alternatives))
+                stage_index = content_index
+                retried = True
+                break
+            if retried:
+                continue
+            stages_out.append(content_entry)
         if not ok:
             reason, unverified, fail_codes = _stage_failure(rows, why)
             run_events.append_state(run_dir, 'stage', 'failed', stage=stage, reason=reason, fields=len(rows), unverified=unverified, fail_codes=fail_codes)
@@ -418,23 +611,34 @@ async def run_generate_job(job_id: str, st: Any, payload: Dict[str, Any]) -> Dic
                 DM.verify_webview, source, stage, keyword=keyword,
                 toc_url=str(stage_urls.get("toc") or stage_urls.get("bookUrl") or ""),
                 explore_url=str(source.get("exploreUrl") or ""), timeout=timeout)
-            if landed.get("ok"):
-                source = landed["source"]
-                run_events.append_state(run_dir, 'material', 'webview_applied', stage=stage, path=landed["path"], shape=landed.get("shape") or "", before=str(landed.get("before"))[:200], after=str(landed.get("after"))[:200])
+            if landed.status in ("applied", "already"):
+                source = landed.source or source
+                if landed.status == "already":
+                    run_events.append_state(run_dir, 'material', 'webview_skipped', stage=stage,
+                                            reason="已经配置 webView")
+                else:
+                    run_events.append_state(run_dir, 'material', 'webview_applied', stage=stage, path=landed.path, shape=landed.shape, before=landed.before[:200], after=landed.after[:200])
             else:
                 # 没挂上要说清：不说的话用户看到的是「生成的源在 App 里读不出内容」，
                 # 而看不出是「这一页要渲染、这次没落成」（AGENTS #4）
-                stop_reason = "webView 复核失败：%s" % (landed.get("reason") or "未知原因")
+                stop_reason = "webView 复核失败：%s" % (landed.reason or "未知原因")
                 stages_out[-1]["ok"] = False
                 stages_out[-1]["reason"] = stop_reason
-                run_events.append_state(run_dir, 'material', 'webview_rejected', stage=stage, path=str(landed.get("path") or ""), reason=stop_reason[:200])
+                run_events.append_state(run_dir, 'material', 'webview_rejected', stage=stage, path=str(landed.path or ""), reason=stop_reason[:200])
                 run_events.append_state(run_dir, 'stage', 'failed', stage=stage, reason=stop_reason)
                 break
         run_events.append_state(run_dir, 'stage', 'done', stage=stage, reason=why, fields=len(rows))
         current_url = _next_url(stage, step_row.get("structured") or {},
                                 current_url)
+        if stage == "search":
+            picked = await _pick_books_for_toc(
+                source, step_row.get("structured") or {}, "", run_dir)
+            if picked.get("primary"):
+                current_url = str(picked["primary"])
+                guard_book_url = str(picked.get("guard") or "")
+                guard_html = str(picked.get("guard_html") or "")
+        stage_index += 1
 
-    # 四段都跑到且都通过才算成——只看「跑过的段」会把「链断在第二段」当成功
     passed = (len(stages_out) == len(STAGES)
               and all(s.get("ok") for s in stages_out))
     run_events.append_state(run_dir, 'job', ('done' if passed else 'failed'), passed=passed, stages_count=len(stages_out), stages=[s[0] for s in STAGES], stop=stop_reason[:200])

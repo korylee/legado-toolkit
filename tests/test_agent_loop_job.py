@@ -15,6 +15,7 @@ import unittest
 from unittest import mock
 
 from backend.jobs import agent_loop_job
+from backend.jobs.debug_materials import WebViewOutcome
 from tests.support import (
     fake_rule_try,
     fake_suggest,
@@ -155,12 +156,13 @@ class NoMaterialWebviewFixTests(unittest.TestCase):
             self.assertEqual(step, "search")
             self.assertEqual(kw.get("keyword"), "我",
                              "复核关键词要一路走到 _verify_inputs（单步调试没有别的来源）")
-            return {"ok": True, "path": "searchUrl", "before": "https://x/s?q=k",
-                    "after": patched["searchUrl"], "shape": "literal",
-                    "source": patched}
+            return WebViewOutcome(
+                status="applied", changed=True, path="searchUrl",
+                before="https://x/s?q=k", after=patched["searchUrl"], shape="literal",
+                source=patched)
 
         with mock.patch("core.repair.suggest.suggest", no_model), \
-             mock.patch.object(agent_loop_job, "_apply_and_verify_webview", fake_apply):
+             mock.patch.object(agent_loop_job, "_land_webview", fake_apply):
             out = asyncio.run(agent_loop_job.run_agent_loop_job(
                 "job1", st, {"debug_job_id": "dbg1", "step": "search",
                              "fields": [], "keyword": "我"}))
@@ -181,7 +183,7 @@ class NoMaterialWebviewFixTests(unittest.TestCase):
         def boom(*_a, **_k):
             raise AssertionError("不可修不该落任何改动")
 
-        with mock.patch.object(agent_loop_job, "_apply_and_verify_webview", boom):
+        with mock.patch.object(agent_loop_job, "_land_webview", boom):
             with self.assertRaises(HTTPException) as raised:
                 asyncio.run(agent_loop_job.run_agent_loop_job(
                     "job1", st,
@@ -210,6 +212,83 @@ class HandlerRegistrationTests(unittest.TestCase):
                       "HANDLERS['agent_loop'] 不是那个 job 函数——装饰器被别的函数拿走了")
         self.assertTrue(inspect.iscoroutinefunction(handler),
                         "job 必须是协程函数，否则 `await HANDLERS[kind](...)` 会失败")
+
+
+class RejectedFeedbackTests(unittest.TestCase):
+    """P4：反馈从上一轮结果体 attempts 重建（不解析事件账本）。"""
+
+    def _prev_store(self, kind="agent_loop", *, debug="dbg1", step="bookUrl", attempts=None):
+        result = json.dumps({"debug_job_id": debug, "step": step, "attempts": attempts or {}})
+
+        class _St:
+            def get_job(self, _job_id):
+                return {"kind": kind, "result_json": result}
+
+        return _St()
+
+    def test_evidence_from_attempts_and_same_source_guard(self):
+        """按字段/失败/去重取证据；不同源的上一轮不采用。"""
+        attempts = {
+            "name": {"tried": [
+                {"rule": "class.nav@text", "ok": False, "count": 0},
+                {"rule": "class.title@text", "ok": True, "count": 1},
+            ], "observed": "取到 0 条"},
+            "author": {"tried": [{"rule": "class.x@text", "ok": False, "count": 0}]},
+        }
+        out, note = agent_loop_job._rejected_from_prev_job(
+            "prev", ["name"], self._prev_store(attempts=attempts),
+            debug_job_id="dbg1", step="bookUrl")
+        self.assertEqual(out, [{"rule": "class.nav@text", "count": 0, "samples": ["取到 0 条"]}])
+        self.assertEqual(note, "")
+        # 同源守卫：结果体自带的 debug_job_id/step 与本次不一致 → 不采用
+        same = {"name": {"tried": [{"rule": "class.nav@text", "ok": False, "count": 0}]}}
+        out, note = agent_loop_job._rejected_from_prev_job(
+            "prev", ["name"], self._prev_store(step="search", attempts=same),
+            debug_job_id="dbg1", step="bookUrl")
+        self.assertEqual((out, note), ([], "wrong_source"))
+
+    def test_feedback_missing_reports_reason_code(self):
+        """不是补全任务 / 首轮 / 没尝试记录：空 + 原因码，不静默重放。"""
+        self.assertEqual(agent_loop_job._rejected_from_prev_job(
+            "prev", ["name"], self._prev_store(kind="jvm_debug"),
+            debug_job_id="dbg1", step="bookUrl"), ([], "not_agent_loop"))
+        self.assertEqual(agent_loop_job._rejected_from_prev_job(
+            "", ["name"], self._prev_store(), debug_job_id="dbg1", step="bookUrl"), ([], ""))
+        self.assertEqual(agent_loop_job._rejected_from_prev_job(
+            "prev", ["name"], self._prev_store(attempts={}),
+            debug_job_id="dbg1", step="bookUrl"), ([], "no_attempts"))
+
+
+class AttemptsRecordTests(unittest.TestCase):
+    """P3：失败字段的「试过什么 + 终态」进结果体的 attempts，供下一步消费。"""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.run_dir = self.tmp / "agent-job1"
+        patcher = mock.patch.object(agent_loop_job, "run_dir_of", lambda _id: self.run_dir)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_failed_field_records_tried_and_terminal(self):
+        async def fake(ctx):
+            return {"llm": "ok",
+                    "fields": {f["field"]: [{"rule": "class.x@text", "why": ""}]
+                               for f in ctx.get("fields") or []},
+                    "prompt": "p", "response": "{}", "usage": {}}
+
+        with mock.patch("core.repair.suggest.suggest", fake), \
+             mock.patch("core.rule_try.rule_try",
+                        fake_rule_try([{"ok": False, "values": [], "count": 0, "error": ""}])), \
+             mock.patch("core.agent_loop._candidates_for_ai", return_value=[]):
+            out = asyncio.run(agent_loop_job.run_agent_loop_job(
+                "job1", _store(),
+                {"debug_job_id": "dbg1", "step": "bookUrl", "fields": ["author"]}))
+        a = out["attempts"]["author"]
+        self.assertTrue(a["tried"], "失败的候选要留在尝试记录里")
+        self.assertEqual(a["tried"][0]["rule"], "class.x@text")
+        self.assertFalse(a["tried"][0]["ok"])
+        self.assertEqual(a["terminal"], "no_candidate")
 
 
 if __name__ == "__main__":

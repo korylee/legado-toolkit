@@ -1061,9 +1061,9 @@ class VerdictHonestyTests(unittest.TestCase):
         content = step_of(steps, "content")
         self.assertEqual(content["verdict"], "unknown", "短路返回不许落成 pass")
         self.assertNotEqual(content["verdict"], "pass")
-        self.assertEqual(content["reason"], EMPTY_CONTENT_REASON)
-        # 原因必须走 detail（卡片小字与抽屉第一眼都读它），不能只躺在 values 里
-        self.assertIn("正文规则为空", content["detail"])
+        self.assertTrue(content.get("probe_only"))
+        self.assertEqual(content.get("reason", ""), "")
+        self.assertEqual(content.get("detail", ""), "")
         # 别的段不受影响：目录段照常 pass
         self.assertEqual(step_of(steps, "toc")["verdict"], "pass")
 
@@ -1072,7 +1072,8 @@ class VerdictHonestyTests(unittest.TestCase):
         sample = [s for s in EMPTY_CONTENT_SAMPLE if "︽正文页解析完成" not in s]
         content = step_of(build_steps(sample), "content")
         self.assertEqual(content["verdict"], "unknown")
-        self.assertEqual(content["reason"], EMPTY_CONTENT_REASON)
+        self.assertTrue(content.get("probe_only"))
+        self.assertEqual(content.get("reason", ""), "")
 
     def test_render_failure_carries_an_actionable_note(self):
         error = ("[00:03.700] java.lang.IllegalStateException: webview_render_failed: "

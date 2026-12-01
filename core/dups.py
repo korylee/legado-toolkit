@@ -38,7 +38,7 @@ from urllib.parse import urlsplit
 
 from core.loader import _normalize_url
 from core.models import Health
-from core.urls import abs_url, split_url_options
+from core.urls import RuleCarrier, abs_url
 
 #: 决定「这条源怎么干活」的核心字段。**不要图省事扩大**：每加一个字段都是在
 #: 重新引入全量比对被否决的那批噪音——要加先回答「上游 App 拿它改变哪一步行为」。
@@ -93,7 +93,7 @@ def _search_url_key(src: Dict[str, Any]) -> str:
     这类路径形态，补全完再剥是同一条链路的两半。
     """
     raw = str(src.get("searchUrl", "") or "")
-    pure, _opts = split_url_options(raw)
+    pure = RuleCarrier.parse(raw, strict=False).selector
     pure = pure.strip()
     if not pure:
         return ""

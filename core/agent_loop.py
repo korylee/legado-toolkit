@@ -607,6 +607,8 @@ def _proposal_env(
         env["material_verdict"] = facts["verdict"]
     if facts.get("evidence"):
         env["page_layer_evidence"] = facts["evidence"]
+    if facts.get("img_probe"):
+        env["img_probe"] = facts["img_probe"]
     # 上一轮试错的负样本（只在重试时出现）：不给它，第二轮与第一轮同一份提示词
     if rejected:
         env["rejected"] = rejected

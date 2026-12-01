@@ -63,12 +63,14 @@ export const jvmDebug = ({
   cookie = "",
   cache = "auto",
   replay = "",
+  render = false,
   signal = null,
 }) =>
   api.post(
     "/rules/jvm-debug",
     {
       source, target, query, cookie, cache,
+      ...(render ? { render: true } : {}),
       ...(timeout == null ? {} : { timeout }),
       // 回放：给产物名字就不拉引擎（见 `core.jvm_debug.replay_launcher`）
       ...(replay ? { replay } : {}),
@@ -106,6 +108,16 @@ export const ruleOutline = (body) =>
 // 后端只回缺口码与动作种类，中文句子在消费侧按码取词（utils/agentPlan）。
 export const agentPlan = (body) =>
   api.post("/rules/agent-plan", body);
+
+// 图片地址探测（按需/调试后）：后端统一走源代理、站点根 Referer 候选与 header 合并。
+// body: { source, urls, page_url }；返回 {verdict,note,required_header,merged_header,header_error,evidence}
+export const imageProbe = (body) =>
+  api.post("/rules/image-probe", body);
+
+// 把探测给出的请求头落进源（唯一实现 `core.header_apply`：图片级优先，写不了才写源级）。
+// body: { source, urls, page_url, required_header }；返回 {status,scope,written,changed,source,reason}
+export const applyHeader = (body) =>
+  api.post("/rules/apply-header", body);
 
 // Agent 循环（一轮）：**AI 段是一次任务**——提交后返回 {job_id}，过程从那条观测流
 // 看（events 里有 ai_family / ai_try / ai_accepted / ai_failed），模型调用的输入输出

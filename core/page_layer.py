@@ -133,18 +133,16 @@ def material_verdict(page_layer: Any, material_kind: str = "") -> str:
     if str(page_layer.get("layer") or "").upper() in _TARGET_OUTSIDE_SOURCE_LAYERS:
         return VERDICT_NEEDS_RENDER
     if str(page_layer.get("layer") or "").upper() == "L3":
-        # L3 = 发现加密/混淆痕迹，本身不能断言目标在不在材料里（渲染后层仍是 L3）。
-        # 但**已有「目标不在这份材料」的事实**（`has_wanted is False`，例如正文容器是
-        # 空占位、一张真图都没有）时，就该先渲染再读——否则加密页永远不升级渲染，
-        # 模型只能对着空容器猜。
-        if page_layer.get("has_wanted") is False:
-            return VERDICT_NEEDS_RENDER
-        return VERDICT_UNKNOWN
+        # L3 = 页面上有加密/混淆痕迹。**静态原文回答不了「目标在不在」**（那段负载可能
+        # 就是目标本身），所以一律先渲染再读——不拿 has_wanted 猜：它按「有 src 的 img 数」
+        # 判，站点 logo/工具条图标会把空正文容器算成「有目标」（实测漫士多：4 个 logo 让
+        # 加密正文页永不升级渲染，模型只能对着空的 #chapter-images 猜）。
+        # 渲染后层仍是 L3，但 is_post_render 已在上面把它判成 readable；**这里不会**
+        # 因此丢掉已渲染的 DOM（2026-10-28 那个坑）。
+        return VERDICT_NEEDS_RENDER
     if str(page_layer.get("layer") or ""):
         return VERDICT_READABLE
     return VERDICT_UNKNOWN
-
-
 def layer_evidence(page_layer: Any, limit: int = 4) -> List[Dict[str, str]]:
     """层的证据里**能给人看**的那几句（`why` 判据名 + `note` 人话）。
 
@@ -174,6 +172,22 @@ def material_facts(page_layer: Any, material_kind: str = "") -> Dict[str, Any]:
     if verdict == VERDICT_UNKNOWN and not isinstance(page_layer, dict):
         return {}
     return {"verdict": verdict, "evidence": layer_evidence(page_layer)}
+
+
+def annotate_material_verdict(pages: Any) -> Any:
+    """给每一页写上「这份材料能回答什么」（`material_verdict`）。
+
+    **调用点必须是页面渲染事实已定的地方**：页在构建时还没有 `rendered/render_js`，
+    过早算会把渲染后的页判成 `needs_render`（界面于是反复提示渲染）。两个产出页面的
+    入口（本机调试、App 调试）在各自 finalize 处各调一次；别在页面构建时先算一份。
+    """
+    from core.jvm_debug import material_kind
+
+    for page in pages or []:
+        if isinstance(page, dict):
+            page["material_verdict"] = material_verdict(
+                page.get("page_layer"), material_kind(page))
+    return pages
 
 
 def has_wanted(stats: Optional[Dict[str, int]], want: str) -> Optional[bool]:
@@ -219,8 +233,67 @@ def _gather_all(page_text: str, js_docs, markers) -> List[Dict[str, Any]]:
     return out
 
 
+#: 页面自己发起跳转的写法（导航壳）。只认能静态读到的三种，不做 JS 解释。
+_SCRIPT_NAV_RE = re.compile(
+    r"""(?:window\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']"""
+    r"""|location\.replace\s*\(\s*["']([^"']+)["']"""
+    r"""|window\.location\.assign\s*\(\s*["']([^"']+)["']""",
+    re.IGNORECASE,
+)
+_META_REFRESH_RE = re.compile(
+    r"""<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*["'][^"']*?url=([^"';]+)""",
+    re.IGNORECASE,
+)
+
+
+def _visible_text(html: str) -> str:
+    """去掉 script/style 后的可见文本（避免把脚本源码当成页面正文）。"""
+    text = re.sub(r"<script\b.*?</script>|<style\b.*?</style>", "", str(html or ""),
+                  flags=re.IGNORECASE | re.DOTALL)
+    return re.sub(r"\s+", "", re.sub(r"<[^>]+>", "", text))
+
+
+def redirect_signal(html: str, page_url: str = "") -> Optional[Dict[str, Any]]:
+    """页面是不是导航壳——只在正文为空时才认，返回跳转事实或 None。
+
+    事实形状：kind / target / needs_url_encoding。needs_url_encoding 表示跳转目标
+    只是当前地址的百分号编码版本（key=中文 的请求被跳到 key=%E7%B3%BB%E7%BB%9F）。
+    这是 URL 编码问题，不是渲染问题。
+    """
+    from urllib.parse import unquote, urljoin, urlsplit
+
+    text = str(html or "")
+    if len(_visible_text(text)) >= 20:
+        return None
+    m = _SCRIPT_NAV_RE.search(text)
+    kind = "script_location"
+    target = next((g for g in (m.groups() if m else ()) if g), "")
+    if not target:
+        mm = _META_REFRESH_RE.search(text)
+        kind = "meta_refresh"
+        target = mm.group(1).strip() if mm else ""
+    target = str(target or "").strip()
+    if not target or target.lower().startswith(("javascript:", "#")):
+        return None
+    absolute = urljoin(str(page_url or ""), target)
+    needs = False
+    if page_url:
+        from core.urls import RuleCarrier
+
+        current = RuleCarrier.parse(str(page_url), strict=False).selector
+        target_parts = urlsplit(absolute)
+        current_parts = urlsplit(current)
+        if (target_parts.scheme == current_parts.scheme
+                and target_parts.netloc == current_parts.netloc
+                and target_parts.path == current_parts.path
+                and unquote(target_parts.query) == unquote(current_parts.query)):
+            needs = "%" in target and absolute != current
+    return {"kind": kind, "target": absolute, "needs_url_encoding": needs}
+
+
 def classify_page(html: str, want: str = "",
-                  js_docs: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+                  js_docs: Optional[List[Dict[str, Any]]] = None,
+                  page_url: str = "") -> Dict[str, Any]:
     """判**这一页**属于哪一层（页面侧）。返回：
 
     - ``layer``：``"L1"`` / ``"L2"`` / ``"L3"`` / ``"L4"`` / ``""``（判不了——既没有目标定义、
@@ -244,6 +317,9 @@ def classify_page(html: str, want: str = "",
     login = next((w for w in LOGIN_MARKERS if w in text), "")
     out: Dict[str, Any] = {"layer": "", "evidence": [], "stats": stats,
                            "has_wanted": wanted, "login_marker": login}
+    nav = redirect_signal(text, page_url)
+    if nav:
+        out["navigation"] = nav
     if not text:
         out["unsure"] = "这一步没有页面 HTML"
         return out
@@ -252,8 +328,12 @@ def classify_page(html: str, want: str = "",
     if enc:
         out["layer"] = "L3"
         out["evidence"] = enc
+        # 页面有加密/混淆痕迹时，**静态原文判断不了目标在不在**（那段负载可能就是目标
+        # 本身）。这里必须把 `has_wanted` 置空：拿原始 `<img>` 数当代理会数进站点 logo /
+        # 工具条图标，把空正文容器报成「有目标」（实测漫士多 4 个 logo），下游据此
+        # 决定不渲染，于是模型对着空容器猜（AGENTS #12：读不到的地方别当成事实）。
+        out["has_wanted"] = None
         return out
-
     if wanted is False:
         api = _gather(text, API_MARKERS) + _gather_all("", js_docs, API_MARKERS_JS)
         if api:

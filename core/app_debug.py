@@ -49,7 +49,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from core import js_hints, page_layer
 from core import quality as Q
 from core.fetch import fetch_ex, parse_source_header
-from core.urls import abs_url, split_url_options
+from core.urls import RuleCarrier, abs_url
 
 # ------------------------------------------------------------------ 常量
 
@@ -1059,6 +1059,10 @@ def build_steps(
         #: 白名单命中的引擎错误行——工作台的 [AI修复] 按钮与任务体前置闸都读这一键
         #: （`as_step_dict` 的口径不收新参数，照下面 `structured` 的同款补法）
         steps[-1]["fixable"] = fixable
+        if name == "content" and any(_EMPTY_CONTENT_RE.match(v) for v in values):
+            steps[-1]["probe_only"] = True
+            steps[-1]["detail"] = ""
+            steps[-1]["reason"] = ""
         # 结构化结果按**段名**直接取（Kotlin 采集时就按段记）；没有就不设键——
         # 设备通道没有这份材料，消费方用 `step.get("structured")` 判存在，别信默认值
         step_structured = (structured or {}).get(name)
@@ -1362,14 +1366,15 @@ def _fallback_content_url(step: Dict[str, Any], seg_url: Dict[str, str]) -> str:
         raw = m.group(1).strip()
         if not raw:
             continue
-        pure, _opts = split_url_options(raw)
+        carrier = RuleCarrier.parse(raw, strict=False)
+        pure = carrier.selector
         base = seg_url.get("toc") or seg_url.get("bookUrl") or ""
         if not pure:
             continue
         absolute = abs_url(base, pure)
         if not absolute:
             continue
-        tail = raw[len(pure) :] if _opts else ""
+        tail = raw[len(pure) :] if carrier.options else ""
         return absolute + tail
     return ""
 
@@ -1451,7 +1456,8 @@ def fetch_debug_pages(
         # URL 可能自带 ``,{...}`` 请求选项（method/headers/body）——与 App 同一
         # 套语法，抓取前拆出来应用，否则带选项的链接会被当成 GET 发出去，
         # 抓回来的往往不是 App 看到的那份
-        fetch_url, opts = split_url_options(url)
+        _carrier = RuleCarrier.parse(url, strict=False)
+        fetch_url, opts = _carrier.selector, _carrier.options
         req_headers = dict(headers)
         opt_headers = opts.get("headers")
         if isinstance(opt_headers, dict):
@@ -1532,12 +1538,11 @@ def fetch_debug_pages(
             fetcher=lambda u: fetch_ex(u, proxy=proxy).html,
         )
         page["page_layer"] = deep["verdict"]
+
     return list(pages.values())
 
 
 # ------------------------------------------------------------------ 对外入口
-
-
 def run_app_debug(
     host: str,
     source_url_raw: str,
@@ -1597,6 +1602,8 @@ def run_app_debug(
             steps[0]["has_notes"] = True
     out["steps"] = steps
     out["pages"] = pages
+    # 页面渲染事实到这里才定：此刻写「这份材料能回答什么」（唯一判据在 page_layer）。
+    page_layer.annotate_material_verdict(pages)
     # 同一口径：只有 fail 会让 all_ok 变 False（unknown 不算坏）
     out["all_ok"] = all(s["ok"] for s in steps)
     # 详情组一键填充建议内嵌进结果（与本机引擎同一条纪律，core.autofill.attach_autofill）

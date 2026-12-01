@@ -37,6 +37,7 @@ import { cancelJobWithConfirm } from "../composables/useJobCancel";
 import { stripItems } from "../utils/stepStrip";
 import {
   generateConclusion,
+  generateImageNote,
   generateRuleRows,
   generateUnrun,
 } from "../utils/generateResult";
@@ -49,21 +50,15 @@ const emit = defineEmits(["changed"]);
 
 const visible = ref(false);
 const jobId = ref("");
-//: 「再补这 N 个字段」怎么重启一轮：调用方开弹窗时带进来（任务中心看历史补全就没有，
-//: 那个按钮也就不渲染——没有上下文硬给按钮，点出去只会报一句没法重跑）
-const rerun = ref(null);
-
-function open(id, opts = {}) {
+function open(id) {
   if (!id) return;
   jobId.value = String(id);
-  rerun.value = typeof opts.rerun === "function" ? opts.rerun : null;
   visible.value = true;
 }
 
 function close() {
   visible.value = false;
   jobId.value = "";
-  rerun.value = null;
 }
 
 defineExpose({ open, close });
@@ -164,6 +159,9 @@ const genUnrun = computed(() =>
 );
 const genRows = computed(() =>
   generateRuleRows((detail.value || {}).result),
+);
+const genImageNote = computed(() =>
+  generateImageNote((detail.value || {}).result),
 );
 
 // —— 校验：变化清单里变坏的排最前 ——
@@ -325,6 +323,7 @@ async function deleteJob() {
       <template v-if="isGenerate && !inFlight">
         <p v-if="genConclusion" class="td-concl">{{ genConclusion }}</p>
         <p v-if="genUnrun" class="muted td-unrun">没跑到的段：{{ genUnrun }}</p>
+        <p v-if="genImageNote" class="muted td-unrun">{{ genImageNote }}</p>
       </template>
 
       <template v-if="summary">
@@ -385,7 +384,7 @@ async function deleteJob() {
       </div>
 
       <!-- AI 补全：逐字段四态就是这条任务的过程与结果，取数在件内（观测帧 + 结果体兜底） -->
-      <AgentRunPanel v-if="isAgent" :job-id="jobId" :detail="detail" :rerun="rerun" />
+      <AgentRunPanel v-if="isAgent" :job-id="jobId" :detail="detail" />
 
       <!-- AI 生成的交付物：每段落的规则（结果体到了才有；取消/中断时可能只有前几段） -->
       <table v-if="genRows.length" class="td-rule-table">
@@ -447,8 +446,8 @@ async function deleteJob() {
       >
         删除
       </el-button>
-      <!-- AI 补全没有「再次运行」：同参数重放等于再烧一次预算，而它该被引导去
-           「再补这 N 个字段」（范围自己挑，成本看得见）——按钮在 `AgentRunPanel` 里 -->
+      <!-- AI 补全没有「再次运行」：同参数重放等于再烧一次预算。它该在 `AgentRunPanel`
+           里按终态给「带原因再试 / 重新验收」——动作必须换输入，不是重放。 -->
       <el-button
         v-if="jobIsTerminal(job.status) && kind !== 'agent_loop'"
         @click="retryJob"

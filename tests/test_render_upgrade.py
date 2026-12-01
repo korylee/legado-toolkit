@@ -151,5 +151,66 @@ class RenderedRetryTests(unittest.TestCase):
         self.assertIn("browser_error", out["skipped"])
 
 
+
+
+class RenderStepTests(unittest.TestCase):
+    """「按步渲染」的公共契约（界面按钮与 AI 补全共用）：四态各有明确结果。"""
+
+    MATERIAL = {
+        "html": "<html>rendered</html>", "base_url": "https://x.com/1.html",
+        "result": {"rendered": 1, "render_js": False, "render_reason": "", "settled": True},
+        "kind": MATERIAL_RENDERED_DOM, "settled": True,
+        "structured": {"content": "真图"}, "runtime": {},
+        "step_row": {"name": "content", "page_id": "chapter",
+                     "url": "https://x.com/1.html", "structured": {"content": "真图"},
+                     "runtime": {}},
+        "page": {"id": "chapter", "url": "https://x.com/1.html",
+                 "html": "<html>rendered</html>", "origin": "engine",
+                 "rendered": True, "render_js": False,
+                 "page_layer": {"layer": "L3"}},
+        "cost_sec": 1.0,
+    }
+
+    def test_already_rendered_does_not_run_engine(self):
+        from unittest import mock
+
+        page = {"id": "chapter", "url": "https://x.com/1.html", "html": "<html>r</html>",
+                "origin": "engine", "rendered": True, "render_js": False,
+                "page_layer": {"layer": "L3"}}
+        job = _job({"steps": [{"name": "content", "page_id": "chapter",
+                               "url": "https://x.com/1.html"}], "pages": [page]})
+        with mock.patch.object(DM, "upgraded_material") as up:
+            out = DM.render_step(job, "j", "content")
+        self.assertEqual(out.status, "already")
+        up.assert_not_called()
+
+    def test_readable_page_needs_no_render(self):
+        from unittest import mock
+
+        with mock.patch.object(DM, "upgraded_material") as up:
+            out = DM.render_step(_job(_result(layer="L1", url="https://x.com/1.html")),
+                                 "j", "content")
+        self.assertEqual(out.status, "not_needed")
+        up.assert_not_called()
+
+    def test_skip_reason_reaches_the_caller(self):
+        from unittest import mock
+
+        with mock.patch.object(DM, "upgraded_material",
+                               return_value={"skipped": "浏览器起不来"}):
+            out = DM.render_step(_job(_result(layer="L3", url="https://x.com/1.html")),
+                                 "j", "content")
+        self.assertEqual(out.status, "skipped")
+        self.assertIn("浏览器起不来", out.reason)
+
+    def test_upgraded_returns_the_rendered_material(self):
+        from unittest import mock
+
+        with mock.patch.object(DM, "upgraded_material", return_value=self.MATERIAL):
+            out = DM.render_step(_job(_result(layer="L3", url="https://x.com/1.html")),
+                                 "j", "content")
+        self.assertEqual(out.status, "upgraded")
+        self.assertEqual(out.material["html"], "<html>rendered</html>")
+        self.assertEqual(out.material["kind"], MATERIAL_RENDERED_DOM)
 if __name__ == "__main__":
     unittest.main()

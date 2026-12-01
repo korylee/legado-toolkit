@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -442,7 +443,129 @@ def _b64_list_rule(var: str, sep: str) -> str:
 
 
 
-def candidates(html: str, base_url: str, fetch_js=None) -> List[Dict[str, Any]]:
+def _looks_like_url(value: str) -> bool:
+    s = str(value or "").strip()
+    return bool(_ABS_URL_RE.match(s) or _MEDIA_EXT_RE.search(s) or s.startswith("/"))
+
+
+def _looks_like_b64(value: str) -> bool:
+    s = str(value or "").strip()
+    if len(s) < 16 or any(ch in s for ch in ("/", ":", ".")):
+        return False
+    return bool(re.match(r"^[A-Za-z0-9+/_=-]+$", s))
+
+
+def detect_json_images(html: str) -> Optional[Dict[str, Any]]:
+    """响应体是 JSON 时，找「值是图片地址数组」的键（确定性，不猜键名）。
+
+    多个数组按（像不像真图、条数）取最强：空数组/非地址数组不参与；
+    `images_base64` 为真且值是裸 base64 时记下 `images_hosts[0]`，规则用 host + "/" + 值。
+    """
+    try:
+        data = json.loads(str(html or ""))
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    hosts = data.get("images_hosts") if isinstance(data.get("images_hosts"), list) else []
+    host = str(hosts[0]) if hosts else ""
+    raw_b64 = data.get("images_base64")
+    b64 = raw_b64 if isinstance(raw_b64, bool) else str(raw_b64 or "").strip().lower() == "true"
+    best = None
+    for key, val in data.items():
+        if key in ("images_hosts", "images_base64"):
+            continue
+        if not isinstance(val, list) or len(val) < IMAGE_CONTENT_MIN:
+            continue
+        strs = [str(x) for x in val if isinstance(x, str)]
+        if len(strs) != len(val) or not strs:
+            continue
+        first = strs[0]
+        if _looks_like_url(first):
+            score = 2
+        elif b64 and _looks_like_b64(first):
+            score = 1
+        else:
+            continue
+        cand = (score, len(strs), str(key), host)
+        if best is None or cand[:2] > best[:2]:
+            best = cand
+    if best is None:
+        return None
+    score, n, key, host = best
+    return {"shape": "json_images", "key": key, "n": n, "b64": score == 1, "host": host}
+
+
+def detect_runtime_images(runtime: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """渲染后枚举的页面变量里，找「值是图片地址数组」的键 + 它所属的对象名。
+
+    **对象名从 globals 的键清单反查**（浏览器里通常叫 params，但不写死）。找不到属主就不认——
+    宁可回退模型，也不猜一个会跑出错的变量名（AGENTS #12）。
+    """
+    rt = runtime if isinstance(runtime, dict) else {}
+    page_vars = rt.get("page_vars") if isinstance(rt.get("page_vars"), dict) else {}
+    globals_ = rt.get("globals") if isinstance(rt.get("globals"), list) else []
+    for key, rec in page_vars.items():
+        if not isinstance(rec, dict):
+            continue
+        type_name = str(rec.get("type") or "").replace("[object ", "").rstrip("]").lower()
+        n = rec.get("n")
+        first = str(rec.get("first") or "")
+        if type_name != "array" or not isinstance(n, int) or n < IMAGE_CONTENT_MIN:
+            continue
+        if not (_looks_like_url(first) or _looks_like_runtime_b64(first)):
+            continue
+        owner = ""
+        for g in globals_:
+            if isinstance(g, dict) and key in (g.get("keys") or []):
+                owner = str(g.get("name") or "")
+                break
+        if owner:
+            shape = "runtime_images" if _looks_like_url(first) else "runtime_b64_images"
+            return {"shape": shape, "obj": owner, "key": str(key), "n": n}
+    return None
+
+
+def _json_images_rule(key: str, *, host: str = "", b64: bool = False) -> str:
+    k = str(key).replace("'", "")
+    if b64 and host:
+        h = str(host).replace("'", "").replace('"', "").rstrip("/")
+        return ("@js:(function(){var d=JSON.parse(String(result));var a=(d&&d['" + k + "'])||[];"
+                "var o=[];var q=String.fromCharCode(34);"
+                "for(var i=0;i<a.length;i++){o.push('<img src='+q+'" + h + "/'+a[i]+q+'>')}"
+                "return o.join(String.fromCharCode(10));})()")
+    return ("@js:(function(){var d=JSON.parse(String(result));var a=(d&&d['" + k + "'])||[];"
+            "var o=[];var q=String.fromCharCode(34);"
+            "for(var i=0;i<a.length;i++){o.push('<img src='+q+a[i]+q+'>')}"
+            "return o.join(String.fromCharCode(10));})()")
+
+
+def _runtime_images_webjs(obj: str, key: str) -> str:
+    o = str(obj).replace("'", "")
+    k = str(key).replace("'", "")
+    return ("result = ((%s && %s['%s']) || []).map(function(u){"
+            "var q=String.fromCharCode(34);return '<img src='+q+u+q+'>';}"
+            ").join(String.fromCharCode(10));" % (o, o, k))
+
+
+def _looks_like_runtime_b64(value: str) -> bool:
+    """运行时数组里的 base64 可能含 `/`、`+`，不能套用静态地址列表的严格判据。"""
+    s = str(value or "").strip()
+    return len(s) >= 16 and bool(re.match(r"^[A-Za-z0-9+/_=-]+$", s))
+
+
+def _runtime_b64_images_webjs(obj: str, key: str) -> str:
+    o = str(obj).replace("'", "")
+    k = str(key).replace("'", "")
+    return ("result = ((%s && %s['%s']) || []).map(function(u){"
+            "var q=String.fromCharCode(34);var s=String(java.base64Decode(u));"
+            "return '<img src='+q+s+q+'>';}"
+            ").join(String.fromCharCode(10));" % (o, o, k))
+
+
+def candidates(html: str, base_url: str, fetch_js=None,
+               runtime: Optional[Dict[str, Any]] = None,
+               json_ok: bool = True) -> List[Dict[str, Any]]:
     """按优先级列正文候选，供调用方**逐条交给引擎验**。
 
     - 静态形态（b64 / params / DOM 容器）优先，纯本地判定；
@@ -452,6 +575,12 @@ def candidates(html: str, base_url: str, fetch_js=None) -> List[Dict[str, Any]]:
     返回 ``[{"shape", "content", "webJs", "why"}]``。加一种形态 = 在这里追加一条候选，
     调用方（`_fill_stage`）不用改分支——这是把「形态分支」换成「候选排序」的落点。
     """
+    j = detect_json_images(html) if json_ok else None
+    if j:
+        rules = rule_for(j)
+        return [{"shape": j["shape"], "content": rules["content"],
+                 "webJs": rules.get("webJs") or "",
+                 "why": "响应体 JSON 里发现图片数组（%s，%d 条），确定性生成" % (j["key"], j["n"])}]
     shape = detect(html)
     if shape and shape.get("shape") == "dom_container":
         # DOM 正文：返回**全部**候选（带证据），由调用方逐条验、必要时裁决。
@@ -461,6 +590,12 @@ def candidates(html: str, base_url: str, fetch_js=None) -> List[Dict[str, Any]]:
         return [{"shape": shape["shape"], "content": rules["content"],
                  "webJs": rules.get("webJs") or "",
                  "why": "形态判定 %s，确定性生成" % shape["shape"]}]
+    r = detect_runtime_images(runtime)
+    if r:
+        rules = rule_for(r)
+        return [{"shape": r["shape"], "content": rules["content"],
+                 "webJs": rules.get("webJs") or "",
+                 "why": "渲染页变量 %s.%s 是图片数组，确定性生成" % (r["obj"], r["key"])}]
     api = detect_api_images(html, base_url, fetch_js=fetch_js)
     if api:
         rules = rule_for(api)
@@ -478,6 +613,13 @@ def rule_for(shape: Dict[str, Any]) -> Dict[str, str]:
     if kind == "dom_container":
         return {"content": _dom_rule(str(shape["selector"]), str(shape.get("image_attr") or "")),
                 "webJs": ""}
+    if kind == "json_images":
+        return {"content": _json_images_rule(str(shape["key"]), host=str(shape.get("host") or ""),
+                                              b64=bool(shape.get("b64"))), "webJs": ""}
+    if kind in ("runtime_images", "runtime_b64_images"):
+        fn = _runtime_b64_images_webjs if kind == "runtime_b64_images" else _runtime_images_webjs
+        return {"content": "@js:result",
+                "webJs": fn(str(shape["obj"]), str(shape["key"]))}
     if kind == "api_images":
         return {"content": _api_images_rule(shape), "webJs": ""}
     raise ValueError("未知形态：%s" % (kind or "未提供"))

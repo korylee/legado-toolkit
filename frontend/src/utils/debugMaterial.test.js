@@ -26,7 +26,7 @@ test("render facts are a separate thing from material origin", () => {
 test("material origin says who fetched it: the engine's copy, or ours", () => {
   const engine = materialOrigin({ origin: "engine", id: "content" });
   assert.equal(engine.kind, "engine");
-  assert.match(engine.label, /0 请求/);
+  assert.match(engine.label, /不再请求/);
 
   const ours = materialOrigin({ origin: "fetch", fetched_at: "2026-10-21 09:12", cached: false });
   assert.equal(ours.kind, "fetch");

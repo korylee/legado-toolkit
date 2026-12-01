@@ -22,6 +22,9 @@ export const submitJob = (kind, payload = {}) => api.post("/jobs", { kind, paylo
 export const jobTimeline = (id, after = 0) =>
   api.get("/jobs/" + id + "/timeline?after=" + Number(after || 0));
 export const cancelJob = (id) => api.post("/jobs/" + id + "/cancel", {});
+
+
+
 export const retryJob = (id) => api.post("/jobs/" + id + "/retry", {});
 export const deleteJob = (id) => api.del("/jobs/" + id);
 

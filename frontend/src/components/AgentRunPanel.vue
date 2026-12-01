@@ -1,5 +1,5 @@
 <!--
-  AI 补全明细的主体：身份一行、结论概况、逐字段四态、模型调用账。
+  AI 补全明细的主体：身份一行、结论概况、逐字段终态 + 证据 + 一个动作、模型调用账。
   由任务明细弹窗（TaskDetailDialog）在 kind=agent_loop 时挂。
 
   状态从**这条任务自己的观测帧**算（取词与四态判据在 `utils/agentRun`，唯一一份），
@@ -13,13 +13,10 @@ import { computed, ref, watch } from "vue";
 import { jobLlmCallDetail, jobLlmCalls } from "../api/rules";
 import { useJobs } from "../composables/useJobs";
 import {
-  STATE_TEXT,
-  STATE_TONE,
   agentBudgetNotes,
   agentEventLine,
   fieldLabelOf,
   mergeResultRows,
-  retryFields,
 } from "../utils/agentRun";
 import { STEP_LABELS } from "../utils/steps";
 
@@ -27,8 +24,6 @@ const props = defineProps({
   jobId: { type: String, default: "" },
   //: 详情投影：结果体是事件到齐前的兜底（同 useAgentRun 的那条判据）
   detail: { type: Object, default: null },
-  //: 「再补这 N 个字段」怎么重启一轮：由调用方给；没有调试上下文就不给、也不渲染这个按钮
-  rerun: { type: Function, default: null },
 });
 
 const { frameOf } = useJobs();
@@ -65,17 +60,31 @@ const rows = computed(() => {
     : ((result && result.fields) || []).map((f) => String(f.field || "")).filter(Boolean);
   return mergeResultRows(aiEvents.value, result, fields);
 });
-const pending = computed(() => retryFields(rows.value));
-
-const retrying = ref(false);
-async function retryPending() {
-  if (!pending.value.length || retrying.value) return;
-  retrying.value = true;
-  try {
-    await props.rerun(pending.value);
-  } finally {
-    retrying.value = false;
-  }
+const result = computed(() => (props.detail && props.detail.result) || null);
+const filledCount = computed(() => rows.value.filter((r) => r.rule).length);
+const failedCount = computed(() => rows.value.filter((r) => !r.rule && (r.observed || r.error)).length);
+const deterministic = computed(() => ((result.value && result.value.fields) || [])
+  .some((f) => String((f && f.why) || "").includes("确定性生成")));
+const contentOutcome = computed(() => (result.value && result.value.content_outcome) || null);
+const outcomeLabel = computed(() => {
+  const s = String((contentOutcome.value && contentOutcome.value.status) || "");
+  return ({ usable: "可用", unverifiable: "无法判定", failed: "验不过", absent: "没有可验内容" })[s] || s;
+});
+const outcomeTone = computed(() => {
+  const s = String((contentOutcome.value && contentOutcome.value.status) || "");
+  return s === "usable" ? "success" : (s === "unverifiable" ? "warning" : "danger");
+});
+const requiredHeaderText = computed(() => {
+  const h = (contentOutcome.value && contentOutcome.value.required_header) || {};
+  return Object.entries(h).map(([k, v]) => k + "=" + v).join("；");
+});
+const expanded = ref([]);
+function triedOf(row) { return Array.isArray(row && row.tried) ? row.tried : []; }
+function isExpanded(field) { return expanded.value.includes(field); }
+function toggleEvidence(field) {
+  expanded.value = isExpanded(field)
+    ? expanded.value.filter((f) => f !== field)
+    : [...expanded.value, field];
 }
 
 // —— 模型调用账：折叠块展开才取（提示词全文几十 KB，按需单取）——
@@ -135,26 +144,45 @@ async function openCall(seq) {
 
     <p v-if="summary" class="arp-summary">{{ summary }}</p>
     <div v-for="(n, i) in notes" :key="'note' + i" class="arp-note muted">{{ n }}</div>
+    <div v-if="contentOutcome" class="arp-outcome">
+      <el-tag size="small" :type="outcomeTone" effect="plain">{{ outcomeLabel }}</el-tag>
+      <span class="arp-reason">{{ contentOutcome.why }}</span>
+      <div v-if="requiredHeaderText" class="muted arp-line">需要请求头：{{ requiredHeaderText }}</div>
+    </div>
+    <p v-if="!contentOutcome && rows.length" class="arp-summary">
+      已补 {{ filledCount }} 个字段<template v-if="failedCount">；{{ failedCount }} 个没补上（原因见下）</template>
+    </p>
 
-    <!-- 逐字段：一行一字段、三列对齐（结论一散排，规则一长就把结论挤没了） -->
-    <table v-if="rows.length" class="arp-table">
+    <!-- 逐字段：规则 / 原因（证据可展开）；不再有终态标签与逐行动作 -->
+    <table v-if="rows.length && !contentOutcome" class="arp-table">
       <thead>
-        <tr><th>字段</th><th>结论</th><th>规则 / 原因</th></tr>
+        <tr><th>字段</th><th>规则 / 原因（可展开证据）</th></tr>
       </thead>
       <tbody>
         <tr v-for="row in rows" :key="row.field">
-          <td class="arp-name">{{ row.label }}</td>
-          <td>
-            <el-tag size="small" :type="STATE_TONE[row.state]" effect="plain">
-              {{ STATE_TEXT[row.state] }}
-            </el-tag>
+          <td class="arp-name">
+            {{ row.label }}
+            <code v-if="row.state" class="arp-state">{{ row.state }}</code>
           </td>
           <td>
             <span v-if="row.rule" class="arp-rule" :title="row.rule">{{ row.rule }}</span>
-            <span v-else-if="row.error" class="arp-reason" :title="row.error">{{ row.error }}</span>
-            <span v-if="row.state === 'accepted' && row.count" class="muted arp-count">
-              · 取到 {{ row.count }} 条
-            </span>
+            <span v-else-if="row.observed || row.error" class="arp-reason"
+                  :title="row.observed || row.error">{{ row.observed || row.error }}</span>
+            <span v-if="row.count" class="muted arp-count">· 取到 {{ row.count }} 条</span>
+            <template v-if="triedOf(row).length">
+              <button type="button" class="arp-fold-toggle" @click="toggleEvidence(row.field)">
+                试过 {{ triedOf(row).length }} 条
+                <span class="arp-chevron" :class="{ 'is-open': isExpanded(row.field) }">▸</span>
+              </button>
+              <div v-if="isExpanded(row.field)" class="arp-evidence">
+                <div v-for="(t, ti) in triedOf(row)" :key="'t' + ti" class="arp-tried">
+                  <code>{{ t.rule }}</code>
+                  <span :class="t.ok ? 'muted' : 'arp-reason'">
+                    {{ t.ok ? "取到 " + (t.count || 0) + " 条" : (t.error || "无结果") }}
+                  </span>
+                </div>
+              </div>
+            </template>
           </td>
         </tr>
       </tbody>
@@ -167,7 +195,9 @@ async function openCall(seq) {
         模型调用账<span class="arp-chevron" :class="{ 'is-open': ledgerOpen }">▸</span>
       </button>
       <template v-if="ledgerOpen">
-        <div v-if="!calls.length && !callsError" class="muted arp-line">这一轮没有调用模型。</div>
+        <div v-if="!calls.length && !callsError" class="muted arp-line">
+          {{ deterministic ? "这一轮由确定性规则生成，没有调用模型。" : "这一轮没有调用模型。" }}
+        </div>
         <div v-for="call in calls" :key="call.seq" class="arp-call">
           <button type="button" class="arp-fold-toggle" @click="openCall(call.seq)">
             #{{ call.seq }} {{ call.kind }} ·
@@ -197,11 +227,7 @@ async function openCall(seq) {
       </template>
     </div>
 
-    <div v-if="rerun && pending.length" class="arp-actions">
-      <el-button size="small" type="primary" plain :loading="retrying" @click="retryPending">
-        再补这 {{ pending.length }} 个字段
-      </el-button>
-    </div>
+
   </div>
 </template>
 
@@ -226,6 +252,8 @@ async function openCall(seq) {
 .arp-table th { background: var(--el-fill-color-lighter, #fafafa); font-weight: 500; }
 .arp-name { white-space: nowrap; font-weight: 500; }
 .arp-rule { font-family: Consolas, Monaco, monospace; }
+.arp-state { margin-left: 6px; padding: 0 4px; font-family: Consolas, Monaco, monospace;
+  font-size: 12px; color: var(--el-text-color-secondary); }
 .arp-reason { color: var(--el-color-danger); }
 .arp-count { font-size: 12px; white-space: nowrap; }
 .arp-fold { margin-top: 4px; font-size: 12px; }
@@ -246,5 +274,9 @@ async function openCall(seq) {
   background: var(--el-fill-color-light); border-radius: 4px;
   white-space: pre-wrap; font-size: 12px;
 }
-.arp-actions { margin-top: 4px; }
+.arp-actions { margin-top: 4px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.arp-outcome { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 6px 0; }
+.arp-evidence { margin: 4px 0 0; padding-left: 4px; font-size: 12px; }
+.arp-tried { display: flex; gap: 6px; align-items: baseline; margin: 2px 0; word-break: break-all; }
+.arp-tried code { font-family: Consolas, Monaco, monospace; }
 </style>

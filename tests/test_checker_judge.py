@@ -19,7 +19,7 @@ import unittest
 from core.jvm_health import static_rule_complete
 from core.loader import _normalize_url
 from core.models import build_record
-from core.urls import split_url_options
+from core.urls import RuleCarrier
 
 
 class StaticRuleCompletenessTests(unittest.TestCase):
@@ -123,7 +123,8 @@ class UrlOptionTests(unittest.TestCase):
     """
 
     def test_splits_url_and_options(self):
-        url, opt = split_url_options('https://a.com/s,{"method":"POST"}')
+        carrier = RuleCarrier.parse('https://a.com/s,{"method":"POST"}', strict=False)
+        url, opt = carrier.selector, carrier.options
         self.assertEqual(url, "https://a.com/s")
         self.assertEqual(opt, {"method": "POST"})
 
@@ -134,25 +135,40 @@ class UrlOptionTests(unittest.TestCase):
         「第一个」与「最后一个」不同，**只断言 URL 干净**（不要求选项可解析：
         切第一个之后剩下的那截本来就不是合法 JSON，Legado 也当没有选项）。
         """
-        url, _opt = split_url_options('https://a.com/s?q=x,{"a":1},{"method":"POST"}')
+        url = RuleCarrier.parse('https://a.com/s?q=x,{"a":1},{"method":"POST"}', strict=False).selector
         self.assertEqual(url, "https://a.com/s?q=x")
 
     def test_whitespace_around_the_comma_is_allowed(self):
         """`,` 与 `{` 之间可以有空白——实测语料里的 JSON 是多行缩进的。"""
-        url, opt = split_url_options('https://a.com/s  ,\n  {"method": "POST"}')
+        carrier = RuleCarrier.parse('https://a.com/s  ,\n  {"method": "POST"}', strict=False)
+        url, opt = carrier.selector, carrier.options
         self.assertEqual(url, "https://a.com/s")
         self.assertEqual(opt["method"], "POST")
 
     def test_no_options_returns_the_whole_thing(self):
-        self.assertEqual(split_url_options("https://a.com/s?q=1"),
-                         ("https://a.com/s?q=1", {}))
+        carrier = RuleCarrier.parse("https://a.com/s?q=1", strict=False)
+        self.assertEqual((carrier.selector, carrier.options), ("https://a.com/s?q=1", {}))
+
+    def test_inherit_rule_options_keeps_source_options(self):
+        """候选只给选择器时，源里的 URL 选项（webView 等）必须保留——丢了正文就不渲染。"""
+        from core.urls import inherit_rule_options
+
+        self.assertEqual(inherit_rule_options("a@href", 'a@href##$##,{"webView":true}'),
+                         'a@href##$##,{"webView":true}')
+        # 新规则自带选项时合并，同名以新值为准
+        self.assertEqual(
+            inherit_rule_options('a@href##$##,{"x":1}', 'a@href##$##,{"webView":true}'),
+            'a@href##$##,{"webView":true,"x":1}')
+        # 旧规则没有选项：原样返回，不凭空造
+        self.assertEqual(inherit_rule_options("a@href", "a@href"), "a@href")
 
     def test_ensure_option_appends_or_merges(self):
-        from core.urls import ensure_option, has_option
+        from core.urls import ensure_option
 
         text = 'https://a.com/s,{"method":"POST"}'
-        self.assertTrue(has_option(text, "method"))
-        self.assertFalse(has_option(text, "webView"))
+        opts = RuleCarrier.parse(text, strict=False).options
+        self.assertTrue(opts.get("method"))
+        self.assertFalse(opts.get("webView"))
         after, state, why = ensure_option(text, "webView", True)
         self.assertEqual((state, why), ("merged", ""))
         self.assertEqual(after, 'https://a.com/s,{"method":"POST","webView":true}')
@@ -174,7 +190,8 @@ class UrlOptionTests(unittest.TestCase):
         选项；解析失败只是不应用选项，**URL 已经被切了**（`AnalyzeUrl.kt:219-231`）。
         我们跟着切，才是同一个行为。
         """
-        url, opt = split_url_options('https://a.com/s,{"body": "id"="x"}')
+        carrier = RuleCarrier.parse('https://a.com/s,{"body": "id"="x"}', strict=False)
+        url, opt = carrier.selector, carrier.options
         self.assertEqual(url, "https://a.com/s")
         self.assertEqual(opt, {})
 

@@ -34,44 +34,44 @@ class MaterialVerdictTests(unittest.TestCase):
     """四档答案，以及**渲染过**这一维（缺了它就是上面那个坑）。"""
 
     def test_rendered_material_is_readable_even_when_the_layer_says_L3(self):
-        """渲染过的材料里 DOM 已经是脚本产物——层那条（关于原文的）结论不再成立。
+        """渲染过的材料里 DOM 已经是脚本产物——层那条（关于原文）的结论不再成立。
 
         这一格就是那个坑：渲染后层照旧是 L3（那段负载证据写在 `<script>` 里，渲染不会
         让它消失），照层判会把「已经有 34 张真图的 DOM」说成「目标不在 DOM 里」。
+        静态那份则一律先渲染（见下一个用例）。
         """
         layer = {"layer": "L3"}
         self.assertEqual(material_verdict(layer, MATERIAL_UNKNOWN),
-                         VERDICT_UNKNOWN)
+                         VERDICT_NEEDS_RENDER)
         self.assertEqual(material_verdict(layer, MATERIAL_RENDERED_DOM),
                          VERDICT_READABLE)
+    def test_l3_static_material_always_needs_rendering(self):
+        """L3 静态材料一律先渲染：加密负载可能就是目标本身，静态原文回答不了「在不在」。
 
-    def test_l3_evidence_does_not_discard_static_material(self):
-        """L3 静态材料按「目标在不在」分档：有目标→unknown（不渲染）；空容器→needs_render。
-
-        旧版把 L3 静态材料**一律** unknown、永不渲染；那样加密页的空占位容器永远等不到
-        渲染。这里用 `has_wanted` 区分：
-        目标明明不在材料里（空容器、0 图）时才升级渲染，避免把「渲染后已有真图的 DOM」
-        也重走一遍。
+        旧版用 `has_wanted` 分档（有目标→unknown 不渲染），而它按「有 src 的 img 数」判：
+        实测漫士多正文容器是空的，但站点 4 个 logo/工具条图标让它判成「有目标」，
+        加密正文页于是永不升级渲染，模型只能对着空的 `#chapter-images` 猜。
         """
         from backend.jobs.generate_source_job import stage_needs_render
         from core.page_layer import WANT_MEDIA, classify_page, material_facts
 
         def _page(body):
-            html = '<html><script>var data = "%s"</script>%s</html>' % ('A' * 220, body)
+            html = '<html><script>var data = "%s"</script>%s</html>' % ("A" * 220, body)
             layer = classify_page(html, WANT_MEDIA)
-            self.assertEqual(layer['layer'], 'L3')
-            result = {'steps': [{'name': 'content', 'page_id': 'p', 'url': 'https://x/1'}],
-                      'pages': [{'id': 'p', 'html': html, 'page_layer': layer}]}
+            self.assertEqual(layer["layer"], "L3")
+            # 加密页不得产出「有/没有目标」的布尔事实：静态原文判断不了。
+            self.assertIsNone(layer["has_wanted"])
+            result = {"steps": [{"name": "content", "page_id": "p", "url": "https://x/1"}],
+                      "pages": [{"id": "p", "html": html, "page_layer": layer}]}
             return layer, result
-
         has_target, r1 = _page('<div id="content"><img src="a"><img src="b"></div>')
         empty, r2 = _page('<div id="content"></div>')
-        self.assertEqual(material_facts(has_target, MATERIAL_UNKNOWN)['verdict'],
-                         VERDICT_UNKNOWN)
-        self.assertFalse(stage_needs_render(r1, 'content'))
-        self.assertEqual(material_facts(empty, MATERIAL_UNKNOWN)['verdict'],
-                         VERDICT_NEEDS_RENDER)
-        self.assertTrue(stage_needs_render(r2, 'content'))
+        chrome, r3 = _page('<div class="toolBar"><a><img src="logo"></a></div>'
+                            '<div id="content"></div>')
+        for layer, res in ((has_target, r1), (empty, r2), (chrome, r3)):
+            self.assertEqual(material_facts(layer, MATERIAL_UNKNOWN)["verdict"],
+                             VERDICT_NEEDS_RENDER)
+            self.assertTrue(stage_needs_render(res, "content"))
 
     def test_l2_and_l4_still_require_rendering(self):
         for layer in ('L2', 'L4'):

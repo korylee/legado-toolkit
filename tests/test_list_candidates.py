@@ -13,6 +13,24 @@ class TocCandidateTests(unittest.TestCase):
                       % (i, i) for i in range(5))
             + "</div></body></html>")
 
+    def test_positional_candidate_when_same_shape_in_sibling_blocks(self):
+        """同形容器分处同构父块（章节块/推荐位）时，用「倒数第 N 个父块」的普通 CSS 定位。"""
+        html = ("<html><body><main>"
+                '<section class="mt-8"><h2>最新章节</h2><ul class="grid grid-cols-5">'
+                + "".join('<li><a href="/comic/1/%d.html">第%d话</a></li>' % (i, i) for i in range(3))
+                + '</ul></section>'
+                '<section class="mt-8"><h2>章节目录</h2><ul class="grid grid-cols-5">'
+                + "".join('<li><a href="/comic/1/%d.html">第%d话</a></li>' % (i, i) for i in range(6))
+                + '</ul></section>'
+                '<section class="mt-8"><h2>猜你喜欢</h2><ul class="grid">'
+                '<li><a href="/comic/9/1.html">推荐</a></li></ul></section>'
+                "</main></body></html>")
+        got = list_candidates("toc", html)
+        self.assertTrue(got)
+        self.assertEqual(got[0]["items"], 6)
+        self.assertTrue(got[0]["rules"]["chapter_list"].startswith(
+            "section.mt-8:nth-last-of-type(2) > ul.grid.grid-cols-5 > li"))
+
     def test_detects_chapter_list(self):
         got = list_candidates("toc", self.HTML)
         self.assertTrue(got)
@@ -68,3 +86,18 @@ class SingleResultTests(unittest.TestCase):
         self.assertEqual(
             [c for c in list_candidates("search", self.HTML, keyword="别的")
              if "/comic/" in c["prefix"]], [])
+
+
+class CssHoldsTests(unittest.TestCase):
+    """跨页证据是**纯判断**：只看「这条 CSS 在别的页面上是否仍然唯一且取得到」。"""
+
+    def test_single_container_holds_and_duplicate_container_does_not(self):
+        from core.repair.list_candidates import css_holds_on
+
+        rules = {"chapter_list": "ul.grid.grid-cols-5 > li"}
+        one = '<ul class="grid grid-cols-5">' + "".join(
+            '<li class="c"><a href="/1/%d.html">第%d话</a></li>' % (i, i) for i in range(3)) + "</ul>"
+        self.assertTrue(css_holds_on(one, rules))
+        self.assertFalse(css_holds_on(one + one, rules))
+        # 数据判据本来就自适应：一律判成立
+        self.assertTrue(css_holds_on(one + one, {"chapter_list": "@js:whatever"}))

@@ -445,7 +445,7 @@ function resetDebugState() {
  * @returns {Object} 结果体（含 error 时调用方自行呈现）
  */
 async function executeRun({ source: runSource, target: runTarget, query: runQuery,
-                             confirmPush: askPush, draftRevision = null }) {
+                             confirmPush: askPush, draftRevision = null, render = false }) {
   // 一次运行使用固定快照；用户在等待期间切换通道、App 地址或缓存档，
   // 不应把「预检的是 A、实际跑的是 B」拼成一条结论。
   const runChannel = channel.value;
@@ -468,7 +468,7 @@ async function executeRun({ source: runSource, target: runTarget, query: runQuer
   try {
     if (runChannel === "jvm") {
       const submitted = await jvmDebug({ source: runSourceSnapshot, target: runTarget,
-        query: runQuery,
+        query: runQuery, render: !!render,
         signal: abort?.signal });
       const jobId = (submitted && submitted.job_id) || "";
       if (!jobId) {

@@ -241,6 +241,7 @@ class LoginWallTests(unittest.TestCase):
                 self.assertIs(S.login_wall(bad, True), False)
 
 
+
 class CandidatePatchTests(unittest.TestCase):
     def setUp(self):
         self.source = {

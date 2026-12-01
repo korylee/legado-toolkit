@@ -196,6 +196,11 @@ STEP_URL_RULE: Dict[str, Tuple[str, bool]] = {
 WEBVIEW_OPTION = ',{"webView":true}'
 
 
+
+
+
+
+
 def _patch_literal(text: str) -> Tuple[str, str, str]:
     """URL 字面量（`searchUrl` 的一行）加选项 → ``(改后, 形态, 原因)``。原因非空 = 没改。"""
     after, state, why = ensure_option(text, "webView", True)

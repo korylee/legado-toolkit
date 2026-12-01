@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
-from core.repair.arbiter import pick_content, pick_entries
+from core.repair.arbiter import pick_content, pick_search_entries
 
 OPTIONS = [
     {"selector": "div.gift",
@@ -46,28 +46,28 @@ class PickContentTests(unittest.IsolatedAsyncioTestCase):
 LIST_OPTIONS = [
     {"selector": "div.nav > a", "items": 2,
      "samples": [{"name": "作品要求", "url": "/custom/1"}],
-     "keyword_hits": 0.0, "same_book": 0.0},
-    {"selector": "#chapter-items > div", "items": 240,
-     "samples": [{"name": "第1话", "url": "/32944/1.html"}],
-     "keyword_hits": 0.0, "same_book": 1.0},
+     "keyword_hits": 0.0},
+    {"selector": "#search-results > div", "items": 240,
+     "samples": [{"name": "绍宋", "url": "/book/1"}],
+     "keyword_hits": 1.0},
 ]
 
 
-class PickEntriesTests(unittest.IsolatedAsyncioTestCase):
+class PickSearchEntriesTests(unittest.IsolatedAsyncioTestCase):
     async def test_picks_index(self):
         with mock.patch("core.repair.llm.LLMClient.chat",
                         new=mock.AsyncMock(return_value='{"index": 2}')):
-            got = await pick_entries("toc", LIST_OPTIONS)
+            got = await pick_search_entries(LIST_OPTIONS)
         self.assertEqual(got, 1)
 
     async def test_invalid_output_is_none(self):
         with mock.patch("core.repair.llm.LLMClient.chat",
                         new=mock.AsyncMock(return_value="{}")):
-            got = await pick_entries("toc", LIST_OPTIONS)
+            got = await pick_search_entries(LIST_OPTIONS)
         self.assertIsNone(got)
 
     async def test_error_is_none(self):
         with mock.patch("core.repair.llm.LLMClient.chat",
                         new=mock.AsyncMock(side_effect=RuntimeError("超时"))):
-            got = await pick_entries("toc", LIST_OPTIONS)
+            got = await pick_search_entries(LIST_OPTIONS)
         self.assertIsNone(got)

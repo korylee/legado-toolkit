@@ -230,7 +230,7 @@
 > JS 里**尽量不写反斜杠转义**：换行用 `String.fromCharCode(10)`，这样 JSON 只过一层转义，
 > 不会在「JSON → JS 字符串 → 正则」中被吃掉。
 
-站点个案（口袋漫画的图片签名会过期、目录选错会重复 30 章）2026-09-20 修过一轮，细节看 git log。
+
 
 → 这两种已见形态（base64 列表 / `params` 对象）生成链会**确定性生成**
 （`core/repair/content_shapes.py`），不再让模型写解码管线；模型只兜认不出的形态。
@@ -373,7 +373,7 @@ Map）、`java.connect(url, header)`、`java.log` / `java.toast`、`baseUrl`、`
 编码/加密类也在 `java` 上（`JsExtensions` 继承 `JsEncodeUtils`）：`java.base64Decode` /
 `java.base64Encode` / `java.createSymmetricCrypto(transformation, key, iv)` /
 `java.queryTTF` / `java.replaceFont`。**只写确认存在的函数**——编造 `java.getPageUrl()`
-这类会让整段抛 `ScriptException`（实测 2026-10-30）。
+这类会让整段抛 `ScriptException`。
 
 js 里可用的**变量**（教程列的常用集）：`book`（书籍类）、`chapter`（当前章节类）、
 `cookie`（CookieStore）、`cache`（CacheManager）、`title`（当前标题）、`src`（页面源码）——

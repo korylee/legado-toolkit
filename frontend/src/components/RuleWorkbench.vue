@@ -10,7 +10,7 @@ import { ElMessage } from "element-plus";
 import { QuestionFilled } from "@element-plus/icons-vue";
 
 import { getJobDetail } from "../api/jobs";
-import { agentPlan } from "../api/rules";
+import { agentPlan, applyHeader, imageProbe } from "../api/rules";
 import { useMobile } from "../composables/useMobile";
 import RuleField from "./RuleField.vue";
 import EvidencePanel from "./EvidencePanel.vue";
@@ -174,24 +174,75 @@ function pathValue(path) {
  * 后端这一轮**可能改了源本身**（自动加了 `webView` 选项）：那种情况整份交回草稿——
  * 只落字段的话，事件说「已加」而那条 URL 规则还是原样，下次在 App 里读仍是占位图。
  */
+const pendingHeader = ref(null);
+const headerApplying = ref(false);
+const pendingHeaderText = computed(() =>
+  Object.entries((pendingHeader.value && pendingHeader.value.extra) || {})
+    .map(([k, v]) => k + "=" + v).join("；"));
+
+function maybeWriteRequiredHeader(result) {
+  const outcome = result && result.content_outcome;
+  const extra = outcome && outcome.required_header;
+  if (!extra || !Object.keys(extra).length) { pendingHeader.value = null; return; }
+  pendingHeader.value = { extra: { ...extra }, merged: String(outcome.merged_header || ""),
+                         error: String(outcome.header_error || "") };
+}
+
+async function commitPendingHeader() {
+  const item = pendingHeader.value;
+  if (!item) return;
+  if (running.value) { ElMessage.warning("当前有调试在跑，结束后再补请求头"); return; }
+  const urls = imageUrls.value;
+  if (!urls.length) { ElMessage.warning("没有可用的图片地址：先调试正文"); return; }
+  pendingHeader.value = null;
+  headerApplying.value = true;
+  try {
+    const res = await applyHeader({
+      source: props.form, urls,
+      page_url: String((evidenceStep.value && evidenceStep.value.url) || ""),
+      required_header: { ...(item.extra || {}) },
+    });
+    if (res && res.status === "applied" && res.source) {
+      const rule = String(((res.source.ruleContent || {}).content) || "");
+      if (rule) props.updateField("ruleContent.content", rule);
+      if (res.source.header !== undefined) props.updateField("header", res.source.header);
+      ElMessage.success(res.scope === "image"
+        ? "已补上图片 Referer（写进正文规则，页面请求不受影响）"
+        : "已补上请求头（写进扩展配置 · header，图片已复核可加载）");
+    } else {
+      ElMessage.warning("没能补上请求头：" + String((res && res.reason) || "复核没过，已回滚"));
+    }
+  } catch (e) {
+    ElMessage.warning("补请求头失败：" + String((e && e.message) || e));
+  } finally {
+    headerApplying.value = false;
+  }
+}
+
 function applyAiResult(result) {
   if (!result) return;
   if (result.source && typeof result.source === "object") workspace.updateDraft(result.source);
   const map = AUTOFILL_RULE_FIELDS[evidenceStepName.value] || {};
+  const outcome = result && result.content_outcome;
   for (const row of result.fields || []) {
     const path = map[row.field];
     if (!path || !row.rule) continue;
-    const checked = row.try_result || null;
-    // 快验答不了（材料 × 规则形态不匹配）：规则照落，但不升格为「可用」——
-    // 验收仍走单步调试（AGENTS #3）
-    if (row.pending_engine || (checked && checked.unfaithful)) {
+    // 正文三态：unverifiable/failed 不写规则（无法判定不等于可用）
+    if (outcome && (row.field === "content" || row.field === "webJs")
+        && outcome.status !== "usable") continue;
+    // 结论只有后端给（state）：verified 直接落；unverified 也落但不覆盖用户已填；
+    // empty / no_rule / blocked 不落规则。
+    if (row.state === "verified") {
       props.updateField(path, String(row.rule));
       continue;
     }
-    if (!checked || !checked.ok) continue;
-    if (String(pathValue(path) || "").trim()) continue;   // 用户已填的不覆盖
-    props.updateField(path, String(row.rule));
+    if (row.state === "unverified") {
+      if (String(pathValue(path) || "").trim()) continue;
+      props.updateField(path, String(row.rule));
+      continue;
+    }
   }
+  maybeWriteRequiredHeader(result);
 }
 
 /** 刷新后重挂那一轮还在跑的 AI 补全；终态才落框（在跑时没有结果体可写） */
@@ -207,18 +258,7 @@ async function resumeAiJob() {
   });
 }
 
-/** 明细弹窗里「再补这 N 个字段」：同一套流程只带它们 */
-async function rerunAgentFields(fields) {
-  if (aiRunning.value || !evidenceJobId.value) return;
-  const { done } = await agent.submit({
-    debugJobId: evidenceJobId.value,
-    step: evidenceStepName.value,
-    only: fields,
-    keyword: debugQuery.value,
-  });
-  const result = await done;
-  if (result) applyAiResult(result);
-}
+
 
 // —— 整组 AI 补全：AI 吃的是任务行里的材料，所以材料必须来自本机引擎
 const canAiFill = computed(() => !!evidenceJobId.value
@@ -235,6 +275,7 @@ async function aiFillStep() {
   });
   const result = await done;
   if (result) applyAiResult(result);
+  else ElMessage.warning((agent.error && agent.error.value) || "AI 补全没有结果");
 }
 
 // —— 字段结论：**宿主算好给字段**（字段自己不再存事实，免得两个事实源）
@@ -440,6 +481,79 @@ const evidenceStep = computed(() => {
   if (!name || !evidence.value) return null;
   return (evidence.value.steps || []).find((s) => s && s.name === name) || null;
 });
+const imageProbeResult = ref(null);
+const imageProbeLoading = ref(false);
+const imageProbeError = ref("");
+let imageProbeSeq = 0;
+
+/** 从当前内容步的结构化正文抽图片地址（有 <img> 取 src，否则按行取 http 地址）。 */
+const imageUrls = computed(() => {
+  const structured = (evidenceStep.value && evidenceStep.value.structured) || {};
+  const text = String(structured.content || "");
+  const uniq = (arr) => [...new Set(arr)];
+  const imgs = uniq([...text.matchAll(/<img[^>]+src="([^"]+)"/g)].map((m) => m[1]));
+  if (imgs.length) return imgs.slice(0, 6);
+  // JSON/普通文本里 URL 不一定在行首：全局再兜一层
+  return uniq([...text.matchAll(/https?:\/\/[^\s"'<>]+/g)].map((m) => m[0])).slice(0, 6);
+});
+const canProbeImages = computed(() => props.activeRuleTab === "content" && imageUrls.value.length > 0);
+//: 同一任务同页同首图才算同一份；内容等长但换了图也要重探。
+const imageProbeKey = computed(() => {
+  if (!canProbeImages.value) return "";
+  return [evidenceJobId.value, String((evidenceStep.value && evidenceStep.value.url) || ""),
+          imageUrls.value[0] || ""].join("\n");
+});
+const imageProbeNote = computed(() => {
+  if (imageProbeError.value) return imageProbeError.value;
+  const r = imageProbeResult.value;
+  if (!r) return "";
+  return r.verdict === "usable" ? "图片可加载" : (r.verdict === "absent" ? "没有图片地址" : "图片地址本机无法判定");
+});
+
+async function runImageProbe(force = false) {
+  if (!imageUrls.value.length || imageProbeLoading.value) return;
+  const seq = ++imageProbeSeq;
+  imageProbeLoading.value = true;
+  imageProbeError.value = "";
+  try {
+    const res = await imageProbe({
+      source: props.form, urls: imageUrls.value,
+      page_url: String((evidenceStep.value && evidenceStep.value.url) || ""),
+      force: Boolean(force),
+    });
+    if (seq !== imageProbeSeq) return;   // 期间换了任务/页/首图：迟到的旧应答不得写回
+    imageProbeResult.value = res;
+    if (force) {
+      ElMessage({ type: res.verdict === "usable" ? "success" : "warning",
+                  message: imageProbeNote.value, duration: 2500 });
+    }
+    if (res && res.required_header && Object.keys(res.required_header).length) {
+      pendingHeader.value = { extra: { ...res.required_header },
+                             merged: String(res.merged_header || ""),
+                             error: String(res.header_error || "") };
+    } else {
+      pendingHeader.value = null;
+    }
+  } catch (e) {
+    if (seq !== imageProbeSeq) return;
+    imageProbeResult.value = null;
+    imageProbeError.value = "图片地址探测失败：" + String((e && e.message) || e);
+  } finally {
+    if (seq === imageProbeSeq) imageProbeLoading.value = false;
+  }
+}
+
+//: 内容步调试完自动探一次（同 job/页/首图只探一次）；按钮用于手动重查。
+watch(imageProbeKey, (key) => {
+  imageProbeSeq += 1;                 // 作废在途的旧应答
+  imageProbeLoading.value = false;
+  imageProbeResult.value = null;
+  imageProbeError.value = "";
+  pendingHeader.value = null;
+  if (!key) return;
+  void runImageProbe();
+}, { immediate: true });
+
 //: 换了材料（另一次调试）：所有结论都作废——它们描述的是上一份页面材料
 watch(() => evidenceJobId.value, () => {
   fieldFacts.value = {};
@@ -465,6 +579,27 @@ const evidencePage = computed(() => {
     (p) => p && String(p.id || p.page_id || "") === pageId,
   ) || null;
 });
+
+//: 「这一步的材料要渲染后才能读」——判据来自后端（`pages[].material_verdict`），
+//: 前端只据此给动作，不按层码自己解释（AGENTS #24：后端出缺口，消费侧取词）。
+const renderNeeded = computed(
+  () => String((evidencePage.value || {}).material_verdict || "") === "needs_render",
+);
+const canRenderStep = computed(
+  () => renderNeeded.value && !!evidenceJobId.value && !!evidenceStepName.value,
+);
+
+/** 点「带渲染调试」= 用 **webView 那条 key 再跑一次这一步的调试**（与「从〈段〉开始调试」同一条链）。
+ *  跑完由壳写入新任务号，证据面板按任务号重取——不篡改旧任务的结果，也不改任何规则。 */
+function doRenderStep() {
+  const stage = evidenceStepName.value;
+  const url = stepUrlOf(stage, debugSources.value);
+  if (!stage || !url) {
+    const word = STEP_LABELS[stage] || stage || "这一步";
+    return ElMessage.warning(`${word}还没有可用的页面地址：先跑一次调试`);
+  }
+  return debugRun({ target: STEP_TARGETS[stage], query: url, render: true });
+}
 
 //: 工作区记着的**调试材料**（壳打开时查、调试跑完写入）。材料行与「去调试」读它
 const material = computed(() => {
@@ -537,7 +672,7 @@ function rerunFromStep(stepName) {
 //  弹窗里那个按钮也就不出现）。
 function openDetail(kind, id) {
   if (!id || !detailDialog.value) return;
-  detailDialog.value.open(id, kind === "agent_loop" ? { rerun: rerunAgentFields } : {});
+  detailDialog.value.open(id);
 }
 
 defineExpose({ rerunFromStep, selectRuleStep, openDetail });
@@ -649,6 +784,11 @@ onMounted(() => {
 
           <!-- 原地跑：发起、等待、取消都在这一条；跑完不切视图，证据栏按新任务号自己刷新。
                明细不在这里——它自动弹出，关掉后由壳顶 alert 的「明细」再呼出（同一动作一处）。 -->
+          <div v-if="pendingHeader" class="rule-header-note">
+            <span>图片需要请求头：{{ pendingHeaderText }}</span>
+            <el-button size="small" type="primary" :loading="headerApplying" @click="commitPendingHeader">补上图片 Referer</el-button>
+            <el-button size="small" @click="pendingHeader = null">忽略</el-button>
+          </div>
           <div class="rule-runbar">
             <!-- 动作是**步骤级**的（成本与粒度都按步骤算），字段行上不再有按钮。
                  「快验」（整组一次调用）等后端那一轮再上：现在改完一条会自动验那一条 -->
@@ -657,6 +797,12 @@ onMounted(() => {
                        @click="aiFillStep">
               AI 补全
             </el-button>
+            <el-button v-if="canProbeImages" size="small" :loading="imageProbeLoading"
+                       @click="runImageProbe(true)">检查图片地址</el-button>
+            <!-- 材料判「先渲染」时的动作：与「检查图片地址」同一条操作栏（用 webView 再跑一次这一步的调试，不改规则） -->
+            <el-button v-if="canRenderStep" size="small" :loading="running"
+                       title="这一页要渲染后才有内容：用 webView 再跑一次这一步的调试（不改任何规则）"
+                       @click="doRenderStep">带渲染调试</el-button>
             <!-- 起跑点：主按钮 = 「从搜索开始调试」（最常用，点一次就到）；
                  右侧箭头展开四项 = App 的 key 语法那四档。主按钮**固定这个文案**，不随选中段变
                  （同一位置变含义是踩过的坑）。名字负责指起点，悬停补「会跑到哪」。 -->
@@ -755,4 +901,5 @@ onMounted(() => {
 .rule-help.is-warn {
   color: var(--el-color-warning);
 }
+.rule-header-note { display: flex; align-items: center; gap: var(--app-space-2); margin: 0 0 var(--app-space-2); }
 </style>

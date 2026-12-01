@@ -36,7 +36,7 @@ from core.app_debug import (build_steps, engine_pages, fetch_debug_pages, matche
 from core.debug_keys import EXPLORE_PREFIX, is_content_key
 from core.paths import ARGS_PARTS, data_path, job_run_dir
 from core import quality as Q
-from core.urls import split_url_options
+from core.urls import RuleCarrier
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 AGSVC = ROOT / "appservice"
@@ -518,7 +518,7 @@ def _annotate_render(pages: Any, out: Dict[str, Any]) -> None:
     为什么必须在这里判、而不是让前端比字符串：页面地址身上带着 App 才懂的请求选项
     （`…/1.html,{"webView":true}`），而引擎报回来的渲染地址是**裸地址**——直接比会
     判成「没渲染」，也就是说反（2026-10-21 实测：C 用例渲染成功却会被说成没渲染）。
-    剥选项只有一份权威实现（`core.urls.split_url_options`，AGENTS #20），前端没有、也
+    剥选项只有一份权威实现（`core.urls.RuleCarrier.parse(..., strict=False)`，AGENTS #20），前端没有、也
     不该有第二份。
 
     落什么：
@@ -538,11 +538,11 @@ def _annotate_render(pages: Any, out: Dict[str, Any]) -> None:
         # 扣掉 `render_reason` 才是这一页的事实。
         ok = bool(rendered) and not reason
         render_js = out.get("render_js")
-        bare_render = split_url_options(render_url)[0].rstrip("/") if render_url else ""
+        bare_render = RuleCarrier.parse(render_url, strict=False).selector.rstrip("/") if render_url else ""
         for page in pages or []:
             if not isinstance(page, dict):
                 continue
-            bare = split_url_options(str(page.get("url") or ""))[0].rstrip("/")
+            bare = RuleCarrier.parse(str(page.get("url") or ""), strict=False).selector.rstrip("/")
             if bare_render and bare == bare_render:
                 page["rendered"] = ok
                 if reason:
@@ -565,8 +565,8 @@ def _mark_placeholder(steps: Any) -> None:
         if isinstance(step, dict) and step.get("name") == "content":
             step["verdict"] = Q.VERDICT_UNKNOWN
             step["ok"] = False
-            step["detail"] = ("正文规则为空：这次用临时占位规则只取页面材料，正文未验证"
-                              "（写好规则后单步调试）")
+            step["probe_only"] = True
+            step["detail"] = ""
 
 
 def run_jvm_debug(source: Dict[str, Any],
@@ -799,6 +799,10 @@ def run_jvm_debug(source: Dict[str, Any],
         out["pages"] = fetch_debug_pages(steps, src, proxy=proxy,
                                          engine_html=engine_pages(meta.get("engine_html")))
         _annotate_render(out["pages"], out)
+        # 渲染事实已定，再写每页「这份材料能回答什么」——构建时算会把渲染后的页判成 needs_render。
+        from core.page_layer import annotate_material_verdict
+
+        annotate_material_verdict(out["pages"])
         _reject_full_page_content(steps, out["pages"])
     except Exception as e:
         # 补证据失败绝不能把已经拿到的判定丢掉（与设备通道同一立场）

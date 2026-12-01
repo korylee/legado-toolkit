@@ -13,8 +13,8 @@
 //: （搜索 / 详情 / 目录 / 正文），由调用侧（`gapLine` 的第二个参数）传进来——
 //: 动作名不点对象的话，没人知道要跑的是哪一步。
 const GAP_TEXT = {
-  no_engine: "还没跑过{step}：先跑一次本机调试",
-  rule_missing: "{step}的规则是空的：先写一条，再调试{step}",
+  no_engine: "{step}还没跑过：点「从搜索开始调试」",
+  rule_missing: "{step}规则还没生成：点「AI 补全」",
   page_not_recorded: "引擎没为{step}记录页面：先把它跑起来",
   no_url: "引擎没请求{step}的页面，也没有可用的上游链接：先检查上一步",
   page_fetch_missing: "页面没取回来：调试{step}再试",

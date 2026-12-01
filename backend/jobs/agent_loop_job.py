@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 import pathlib
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from backend.jobs import run_events, runner
 from fastapi.concurrency import run_in_threadpool
@@ -37,21 +37,20 @@ def run_dir_of(job_id: str) -> pathlib.Path:
     return job_run_dir("agent", job_id, data_dir())
 
 
-def _apply_and_verify_webview(source: Dict[str, Any], step: str, *,
-                              keyword: str, toc_url: str, explore_url: str,
-                              cookie: str,
-                              proxy: str) -> Dict[str, Any]:
+def _land_webview(source: Dict[str, Any], step: str, *,
+                  keyword: str, toc_url: str, explore_url: str,
+                  cookie: str, proxy: str) -> Dict[str, Any]:
     """落 webView + 复核产出该地址的那一步。**实现只有一份**在
-    ``debug_materials.apply_and_verify`（端点与 AI 链共用）；这里保留这个名字，
+    ``debug_materials.verify_webview``（端点与 AI 链共用）；这里保留这个名字，
     是因为 AI 链的事件包装与测试按它 mock/计数。"""
     from backend.jobs import debug_materials
 
-    return debug_materials.apply_and_verify(
+    return debug_materials.verify_webview(
         source, step, keyword=keyword, toc_url=toc_url, explore_url=explore_url,
         cookie=cookie, proxy=proxy)
 
 
-async def _verify_and_apply_webview(
+async def _verify_and_land_webview(
         source: Dict[str, Any], step: str, debug_result: Dict[str, Any],
         debug_job_payload: Dict[str, Any], *, fallback_keyword: str,
         run_dir: pathlib.Path) -> Dict[str, Any]:
@@ -66,17 +65,21 @@ async def _verify_and_apply_webview(
     verify_in = debug_materials.verify_inputs(source, debug_result, debug_job_payload,
                                               fallback_keyword=fallback_keyword)
     applied = await run_in_threadpool(
-        _apply_and_verify_webview, source, step,
+        _land_webview, source, step,
         keyword=verify_in["keyword"], toc_url=verify_in["toc_url"],
         explore_url=verify_in["explore_url"],
         cookie=str(debug_job_payload.get("cookie") or ""),
         proxy=str(debug_job_payload.get("proxy") or ""))
-    if applied.get("ok"):
-        run_events.append_state(run_dir, 'material', 'webview_applied', step=step, path=applied["path"], before=applied["before"][:200], after=applied["after"][:200])
-    elif applied.get("path"):
-        run_events.append_state(run_dir, 'material', 'webview_rejected', step=step, path=applied["path"], reason=str(applied.get("reason") or "")[:200])
+    if applied.status == "applied":
+        run_events.append_state(run_dir, 'material', 'webview_applied', step=step,
+                                path=applied.path, before=applied.before[:200],
+                                after=applied.after[:200])
+    elif applied.status == "already":
+        run_events.append_state(run_dir, 'material', 'webview_skipped', step=step,
+                                reason="已经配置 webView")
     else:
-        run_events.append_state(run_dir, 'material', 'webview_skipped', step=step, reason=str(applied.get("reason") or "")[:200])
+        run_events.append_state(run_dir, 'material', 'webview_rejected', step=step,
+                                path=applied.path, reason=str(applied.reason or "")[:200])
     return applied
 
 
@@ -104,14 +107,138 @@ async def _try_fixable_source(
         return None                      # 有材料：走正常的补全路径
     if probe_row.get("fixable") is not True:
         return None
-    fixed = await _verify_and_apply_webview(
+    fixed = await _verify_and_land_webview(
         job_source(debug_job), step, probe, debug_job_payload,
         fallback_keyword=fallback_keyword, run_dir=run_dir)
-    if not fixed.get("ok"):
+    if fixed.status != "applied":
         return None
-    return {"step": step, "fixed": True, "path": fixed["path"],
-            "before": fixed["before"], "after": fixed["after"],
-            "source": fixed["source"], "fields": []}
+    return {"step": step, "fixed": True, "path": fixed.path,
+            "before": fixed.before, "after": fixed.after,
+            "source": fixed.source, "fields": []}
+
+
+#: 重试负样本上限：suggest._sec_rejected 只展示前 4 条，留点余量即可。
+_REJECTED_LIMIT = 8
+
+
+def _empty_attempt() -> Dict[str, Any]:
+    """一条字段尝试记录的空形状（**唯一一处**，别在各处重写字典字面量）。"""
+    return {"tried": [], "observed": "", "terminal": ""}
+
+
+def _attempt_slot(attempts: Dict[str, Dict[str, Any]], field: Any) -> Dict[str, Any]:
+    return attempts.setdefault(str(field), _empty_attempt())
+
+
+def _rejected_from_prev_job(prev_job_id: str, fields: Optional[List[str]],
+                            store: Any, *, debug_job_id: str = "", step: str = ""
+                            ) -> Tuple[List[Dict[str, Any]], str]:
+    """上一轮的**尝试记录** → 这一轮的负样本。返回 (负样本, 原因码)。
+
+    数据源是上一轮结果体的 attempts[field].tried（P3 落的），不再解析事件账本。
+    同源校验读结果体自带的 debug_job_id/step——不是同一次调试/同一步的尝试不采用，
+    免得把别的页的失败方向喂给模型。原因码（not_agent_loop / wrong_source /
+    no_attempts / no_tried）交给消费侧取词（AGENTS #24④）；首轮（prev 空）返回
+    ([], "") 不算缺反馈。
+    """
+    if not prev_job_id:
+        return [], ""
+    prev = store.get_job(prev_job_id) if hasattr(store, "get_job") else None
+    if not isinstance(prev, dict) or str(prev.get("kind") or "") != "agent_loop":
+        return [], "not_agent_loop"
+    try:
+        result = json.loads(prev.get("result_json") or "{}")
+    except (TypeError, ValueError):
+        return [], "no_attempts"
+    if not isinstance(result, dict):
+        return [], "no_attempts"
+    if (str(result.get("debug_job_id") or "") != str(debug_job_id or "")
+            or str(result.get("step") or "") != str(step or "")):
+        return [], "wrong_source"
+    attempts = result.get("attempts") if isinstance(result.get("attempts"), dict) else {}
+    if not attempts:
+        return [], "no_attempts"
+    wanted = {str(f) for f in (fields or [])}
+    seen: set = set()
+    out: List[Dict[str, Any]] = []
+    for field, a in attempts.items():
+        if wanted and str(field) not in wanted:
+            continue
+        if not isinstance(a, dict):
+            continue
+        observed = str(a.get("observed") or "")[:120]
+        for t in (a.get("tried") or []):
+            if not isinstance(t, dict) or t.get("ok"):
+                continue                   # 只回失败的尝试
+            rule = str(t.get("rule") or "").strip()
+            if not rule or rule in seen:
+                continue
+            seen.add(rule)
+            count = t.get("count")
+            out.append({"rule": rule,
+                        "count": int(count) if isinstance(count, int) and not isinstance(count, bool) else 0,
+                        "samples": [observed] if observed else []})
+            if len(out) >= _REJECTED_LIMIT:
+                break
+        if len(out) >= _REJECTED_LIMIT:
+            break
+    if not out:
+        return [], "no_tried"
+    return out, ""
+
+
+def _record_attempt(attempts: Dict[str, Dict[str, Any]], entity: str, to: str,
+                    data: Dict[str, Any]) -> None:
+    """把逐字段事件里的「这次试了什么 / 结果如何」收成机器可读的尝试记录。
+
+    数据源就是循环已经发出的事件（candidate.tried / accepted / blocked、ai_call.failed），
+    不另存一份——避免事件账本与结果体各写一遍（AGENTS #10）。
+    """
+    field = str(data.get("field") or "")
+
+    if entity == "candidate" and to == "tried" and field:
+        _attempt_slot(attempts, field)["tried"].append({
+            "rule": str(data.get("rule") or ""),
+            "ok": bool(data.get("ok")),
+            "count": int(data.get("count") or 0),
+            "error": str(data.get("error") or "")[:200],
+        })
+    elif entity == "candidate" and to == "accepted" and field:
+        _attempt_slot(attempts, field)["terminal"] = (
+            "pending_engine" if data.get("pending_engine") else "accepted")
+    elif entity == "candidate" and to == "blocked" and field:
+        _attempt_slot(attempts, field)["terminal"] = "need_material"
+    elif entity == "ai_call" and to == "failed":
+        reason = str(data.get("reason") or "")[:200]
+        if field:
+            # 逐字段失败（候选都不中）：不是模型停，终态由 finalize 按「试过没中」定
+            a = _attempt_slot(attempts, field)
+            a["observed"] = a["observed"] or reason
+            a["terminal"] = a["terminal"] or "no_candidate"
+        else:
+            # 整族/整段模型停（没配 / 调用失败 / 没给候选）
+            for f in (data.get("fields") or []):
+                a = _attempt_slot(attempts, f)
+                a["terminal"] = a["terminal"] or "model_unavailable"
+                a["observed"] = a["observed"] or reason
+
+
+def _finalize_attempts(attempts: Dict[str, Dict[str, Any]], wants: Any,
+                       budget: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """给还没落终态的字段定一个：模型停 / 试过没中 / 预算耗尽。"""
+    stop = str((budget or {}).get("model_stop") or "")
+    for f in (wants or []):
+        a = _attempt_slot(attempts, f)
+        if a.get("terminal"):
+            continue
+        if stop:
+            a["terminal"] = "model_unavailable"
+            a["observed"] = a["observed"] or stop[:200]
+        elif a["tried"]:
+            a["terminal"] = "no_candidate"
+        else:
+            a["terminal"] = "budget_exhausted"
+    return attempts
 
 
 @runner.register("agent_loop")
@@ -147,25 +274,62 @@ async def run_agent_loop_job(job_id: str, st: Any, payload: Dict[str, Any],
     if fixed is not None:
         return fixed
     # 材料取法与自报原因都在共用件里（没有任务 / 没有这一步 / 没有页面各说各的）
-    html, base_url, result, material_kind, structured, runtime = (
-        debug_step_material(debug_job, debug_job_id, step))
+    _, base_url, result, *_ = debug_step_material(debug_job, debug_job_id, step)
     debug_result = result                 # 复核入参永远是**升级前**的原始结果
     source = job_source(debug_job)
+    repaired_source: Optional[Dict[str, Any]] = None
+    if step == "search":
+        from backend.jobs import debug_materials
+
+        verify_in = debug_materials.verify_inputs(
+            source, result, debug_job_payload, fallback_keyword=fallback_keyword)
+        repaired = debug_materials.repair_search_encoding(
+            source, result, keyword=str(verify_in.get("keyword") or ""),
+            timeout=int(payload.get("timeout") or 120),
+            cookie=str(payload.get("cookie") or ""),
+            proxy=str(payload.get("proxy") or ""))
+        if repaired is not None:
+            if repaired.status == "applied":
+                source = repaired.source or source
+                result = repaired.result or result
+                debug_result = result
+                repaired_source = source
+            elif repaired.status in ("rejected", "unverified"):
+                raise ValueError("搜索页是编码跳转壳，但 charset 落源未通过：%s"
+                                 % repaired.reason)
     # 材料层共用：与生成链同一套「拦截 → 渲染升级 → 事实」判据（不重跑调试结果）
     from backend.jobs.stage_pipeline import read_material as _read_material
 
-    st = await _read_material(
+    mat = await _read_material(
         source, str(payload.get("key") or base_url), step,
         int(payload.get("timeout") or 120), job_id, run_dir,
         result=result, cookie=str(payload.get("cookie") or ""),
         proxy=str(payload.get("proxy") or ""))
-    html, base_url, result = st.html, st.base_url, st.result
-    material_kind, structured, runtime = st.kind, st.structured, st.runtime
-    facts = st.facts
-    page_stats = st.page_stats if isinstance(st.page_stats, dict) else None
-    rendered, render_unsettled = st.rendered, st.render_unsettled
+    html, base_url, result = mat.html, mat.base_url, mat.result
+    # 上游产物不成立就不喂模型：复用 quality 的阶段判据（唯一判定源）。
+    from core.quality import segment_usable
+
+    site_url = str(source.get("bookSourceUrl") or "")
+    site_type = int(source.get("bookSourceType") or 0)
+    content_rule = str((source.get("ruleContent") or {}).get("content") or "")
+    from core.debug_result import step_of
+
+    if step != "search" and str(step_of(result, step, {}).get("verdict") or ""):
+        step_ok, step_why = segment_usable(
+            step, result, site_url, source_type=site_type, rule=content_rule)
+        if not step_ok:
+            raise ValueError("这一步的材料不可用：%s" % step_why)
+    if step == "content" and str(step_of(result, "toc", {}).get("verdict") or ""):
+        toc_ok, toc_why = segment_usable(
+            "toc", result, site_url, source_type=site_type, rule=content_rule)
+        if not toc_ok:
+            raise ValueError("目录产物不可用：%s" % toc_why)
+    material_kind, structured, runtime = mat.kind, mat.structured, mat.runtime
+    facts = mat.facts
+    page_stats = mat.page_stats if isinstance(mat.page_stats, dict) else None
+    rendered, render_unsettled = mat.rendered, mat.render_unsettled
     webview_source: Optional[Dict[str, Any]] = None
-    if st.blocked:
+    if mat.blocked:
         from core.quality import blocked_material_reason
 
         reason = blocked_material_reason(html) or "拦截页"
@@ -173,12 +337,12 @@ async def run_agent_loop_job(job_id: str, st: Any, payload: Dict[str, Any],
     if rendered:
         wants = None                  # 材料换了：字段该按**新**材料重新裁一次
         if not render_unsettled:
-            applied = await _verify_and_apply_webview(
+            applied = await _verify_and_land_webview(
                 source, step, debug_result, debug_job_payload,
                 fallback_keyword=fallback_keyword, run_dir=run_dir)
-            if applied.get("ok"):
-                source = applied["source"]
-                webview_source = applied["source"]
+            if applied.status in ("applied", "already"):
+                source = applied.source or source
+                webview_source = applied.source or source
     if not wants:
         # 整段补全：**按材料事实裁字段**，不把用不上的字段也列给模型。
         # 正文段最典型：DOM 里已有图时 `content` 一条就够，把 `webJs` 也列上
@@ -188,12 +352,28 @@ async def run_agent_loop_job(job_id: str, st: Any, payload: Dict[str, Any],
         wants = propose_fields(step, material_kind, page_stats,
                                material_verdict=facts.get("verdict") or "") or None
 
-    run_events.append_state(run_dir, 'ai_call', 'running', step=step, debug_job_id=debug_job_id, fields=list(wants or []), material_kind=material_kind)
+    # 逐字段「尝试记录」：来源就是循环发出的事件，不另存一份（AGENTS #10）
+    attempts: Dict[str, Dict[str, Any]] = {
+        str(f): _empty_attempt() for f in (wants or [])}
+
+    # 手动 loop 的反馈：上一轮试过、没选中的规则作为负样本带进这一轮。
+    # 不带它，第二轮的提示词与第一轮逐字相同（见 core/agent_loop.run_loop docstring）。
+    rejected, rejected_note = _rejected_from_prev_job(
+        str(payload.get("prev_job_id") or ""), wants, st,
+        debug_job_id=debug_job_id, step=step)
+
+    run_events.append_state(
+        run_dir, 'ai_call', 'running', step=step,
+        debug_job_id=debug_job_id, fields=list(wants or []),
+        material_kind=material_kind,
+        **({'rejected': [r['rule'] for r in rejected]} if rejected else {}),
+        **({'rejected_missing': rejected_note} if rejected_note else {}))
     runner.update_phase(job_id, "starting")
 
     def on_event(entity: str, to: str, /, **payload: Any) -> None:
         """逐字段的过程事实：写不进去不拦这次运行（同事件账本的纪律）。"""
         run_events.append_state(run_dir, entity, to, **payload)
+        _record_attempt(attempts, entity, to, payload)
 
     def on_llm(record: Dict[str, Any]) -> None:
         """一次模型调用的账：**输入输出原文**（排查「它为什么这么说」只能看这个）。"""
@@ -202,21 +382,61 @@ async def run_agent_loop_job(job_id: str, st: Any, payload: Dict[str, Any],
             run_events.llm_record(record, step=step, debug_job_id=debug_job_id))
 
     started = time.monotonic()
+    content_outcome = None
     try:
         from backend.jobs.stage_pipeline import StageMaterial as _Stage, plan_stage
 
         stg = _Stage(
             source=source, url=str(payload.get("key") or base_url), stage=step,
             timeout=int(payload.get("timeout") or 120), job_id=job_id,
-            run_dir=run_dir, rejected=None, result=result, result2=result,
+            run_dir=run_dir, rejected=rejected, result=result, result2=result,
             html=html, base_url=base_url, kind=material_kind,
             structured=structured, runtime=runtime, facts=facts,
             page_stats=page_stats, blocked="", rendered=rendered,
         )
         fill = await plan_stage(stg, on_event=on_event, on_llm=on_llm, wants=wants)
-        out = {"fields": fill.rows,
+        if step == "content":
+            # 正文**过引擎闸 + 图片地址探测**（三态）；确定性已验过的用 pre_ok 不重跑引擎
+            from backend.jobs.stage_pipeline import verify_content_step
+
+            rows, outcome = await verify_content_step(
+                stg, fill.rows, pre_ok=bool(fill.verified),
+                out=fill.result if fill.verified else None)
+            content_ok = outcome.get("status") in ("usable", "unverifiable")
+            fill = fill._replace(rows=rows, verified=bool(content_ok))
+            if not content_ok and not fill.reason:
+                fill = fill._replace(reason=str(outcome.get("why") or "正文验收不过"))
+            content_outcome = outcome
+        # 正文闸/派生结果并进尝试记录：失败=shape_wrong，成功按 accepted/pending_engine
+        for r in fill.rows:
+            f = str(r.get("field") or "")
+            if f not in ("content", "webJs"):
+                continue
+            a = _attempt_slot(attempts, f)
+            if r.get("rule"):
+                a["terminal"] = "pending_engine" if r.get("pending_engine") else "accepted"
+            elif r.get("ai_failed"):
+                a["terminal"] = "shape_wrong"
+                a["observed"] = a["observed"] or str(r.get("reason") or "")[:200]
+        from backend.jobs.stage_pipeline import TERMINAL_STATES, field_states
+
+        out = {"fields": field_states(fill.rows),
                "budget": ({"model_stop": fill.reason} if fill.reason else {}),
-               "segment": {}}
+               "segment": {},
+               "debug_job_id": debug_job_id, "step": step}
+        if step == "content" and content_outcome is not None:
+            out["content_outcome"] = content_outcome
+        _finalize_attempts(attempts, wants, out.get("budget") or {})
+        # 终态码只由后端给：字段行有 state 就用它；没行（失败字段）按 terminal 映射。
+        states = {str(r.get("field") or ""): str(r.get("state") or "")
+                  for r in out["fields"]}
+        for name, a in attempts.items():
+            a["state"] = (states.get(str(name))
+                          or TERMINAL_STATES.get(str(a.get("terminal") or ""), "no_rule"))
+        out["attempts"] = attempts
+        if payload.get("prev_job_id"):
+            out["feedback"] = {"rejected": [r["rule"] for r in rejected],
+                               "missing": rejected_note}
     except Exception as e:
         # 失败原因要能走到界面（AGENTS #4）：事件 + 任务行都留一份
         reason = "AI 补全没跑成：%s: %s" % (type(e).__name__, str(e)[:200])
@@ -225,20 +445,35 @@ async def run_agent_loop_job(job_id: str, st: Any, payload: Dict[str, Any],
     budget = out.get("budget") or {}
     written = sum(1 for r in (out.get("fields") or []) if r.get("rule"))
     cost = round(time.monotonic() - started, 1)
-    run_events.append_state(run_dir, 'ai_call', 'done', written=written, cost_sec=cost, model_calls=int(budget.get("model_calls") or 0), rule_tries=int(budget.get("rule_tries") or 0), stop=str(budget.get("model_stop") or "")[:200])
+    run_events.append_state(
+        run_dir, 'ai_call', 'done', written=written, cost_sec=cost,
+        model_calls=int(budget.get("model_calls") or 0),
+        rule_tries=int(budget.get("rule_tries") or 0),
+        stop=str(budget.get("model_stop") or "")[:200])
     # AI 给出了 content.webJs：Legado 只有 URL 规则带 webView 才会执行这段脚本。
     # 不能只做字符串补选项就交回——用既有复核链验证「产出正文地址的那一步」仍然过，
     # 复核通过才把改后的 source 交给前端；否则保持原源并在事件里说明被拒原因。
     if webview_source is None and fill.needs_webview:
-        applied = await _verify_and_apply_webview(
+        applied = await _verify_and_land_webview(
             source, step, debug_result, debug_job_payload,
             fallback_keyword=fallback_keyword, run_dir=run_dir)
-        if applied.get("ok"):
-            webview_source = applied["source"]
+        if applied.status in ("applied", "already"):
+            webview_source = applied.source or source
+    if webview_source is None and repaired_source is not None:
+        webview_source = repaired_source
     if webview_source is not None:
         # **改后的源必须交回前端**：键名 `source` 与 `/jvm-debug` 的结果体同义
         out["source"] = webview_source
     return out
+
+
+def _llm_lines(run_dir: pathlib.Path) -> List[str]:
+    """读 ``llm.jsonl`` 的原始行（坏行也占号；文件不存在返回空表）。"""
+    try:
+        return (pathlib.Path(run_dir) / run_events.LLM_NAME).read_text(
+            encoding="utf-8").splitlines()
+    except OSError:
+        return []
 
 
 def llm_calls(run_dir: pathlib.Path, after: int = 0,
@@ -248,11 +483,7 @@ def llm_calls(run_dir: pathlib.Path, after: int = 0,
     列表里放全文等于把几百 KB 的提示词塞进每次轮询的响应；原文按 ``seq`` 单取
     （见 :func:`llm_call`）。行号即游标，坏行也占号。
     """
-    path = pathlib.Path(run_dir) / run_events.LLM_NAME
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return {"items": [], "truncated": False, "cursor": 0}
+    lines = _llm_lines(run_dir)
     items: List[Dict[str, Any]] = []
     for index, raw in enumerate(lines):
         seq = index + 1
@@ -285,11 +516,7 @@ def llm_calls(run_dir: pathlib.Path, after: int = 0,
 
 def llm_call(run_dir: pathlib.Path, seq: int) -> Optional[Dict[str, Any]]:
     """按行号取**一条调用的全文**（system 不在记录里：它在代码里只有一份）。"""
-    path = pathlib.Path(run_dir) / run_events.LLM_NAME
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return None
+    lines = _llm_lines(run_dir)
     index = int(seq or 0) - 1
     if index < 0 or index >= len(lines):
         return None
