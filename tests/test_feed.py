@@ -30,7 +30,7 @@ class FeedEndpointTests(unittest.TestCase):
         store = FakeStore(rows)
         resp = feed_ok(st=store)
 
-        self.assertEqual(store.calls, [{"health": "ok", "only_enabled": True}])
+        self.assertEqual(store.calls, [{"result": ["ok"], "only_enabled": True}])
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(json.loads(resp.body), rows)
         self.assertEqual(resp.headers["cache-control"],

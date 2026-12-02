@@ -36,7 +36,9 @@ const tabs = ref("");
 
 const hasFilter = computed(() => {
   const f = props.filter || {};
-  return !!(f.q || f.health || f.group || f.tag || (f.urls && f.urls.length)
+  const nonEmpty = (v) => (Array.isArray(v) ? v.length : v);
+  return !!(f.q || nonEmpty(f.result) || nonEmpty(f.tag)
+    || (f.urls && f.urls.length)
     || (f.type !== null && f.type !== undefined && f.type !== ""));
 });
 const fileUrl = computed(() => {
@@ -96,7 +98,7 @@ async function doExport(mode) {
   } else if (mode === "filter") {
     const f = props.filter || {};
     body.filter = {
-      type: f.type, health: f.health, group: f.group, tag: f.tag, q: f.q,
+      type: f.type, result: f.result, tag: f.tag, q: f.q,
       urls: f.urls || [],
     };
   }

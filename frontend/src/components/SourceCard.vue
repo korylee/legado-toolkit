@@ -9,8 +9,8 @@
 // 所以它拿不到"这一行是不是选中"以外的任何信息。
 import { Refresh, EditPen, Delete, VideoPlay } from "@element-plus/icons-vue";
 import { engineLabel } from "../utils/health";
-import { depthClass, depthText, hasAnyTag, healthCell, isDisabled, tagCellsOf,
-         typeLabel } from "../utils/sourceRow";
+import { depthClass, depthText, hasAnyTag, healthCell, isDisabled,
+         requirementCells, tagCellsOf, typeLabel } from "../utils/sourceRow";
 
 const props = defineProps({
   row: { type: Object, required: true },
@@ -48,6 +48,9 @@ const toggle = () => emit("toggle", props.row);
         <el-tag size="small">{{ typeLabel(row.source_type) }}</el-tag>
         <el-tag v-if="healthCell(row)" size="small" :type="healthCell(row).type">
           {{ healthCell(row).label }}
+        </el-tag>
+        <el-tag v-for="t in requirementCells(row)" :key="t.key" size="small" :type="t.type">
+          {{ t.label }}
         </el-tag>
         <!-- 结论**来自谁**（与表格 tooltip 同一件事）挪到这一行：它几乎每张卡都是
              同一个值（样本 200 条全是 local），却和书名挤在同一条最紧的行上。

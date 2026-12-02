@@ -28,11 +28,10 @@ BOOK_SOURCE_TYPE_NAMES: Dict[int, str] = {
 #: 校验健康状态。**五档，按「下一步动作」划分**（2026-09 档位重设计，同月撤证书档）：
 #: 两档该不该合并，唯一判据是动作是否相同——删 / 修 / 重测 / 翻墙 / 连 App 试。
 class Health:
-    OK = "ok"                # ✅ 可用——直接用
+    OK = "ok"                # ✅ 可用——内容实际通过
     DEAD = "dead"            # ❌ 已失效（域名不可达）——删
-    GFW = "gfw"              # 🌐 需翻墙（DNS污染/连接重置/TLS阻断）——挂代理复测
-    AUTH = "auth"            # 🔒 需登录（403/验证码/登录墙）——连 App 试
-    #: ❓ 待验证——**我们没结论**。吸收旧档 timeout / error / no_search / skipped
+    #: ⏳ 待验证——**我们没结论**；需要代理/登录时由 attempts 派生要求，
+    #: 不再把访问条件塞进健康结果。
     #: 和「从未校验」：它们的下一步动作完全相同（跑/重跑一次校验），分档只是在
     #: 罗列失败原因，用户分不出来也不该让他分。失败**原因**不丢——落在 checks
     #: 的 error 与 steps 里，列表 tooltip 仍可见。档名必须是「待验证」这类
@@ -55,9 +54,7 @@ class Engine:
 #: 为什么允许存在、以哪份为准）
 HEALTH_NAMES: Dict[str, str] = {
     Health.OK: "✅可用",
-    Health.AUTH: "🔒需登录",
-    Health.GFW: "🌐需翻墙",
-    Health.PENDING: "❓待验证",
+    Health.PENDING: "⏳待验证",
     Health.DEAD: "❌已失效",
 }
 
@@ -66,7 +63,13 @@ HEALTH_NAMES: Dict[str, str] = {
 #: （与 PENDING 档名必须是非断言同一条理由）。前端拿它判「这批校验后变坏了哪
 #: 几条」，经 ``GET /api/sources/tags/meta`` 下发——这类语义只在这里定义一份，
 #: 前端另抄一份的话，将来多一个档就是安静地少报一批。
-HEALTH_NEEDS_ACTION: List[str] = [Health.AUTH, Health.GFW, Health.DEAD]
+HEALTH_NEEDS_ACTION: List[str] = [Health.DEAD]
+
+#: 访问要求标签（派生事实，不是书源分组状态）。
+REQUIREMENT_NAMES: Dict[str, str] = {
+    "proxy_required": "🌐需翻墙",
+    "login_required": "🔒需登录",
+}
 
 # ---------------------------------------------------------------- 失效/异常特征词
 

@@ -19,7 +19,7 @@ import asyncio
 import json
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
@@ -35,6 +35,7 @@ from core.jvm_health import static_rule_complete
 from core.loader import _normalize_url
 from core.paths import data_dir, job_run_dir
 from core.store import ACTIVE_JOB_STATUSES, Store
+from core.validation_cache import VALIDATION_CACHE_TTL, judge
 
 router = APIRouter()
 
@@ -310,6 +311,8 @@ async def jvm_run(body: Optional[JvmRunRequest] = None):
     # 不能在这里抢 `RUN_LOCK`：否则多个请求仍会在 HTTP 层直接失败，而不是进入队列。
     with Store() as st:
         run_dir = job_run_dir("batch", uuid4().hex, data_dir())
+        checks = st.checks_map()
+        fingerprints = st.live_fingerprints()
         src_file = _export_sources_file(
             st, want_urls, want_filter, dest_path=run_dir / "sources.json")
     rows = json.loads(src_file.read_text(encoding="utf-8"))
@@ -367,6 +370,32 @@ async def jvm_run(body: Optional[JvmRunRequest] = None):
     # 不完整但 runtime snapshot 可用」的单条降级路径随直起一起退场——dump 没了，
     # 没有绕开完整准备态的引擎。
     st_conf = readiness(conf.get("app_repo", ""), conf.get("android_sdk_dir", ""))
+    force = bool(getattr(body, "force", False) if body else False)
+    cache_ttl = VALIDATION_CACHE_TTL
+    runtime_fingerprint = str(st_conf.get("fingerprint") or "")
+    cached_urls: List[str] = []
+    if not force:
+        kept = []
+        for row in rows:
+            url = _normalize_url(str(row.get("bookSourceUrl") or ""))
+            verdict = judge(
+                checks.get(url),
+                source_fingerprint=fingerprints.get(url, ""),
+                params=params,
+                runtime_fingerprint=runtime_fingerprint,
+                ttl=cache_ttl,
+            )
+            if verdict.hit:
+                cached_urls.append(url)
+            else:
+                kept.append(row)
+        rows = kept
+        src_file.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8", newline="\n")
+    if not rows:
+        _cleanup_run_dir(run_dir)
+        return {"started": False, "cached": len(cached_urls),
+                "cached_urls": cached_urls,
+                "reason": "本次范围全部命中校验缓存，未启动引擎"}
     single = len(rows) == 1
     preparation_ready = bool(st_conf.get("ok"))
     if not preparation_ready:
@@ -394,6 +423,8 @@ async def jvm_run(body: Optional[JvmRunRequest] = None):
     prep = {
         "started": True,
         "count": len(rows),
+        "cached": len(cached_urls),
+        "cached_urls": cached_urls,
         "skipped_rule_incomplete": skipped_rule_incomplete,
         **({"requested_urls": match_report["requested"],
            "matched_urls": match_report["matched"],

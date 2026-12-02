@@ -16,7 +16,9 @@ class SourceOut(BaseModel):
     system_tags_locked: int = 0
     enabled: int = 1
     fingerprint: str = ""
-    health: Optional[str] = None
+    result: str = "none"
+    proxy_required: Optional[int] = None
+    login_required: Optional[int] = None
     checked_at: Optional[str] = None
     probe_depth: Optional[int] = None
     toc_complete: Optional[int] = None
@@ -152,6 +154,8 @@ class JvmRunRequest(BaseModel):
     #: 这些是"这次怎么跑"，不是"这台机器的配置"（配置只有环境目录那几项）。
     #: 每个键都过 `settings_store.coerce`，取值范围仍然只有后端那一份（AGENTS #8）。
     params: Dict[str, Any] = Field(default_factory=dict)
+    #: 跳过校验结论缓存，强制重跑本次范围。
+    force: bool = False
 
 
 class GenerateSourceRequest(BaseModel):

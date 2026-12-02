@@ -11,12 +11,12 @@
 判据：
 
   1. **显式载荷**优先（调用点给了值就听它）；
-  2. 源的健康判成「需翻墙」（群组里的 `需翻墙/被墙/🌐` → `Health.GFW`，判据与
-     整理器共用 `infer_health_from_group`）时，**且**代理端口可连，才走代理；
-  3. 其余（健康未定 / 代理不可用）走直连。
+  2. 源带 `proxy_required == 1`（由引擎 `attempts` 派生的访问事实，不是健康结论）
+     **且**代理端口可连，才走代理；
+  3. 其余（没有该事实 / 代理不可用）走直连。
 
-新源还没有健康，按直连走；若这一次真的传输层失败，`backend.jobs.generate_source_job._debug_once`
-会拿代理再试一次（判据 :func:`transport_failure`）——不靠预知，靠结果自纠。
+没有 `proxy_required` 事实时按直连走；若这次真的传输层失败，直连后再用代理重跑一次
+（`backend.jobs.jvm_exec` 的代理重试，判据 :func:`transport_failure`）——不靠预知，靠结果自纠。
 """
 
 from __future__ import annotations
@@ -27,8 +27,6 @@ import time
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlsplit
 
-from core.models import Health
-from core.organizer import infer_health_from_group
 from core.settings_store import resolve_proxy
 
 
@@ -58,15 +56,6 @@ def transport_failure(message: Any) -> bool:
     """这次失败是不是传输层的（而非规则/内容问题）。"""
     text = str(message or "")
     return bool(text) and bool(_TRANSPORT_RE.search(text))
-
-
-def needs_proxy(source: Any) -> bool:
-    """这个源的健康是否判成「需翻墙」。判据只有一份（`infer_health_from_group`）。"""
-    if not isinstance(source, dict):
-        return False
-    group = str(source.get("bookSourceGroup")
-                or source.get("group_name") or "").strip()
-    return infer_health_from_group(group) == Health.GFW
 
 
 def proxy_reachable(proxy: str, timeout: float = _REACH_TIMEOUT_SEC,
@@ -112,7 +101,8 @@ def proxy_for_source(source: Any, payload_proxy: Any = "") -> str:
         return text
     if proxy_mode() == "off":
         return ""
-    if not needs_proxy(source):
+    required = (source or {}).get("proxy_required") if isinstance(source, dict) else None
+    if not required:
         return ""
     proxy = resolve_proxy()
     if not proxy:

@@ -26,6 +26,7 @@ from core.jvm_health import static_rule_complete
 from core.loader import _normalize_url, fingerprint
 from core.models import BOOK_SOURCE_TYPE_NAMES
 from core.organizer import STATUS_GROUP_NAMES, infer_health_from_group
+
 from core.paths import data_path
 from core.sanitize import clean_source
 from core.tags import extract_user_tags_from_group, merge_group

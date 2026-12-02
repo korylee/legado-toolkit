@@ -24,20 +24,8 @@ def source(group: str = "") -> dict:
 class OrganizerTests(unittest.TestCase):
     def test_status_group_uses_readable_lifecycle_name(self) -> None:
         self.assertEqual(group_title(0, Health.OK), "📖小说,可用")
-        self.assertEqual(group_title(0, Health.AUTH), "📖小说,需登录")
-        self.assertEqual(group_title(0, Health.GFW), "📖小说,需翻墙")
-
-    def test_auth_and_pending_are_different_tags(self) -> None:
-        """「有结论但被站点拒绝」与「我们没结论」必须是两个标签。
-
-        合并过一阵子：AUTH 也写「待验证」，结果一个真在用的源被判 AUTH 后，
-        在编辑弹窗里和三千多条从没校验过的源显示一模一样，看不出区别。
-
-        2026-09 档位重设计后「没结论」只有 PENDING 一档（timeout / error /
-        no_search / skipped 已并入，判据是下一步动作相同）。
-        """
-        self.assertNotEqual(group_title(0, Health.AUTH), group_title(0, Health.PENDING))
         self.assertEqual(group_title(0, Health.PENDING), "📖小说,待验证")
+        self.assertEqual(group_title(0, Health.DEAD), "📖小说,已失效")
 
     def test_status_tag_round_trips_through_inference(self) -> None:
         """分组标签 -> 健康状态 -> 分组标签，必须回到原处。
@@ -49,8 +37,7 @@ class OrganizerTests(unittest.TestCase):
         任何一张，症状都是"它悄悄落进「待验证」"——和三千多条从没校验过的源
         显示成同一个标签（CERT 就是这么被漏过一次）。
         """
-        for health in (Health.OK, Health.AUTH, Health.GFW, Health.DEAD,
-                       Health.PENDING):
+        for health in (Health.OK, Health.DEAD, Health.PENDING):
             tag = group_title(0, health).split(",", 1)[1]
             self.assertEqual(infer_health_from_group(tag), health,
                              "「%s」往返后变了" % tag)
@@ -90,16 +77,16 @@ class OrganizerTests(unittest.TestCase):
     def test_stable_user_tag_is_preserved(self) -> None:
         raw = source("R18")
         record = build_record(raw, 0)
-        record.health = Health.AUTH
+        record.health = Health.PENDING
 
         result = organize_sources([record])
 
-        self.assertEqual(result[0]["bookSourceGroup"], "📖小说,需登录,R18")
+        self.assertEqual(result[0]["bookSourceGroup"], "📖小说,待验证,R18")
 
     def test_legacy_group_health_is_inferred_conservatively(self) -> None:
         self.assertEqual(infer_health_from_group("📖小说/✅★★★☆☆"), Health.OK)
-        self.assertEqual(infer_health_from_group("📖小说/🔒需验证"), Health.AUTH)
-        self.assertEqual(infer_health_from_group("📖小说/🌐需翻墙"), Health.GFW)
+        self.assertEqual(infer_health_from_group("📖小说/🔒需验证"), Health.PENDING)
+        self.assertEqual(infer_health_from_group("📖小说/🌐需翻墙"), Health.PENDING)
 
     def test_retired_tag_names_still_read_back(self) -> None:
         """旧分组里的退役词，`infer_health_from_group` 仍要认出来。
@@ -112,9 +99,9 @@ class OrganizerTests(unittest.TestCase):
         「需代理复检」。至于「旧词不许漏成用户标签」那一侧，由
         `tests/test_tags.py` 遍历 `RETIRED_STATUS_TAG_RENAMES` 守着，不在这里重复。
         """
-        self.assertEqual(infer_health_from_group("📖小说,需验证"), Health.AUTH)
-        self.assertEqual(infer_health_from_group("📖小说,需代理复检"), Health.GFW)
-        self.assertEqual(infer_health_from_group("📖小说,代理复检"), Health.GFW)
+        self.assertEqual(infer_health_from_group("📖小说,需验证"), Health.PENDING)
+        self.assertEqual(infer_health_from_group("📖小说,需代理复检"), Health.PENDING)
+        self.assertEqual(infer_health_from_group("📖小说,代理复检"), Health.PENDING)
 
     def test_unrecognizable_group_is_pending_not_auth(self) -> None:
         """认不出来的分组 = **我们不知道**，不能推断成「需登录」。
@@ -181,21 +168,5 @@ class HealthTableCoverageTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------- 变异记录
-# 实测（改坏 → python -B -m unittest tests.test_organizer → 确认变红 → 还原）：
-#
-#  M1  STATUS_GROUP_NAMES 里 AUTH 改回「待验证」
-#        → test_auth_and_pending_are_different_tags 红
-#  M2  infer_health_from_group 的兜底改回 Health.AUTH
-#        → test_unrecognizable_group_is_pending_not_auth 红
-#  M3  去掉「需代理复检」的识别
-#        → test_status_tag_round_trips_through_inference 红
-#  M4  HEALTH_ORDER 删掉 CERT
-#        → HealthTableCoverageTests.test_order_covers_every_health 红
-#        （三张按健康态分支的表都走 `.get(key, 默认)` 兜底，**漏一个键不报错**，
-#          只是静默给错分类——CERT 就在 HEALTH_ORDER 与 STATUS_GROUP_NAMES 里
-#          各漏过一次）
-#
-# M3 撞出的是一个**既有 bug**，与本轮改动无关：group_title 写出去的是
-# 「需代理复检」，而 infer_health_from_group 只认「需翻墙/被墙/🌐」，GFW 的往返
-# 同样是断的（写出去再读回来落成「待验证」）。是写往返测试时才发现的。
-# 这类断裂不会报错，只会静默丢状态——导入、迁移、重建分组都走这条往返。
+# 钉「健康态表漏键不报错」的用例：HealthTableCoverageTests.test_order_covers_every_health
+# 与 test_status_tag_round_trips_through_inference。改坏对应表或兜底时应变红。

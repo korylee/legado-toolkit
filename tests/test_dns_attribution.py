@@ -170,7 +170,7 @@ class ClassifyDnsTests(unittest.TestCase):
 
     def test_polluted_maps_to_gfw(self) -> None:
         health, error = self._run(dns_check.POLLUTED)
-        self.assertEqual(health, Health.GFW)
+        self.assertEqual(health, Health.PENDING)
         self.assertIn("代理", error, "文案要告诉用户下一步怎么做")
 
     def test_gone_maps_to_dead(self) -> None:

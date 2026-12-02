@@ -10,13 +10,11 @@ from typing import Iterable, List, Tuple
 SYSTEM_TYPE_TAGS = {"📖小说", "🎧听书", "🎨漫画", "📥下载"}
 # 有序定义：下发给 Web 前端与界面渲染都按这个顺序（set 无序，不能直接下发）。
 # set 由元组派生，保证判定与展示用的是同一份定义。
-#: 状态标签的顺序。**「需登录」是 AUTH 的标签**：站点拒绝了我们的请求
-#: （403/401/429/503、验证码页、登录墙），它有结论，与「待验证」（我们没结论）
-#: 是两回事。故意排在「需翻墙」旁边，两个都是「有结论、要人工处理」。
-#:
-#: 2026-09 改名：AUTH「需验证」→「需登录」、GFW「需代理复检」→「需翻墙」——
-#: 「待验证/需验证」一字之差分不清。旧写法由 `_is_legacy_system_segment` 的
-#: 遗留集合继续认（认不出的旧系统标签会被当用户标签固化，见下）。
+#: 状态标签的顺序（结果轴：可用 / 待验证 / 已失效）。**只留结果**：站点拒绝
+#: 或不稳定不再单独成档——访问条件（需翻墙 / 需登录）是 `attempts` 的派生事实，
+#: 见 `SYSTEM_REQUIREMENT_TAG_ORDER`，不混进健康结果。旧写法由
+#: `_is_legacy_system_segment` / `RETIRED_STATUS_TAG_RENAMES` 继续认（认不出的旧
+#: 系统标签会被当用户标签固化，见下）。
 #:
 #: ⚠️ **它是判定表，不只是展示表**：`is_system_tag` 直接查它的派生 set，漏一个的
 #: 后果不是"少显示一个标签"，而是那个标签被当成**用户标签**写进 `user_tags`
@@ -27,14 +25,16 @@ SYSTEM_STATUS_TAG_ORDER: Tuple[str, ...] = (
     "可用",
     "待验证",
     "已失效",
-    "需登录",
-    "需翻墙",
 )
 RULE_INCOMPLETE_TAG = "规则不完整"
 SYSTEM_QUALITY_TAG_ORDER: Tuple[str, ...] = (RULE_INCOMPLETE_TAG,)
+#: 访问要求标签（来自 attempts 的派生事实；与结果状态并列）。
+SYSTEM_REQUIREMENT_TAG_ORDER: Tuple[str, ...] = ("需翻墙", "需登录")
 SYSTEM_STATUS_TAGS = set(SYSTEM_STATUS_TAG_ORDER)
+SYSTEM_REQUIREMENT_TAGS = set(SYSTEM_REQUIREMENT_TAG_ORDER)
 SYSTEM_QUALITY_TAGS = set(SYSTEM_QUALITY_TAG_ORDER)
-SYSTEM_TAGS = SYSTEM_TYPE_TAGS | SYSTEM_STATUS_TAGS | SYSTEM_QUALITY_TAGS
+SYSTEM_TAGS = (SYSTEM_TYPE_TAGS | SYSTEM_STATUS_TAGS
+               | SYSTEM_REQUIREMENT_TAGS | SYSTEM_QUALITY_TAGS)
 
 #: 已退役的状态标签词 → 现役词。**旧分组回读与存量迁移共用这一份。**
 #:
@@ -53,9 +53,12 @@ RETIRED_STATUS_TAG_RENAMES = {
     #: App 侧要么直接通过（它不校验证书信任链），要么报 TLS 阻断（→ 需翻墙）。
     #: 站点本身的问题仍在（`err_desc("cert")` 那句留作失败原因），只是不再单独成档。
     "证书问题": "待验证",
-    "需验证": "需登录",
-    "需代理复检": "需翻墙",  # copy-ok: 换词表的键，逐字保留（AGENTS #17）
-    "代理复检": "需翻墙",  # copy-ok: 同上
+    "需验证": "待验证",
+    "需登录": "待验证",
+    "需翻墙": "待验证",
+    "被墙": "待验证",
+    "需代理复检": "待验证",
+    "代理复检": "待验证",
 }
 
 # 用户标签别名映射：新源带进来的别名先归一，再按已有标签过滤。

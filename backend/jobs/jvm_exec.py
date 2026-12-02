@@ -273,14 +273,14 @@ def _export_sources_file(st, urls: Optional[List[str]] = None,
     elif filt:
         views = st.export_by_filter(
             source_type=(int(filt["type"]) if filt.get("type") not in (None, "") else None),
-            group=str(filt.get("group") or ""),
-            health=str(filt.get("health") or ""),
+            result=filt.get("result") or [],
             q=str(filt.get("q") or ""),
             only_enabled=bool(filt.get("only_enabled")),
-            user_tag=str(filt.get("tag") or ""),
+            user_tag=filt.get("tag") or [],
         )
     else:
         views = st.export_sources()
+    checks = st.checks_map()
     out = []
     for view in views:
         # 停用源不进校验范围（勾到它时提交入口会报「没匹配上」）。
@@ -299,6 +299,8 @@ def _export_sources_file(st, urls: Optional[List[str]] = None,
             "bookSourceName", "bookSourceUrl", "searchUrl", "exploreUrl",
             "ruleSearch", "ruleBookInfo", "ruleToc", "ruleContent",
             "header", "bookSourceType", "enabled", "bookSourceGroup") if k in d}
+        latest = checks.get(_normalize_url(str(d.get("bookSourceUrl") or ""))) or {}
+        row["proxy_required"] = latest.get("proxy_required")
         # 代理走源的 header（App 唯一认的注入点，十-3）。**逐源判**：配了代理不等于
         # 每个源都该走它——「需翻墙 且 代理可用」才注入，其余直连（`core.proxy_policy`）。
         out.append(apply_proxy_header(row, proxy_for_source(row)))
@@ -396,6 +398,135 @@ def _gradle_failure_reason(result: Dict[str, Any]) -> str:
             pieces.append("Gradle %s 尾部：\n%s" % (label, text))
     pieces.append("请先看上面的 Gradle 输出，再处理启动环境")
     return "\n".join(pieces)
+
+
+def _source_routes(source_file: str) -> Dict[str, str]:
+    """从导出源文件读每个 URL 的实际路由（header 里带 proxy = 走代理）。"""
+    try:
+        data = json.loads(Path(source_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    out: Dict[str, str] = {}
+    for src in data if isinstance(data, list) else []:
+        if not isinstance(src, dict):
+            continue
+        header = src.get("header")
+        out[_normalize_url(str(src.get("bookSourceUrl") or ""))] = (
+            "proxy" if isinstance(header, str) and "proxy" in header else "direct")
+    return out
+
+
+def _annotate_routes(rows: List[Dict[str, Any]], source_file: str) -> None:
+    routes = _source_routes(source_file)
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        url = _normalize_url(str(row.get("url") or ""))
+        if url not in routes:
+            continue
+        route = routes[url]
+        row["route"] = route
+        row.setdefault("attempts", [{"route": route,
+                                     "result": str(row.get("state") or "")}])
+
+
+def _read_args_values(args_path: Optional[Path]) -> Dict[str, str]:
+    if args_path is None:
+        return {}
+    try:
+        lines = Path(args_path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {}
+    out: Dict[str, str] = {}
+    for line in lines:
+        if "=" in line and not line.lstrip().startswith("#"):
+            key, value = line.split("=", 1)
+            out[key.strip()] = value.strip()
+    return out
+
+
+def _run_proxy_retry(rows: List[Dict[str, Any]], *, source_file: str,
+                     args_path: Optional[Path],
+                     runtime: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """直连失败后，仅把传输失败的源用代理重跑一次，并合并 attempts。"""
+    from core.jvm_debug import apply_proxy_header
+    from core.proxy_policy import (proxy_reachable, resolve_proxy,
+                                   transport_failure)
+
+    if not source_file or args_path is None:
+        return rows
+    failed = {_normalize_url(str(r.get("url") or "")) for r in rows
+              if isinstance(r, dict) and transport_failure(
+                  r.get("error") or r.get("reason") or "")}
+    if not failed:
+        return rows
+    proxy = resolve_proxy()
+    if not proxy or not proxy_reachable(proxy):
+        return rows
+    try:
+        sources = json.loads(Path(source_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return rows
+    subset = []
+    for src in sources if isinstance(sources, list) else []:
+        if not isinstance(src, dict):
+            continue
+        url = _normalize_url(str(src.get("bookSourceUrl") or ""))
+        if url in failed:
+            subset.append(apply_proxy_header(src, proxy))
+    if not subset:
+        return rows
+
+    base = Path(args_path).parent
+    pass2_src = base / "sources_pass2.json"
+    pass2_out = base / "results_pass2.jsonl"
+    pass2_args = base / "args_pass2.properties"
+    pass2_src.write_text(json.dumps(subset, ensure_ascii=False, indent=1),
+                         encoding="utf-8", newline="\n")
+    values = _read_args_values(args_path)
+    _write_args(values.get("keyword", ""), int(values.get("timeout", 60) or 60),
+                int(values.get("concurrency", 1) or 1), pass2_out, pass2_src,
+                values.get("depth", "search"), args_path=pass2_args)
+    try:
+        result = _normalize_gradle_result(
+            _run_gradle(args_path=pass2_args, runtime=runtime))
+    except Exception:
+        return rows
+    if int(result.get("exit") or 0) != 0 or not pass2_out.exists():
+        return rows
+    pass2_rows = _read_results(pass2_out)
+    _annotate_routes(pass2_rows, str(pass2_src))
+    by_url = {_normalize_url(str(r.get("url") or "")): r for r in pass2_rows
+              if isinstance(r, dict)}
+    merged: List[Dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            merged.append(row)
+            continue
+        url = _normalize_url(str(row.get("url") or ""))
+        second = by_url.get(url)
+        if second is None:
+            merged.append(row)
+            continue
+        second["attempts"] = [
+            {"route": "direct", "result": "transport_error"},
+            {"route": "proxy", "result": str(second.get("state") or "")},
+        ]
+        second["route"] = "proxy"
+        merged.append(second)
+    return merged
+
+
+def finalize_rows(rows: List[Dict[str, Any]], *, source_file: str,
+                    args_path: Optional[Path], runtime: Dict[str, Any],
+                    runtime_fingerprint: str) -> List[Dict[str, Any]]:
+    _annotate_routes(rows, source_file)
+    rows = _run_proxy_retry(rows, source_file=source_file, args_path=args_path,
+                            runtime=runtime)
+    for row in rows:
+        if isinstance(row, dict):
+            row["runtime_fingerprint"] = runtime_fingerprint
+    return rows
 
 
 def _read_results(path: Path) -> List[Dict[str, Any]]:
@@ -578,7 +709,9 @@ def _execute_single_work(job_id: str, st: Store, prep: Dict[str, Any],
                           out_path: Path, timeline_dir: Optional[Path],
                           runtime: Dict[str, Any],
                           tail_stop: threading.Event,
-                          tail: threading.Thread) -> Dict[str, Any]:
+                          tail: threading.Thread,
+                          source_file: str = "",
+                          runtime_fingerprint: str = "") -> Dict[str, Any]:
     """单条校验的执行体：优先复用常驻 Validate JVM，失败回落 Gradle。
 
     结果仍从同一个 ``results.jsonl`` 读回并落库；调用方（``_single_work``）负责
@@ -651,6 +784,8 @@ def _execute_single_work(job_id: str, st: Store, prep: Dict[str, Any],
     tail.join(5)
     job_runner.update_phase(job_id, "reading_results")
     rows = _read_results(out_path)
+    rows = finalize_rows(rows, source_file=source_file, args_path=args_path,
+                          runtime=runtime, runtime_fingerprint=runtime_fingerprint)
     _record_failures(timeline_dir, rows, "")
     job_runner.update_progress(job_id, len(rows))
     batch = _write_meta(rows)
@@ -678,9 +813,10 @@ def _execute_single_work(job_id: str, st: Store, prep: Dict[str, Any],
         "execution_mode": execution_mode,
         "execution_note": execution_note,
         # 结果体与**本地校验那条同形状**（前端单条校验两条路都读它）：
-        # checked / items / transitions 是回填与摘要要的，cached 这条链
-        # **没有页面缓存**（每次都真抓），报 0 是实话
-        "checked": len(items), "cached": 0, "fetched": len(items),
+        # checked / items / transitions 是回填与摘要要的；cached 来自选源层
+        # 的结论复用（命中则不导出、不跑），cached + fetched = 本次范围。
+        "checked": len(items), "cached": int(prep.get("cached") or 0),
+        "fetched": len(items),
         "transitions": summarize_transitions(prev_checks, items),
         "items": items[:ITEMS_LIMIT],
     })
@@ -874,6 +1010,10 @@ def _chunk_work(ctx: _BatchCtx, ch: _Chunk) -> Dict[str, Any]:
         tail.join(5)
         job_runner.update_phase(job_id, "reading_results")
         rows = _read_results(chunk_out)
+        rows = finalize_rows(
+            rows, source_file=ctx.source_file_value, args_path=chunk_args,
+            runtime=dict(ctx.manifest.get("runtime") or {}),
+            runtime_fingerprint=str(ctx.manifest.get("readiness_fingerprint") or ""))
         _record_failures(timeline_dir, rows, chunk_dir.name if chunk_dir else "")
         job_runner.update_progress(job_id, base_done + len(rows))
         job_runner.update_phase(job_id, "saving_results")
@@ -1148,7 +1288,8 @@ def _summarize_batch(ctx: _BatchCtx, batch: str,
         "execution_mode": "daemon",
         "execution_note": ("批量 daemon 执行：%d 块完成、%d 块失败"
                            % (daemon_blocks, failed_blocks)),
-        "checked": len(items), "cached": 0, "fetched": len(items),
+        "checked": len(items), "cached": int(ctx.prep.get("cached") or 0),
+        "fetched": len(items),
         "transitions": summarize_transitions(prev_checks, items),
         "items": items[:ITEMS_LIMIT],
         "chunk_reports": chunk_reports,
@@ -1283,7 +1424,9 @@ async def run_jvm_job(job_id: str, st: Store, payload: Dict[str, Any]) -> Dict[s
             if queue_wait_sec is not None and queue_wait_sec >= _QUEUE_NOTICE_MIN_SEC:
                 _append_state(timeline_dir, 'engine', 'stage', stage="queue_wait", status="done", cost_sec=queue_wait_sec)
             result = _execute_single_work(job_id, st, prep, single, args_path, out_path, timeline_dir,
-                                        runtime, tail_stop, tail)
+                                        runtime, tail_stop, tail,
+                                        str(manifest.get("source_file") or ""),
+                                        str(manifest.get("readiness_fingerprint") or ""))
             # 终态事件在**读尾之前**落盘：时间线靠运行目录的文件，不再合并进结果
             _append_state(timeline_dir, "job", "done" if result.get("ok") else "failed",
                           reason=str(result.get("reason") or "")[:300])

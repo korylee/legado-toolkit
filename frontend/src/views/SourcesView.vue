@@ -28,7 +28,6 @@ import {
 import {
   listSources,
   listSourceUrls,
-  listGroups,
   patchTags,
   deleteSources,
   listTags,
@@ -56,6 +55,7 @@ import {
   jvmStateLabel,
   jvmSteps,
   lockedStatus,
+  requirementCells,
   tagCellsOf,
   triToInt,
   typeLabel,
@@ -87,7 +87,6 @@ const isMobile = useMobile();
 const loading = ref(false);
 const rows = ref([]);
 const total = ref(0);
-const groups = ref([]);
 const selected = ref([]);
 const tableRef = ref(null);
 
@@ -222,9 +221,8 @@ const hasFilter = computed(() => {
   const q = query;
   return !!(
     q.q ||
-    q.health ||
-    q.group ||
-    q.tag ||
+    (Array.isArray(q.result) ? q.result.length : q.result) ||
+    (Array.isArray(q.tag) ? q.tag.length : q.tag) ||
     (q.type !== null && q.type !== "")
   );
 });
@@ -298,9 +296,8 @@ async function runJvmBatch() {
             filter: {
               q: query.q,
               type: query.type,
-              health: query.health,
-              group: query.group,
-              tag: query.tag,
+              result: query.result,
+                        tag: query.tag,
             },
             params,
           }
@@ -420,26 +417,24 @@ function openJobDetail(jobId = "") {
 const query = reactive({
   q: "",
   type: null,
-  health: "",
-  group: "",
-  tag: "",
+  result: [],
+  tag: [],
   order: "-verified",
   limit: 50,
   offset: 0,
 });
 
-// stats.health 的键是 str(health)：没有校验记录时 health 为 NULL，键就是字符串 "None"
-// （后端**筛选**用的取值才是 "none"，别拿它当键——读错这一格永远是 0）
-const healthCount = (key) => {
-  const h = stats.value && stats.value.health;
-  return (h && h[key]) || 0;
+// stats.result 的键：没有校验记录时视图把 NULL 折成 "none"，与筛选取值同域
+const resultCount = (key) => {
+  const r = stats.value && stats.value.result;
+  return (r && r[key]) || 0;
 };
 
 // 统计条上**只渲染有数的档**：0 条的状态在这里没有信息量（「这档存在、当前没有」），
 // 却把这一行越摊越长——用户的原话是「太多太杂」。空档位在**筛选下拉里照旧全给**
 // （那是能力清单，不是现状概览），所以按档下钻、确认「确实一条都没有」仍然做得到。
 const activeHealthOptions = computed(() =>
-  HEALTH_OPTIONS.value.filter((h) => healthCount(h.value) > 0),
+  HEALTH_OPTIONS.value.filter((h) => resultCount(h.value) > 0),
 );
 
 async function loadStats() {
@@ -503,9 +498,8 @@ const filterCount = computed(() => {
   return [
     f.q,
     f.type !== null && f.type !== "",
-    f.health,
-    f.group,
-    f.tag,
+    f.result && f.result.length,
+    f.tag && f.tag.length,
   ].filter(Boolean).length;
 });
 
@@ -558,7 +552,7 @@ function applyCheckResults(resultJson) {
   rows.value.forEach((row) => {
     const it = byUrl.get(urlKey(row.source_url));
     if (!it) return;
-    row.health = it.health;
+    row.result = it.result ?? row.result;
     row.toc_complete = triToInt(it.toc_complete);
     row.content_ok = triToInt(it.content_ok);
     row.search_hit = it.search_hit;
@@ -569,8 +563,9 @@ function applyCheckResults(resultJson) {
 }
 
 // 点健康度 chip：再点一次同一个就取消筛选，切回全部
-function onHealthChip(value) {
-  query.health = query.health === value ? "" : value;
+function onResultChip(value) {
+  const current = Array.isArray(query.result) ? query.result : [];
+  query.result = current.length === 1 && current[0] === value ? [] : [value];
   search(); // 换筛选条件必须回到第一页，否则会停在越界的 offset 上
 }
 
@@ -582,9 +577,8 @@ function reset() {
   Object.assign(query, {
     q: "",
     type: null,
-    health: "",
-    group: "",
-    tag: "",
+    result: [],
+    tag: [],
     order: "-verified",
     offset: 0,
   });
@@ -924,7 +918,6 @@ onMounted(async () => {
   }
   load();
   try {
-    groups.value = await listGroups();
   } catch (e) {
     /* 忽略 */
   }
@@ -959,21 +952,21 @@ onUnmounted(() => {
           :key="h.value"
           type="button"
           class="chip"
-          :class="{ 'is-active': query.health === h.value }"
-          @click="onHealthChip(h.value)"
+          :class="{ 'is-active': Array.isArray(query.result) && query.result.includes(h.value) }"
+          @click="onResultChip(h.value)"
         >
-          {{ h.label }} <b>{{ healthCount(h.value) }}</b>
+          {{ h.label }} <b>{{ resultCount(h.value) }}</b>
         </button>
         <!-- 「未校验」= 没有校验记录（health IS NULL），后端 _where 已支持值 "none"。
              与上面同一条规矩：0 条时不占位置（新导入一批源之后它会自己冒出来） -->
         <button
-          v-if="healthCount('None') > 0"
+          v-if="resultCount('none') > 0"
           type="button"
           class="chip"
-          :class="{ 'is-active': query.health === 'none' }"
-          @click="onHealthChip('none')"
+          :class="{ 'is-active': Array.isArray(query.result) && query.result.includes('none') }"
+          @click="onResultChip('none')"
         >
-          未校验 <b>{{ healthCount("None") }}</b>
+          未校验 <b>{{ resultCount("none") }}</b>
         </button>
       </div>
       <span class="grow" />
@@ -1008,7 +1001,6 @@ onUnmounted(() => {
         <SourceFilterForm
           variant="bar"
           :query="query"
-          :groups="groups"
           :tags="tags"
           @search="search"
           @reset="reset"
@@ -1370,7 +1362,7 @@ onUnmounted(() => {
             typeLabel(row.source_type)
           }}</template>
         </el-table-column>
-        <el-table-column label="健康" width="112" align="center">
+        <el-table-column label="状态" min-width="170" align="center">
           <template #default="{ row }">
             <el-tooltip
               v-if="lockedStatus(row)"
@@ -1380,7 +1372,7 @@ onUnmounted(() => {
               <template #content>
                 <div>手动锁定为「{{ lockedStatus(row) }}」</div>
                 <div>
-                  实测：{{ row.health ? healthLabel(row.health) : "未校验"
+                  实测：{{ row.result ? healthLabel(row.result) : "未校验"
                   }}{{ row.checked_at ? " · " + row.checked_at : "" }}
                 </div>
               </template>
@@ -1396,6 +1388,8 @@ onUnmounted(() => {
               {{ healthCell(row).label }}
             </el-tag>
             <span v-else class="muted">未校验</span>
+            <el-tag v-for="t in requirementCells(row)" :key="t.key" size="small"
+                    :type="t.type" class="req-tag">{{ t.label }}</el-tag>
           </template>
         </el-table-column>
         <!-- 「验证」是**一列一结论**：引擎只剩一台，所以不再并排一列「JVM」。
@@ -1412,8 +1406,8 @@ onUnmounted(() => {
                   健康：{{
                     lockedStatus(row)
                       ? lockedStatus(row) + "（手动）"
-                      : row.health
-                        ? healthLabel(row.health)
+                      : row.result
+                        ? healthLabel(row.result)
                         : "未校验"
                   }}
                 </div>
@@ -1585,7 +1579,6 @@ onUnmounted(() => {
         <SourceFilterForm
           variant="sheet"
           :query="query"
-          :groups="groups"
           :tags="tags"
           @search="
             search();
@@ -1837,7 +1830,7 @@ onUnmounted(() => {
   border-color: var(--app-primary);
   color: var(--app-primary);
 }
-/* 当前生效的 chip：与 query.health 同步高亮（字与边由全局的 is-active 给） */
+/* 当前生效的 chip：与 query.result 同步高亮（字与边由全局的 is-active 给） */
 .stats-bar .chip.is-active {
   background: var(--el-color-primary-light-9);
   font-weight: 600;

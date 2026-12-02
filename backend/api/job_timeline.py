@@ -179,7 +179,7 @@ def _legacy_result(st: Store, job_id: str) -> Dict[str, Any]:
 
 def _failures_from_result(parsed: Dict[str, Any]) -> Dict[str, Any]:
     """终态旧行的失败清单：计数用 ``dist``（引擎原值 state 的精确分布），
-    清单从 ``items`` 里筛——items 只带五档 health 键且本身有截断上限，
+    清单从 ``items`` 里筛——items 只带五档 result 键且本身有截断上限，
     所以 total 以 dist 为准，清单不足时如实报 truncated。"""
     raw_dist = parsed.get("dist")
     dist: Dict[Any, Any] = raw_dist if isinstance(raw_dist, dict) else {}
@@ -188,12 +188,12 @@ def _failures_from_result(parsed: Dict[str, Any]) -> Dict[str, Any]:
     raw_items = parsed.get("items")
     raw_items = raw_items if isinstance(raw_items, list) else []
     for idx, it in enumerate(raw_items, start=1):
-        if not isinstance(it, dict) or it.get("health") == "ok":
+        if not isinstance(it, dict) or it.get("result") == "ok":
             continue
         if len(items) >= _FAILURES_CAP:
             break
         items.append(_failure_item({"url": it.get("url"), "name": it.get("name"),
-                                    "state": it.get("health"),
+                                    "state": it.get("result"),
                                     "reason": it.get("error")}, idx))
     return {"total": total, "truncated": total > len(items), "cursor": 0, "items": items}
 

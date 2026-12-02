@@ -5,7 +5,13 @@ import { api } from "./client";
 function toQuery(params = {}) {
   const q = new URLSearchParams();
   Object.entries(params).forEach(([k, v]) => {
-    if (v !== undefined && v !== null && v !== "") q.append(k, v);
+    if (Array.isArray(v)) {
+      v.forEach((item) => {
+        if (item !== undefined && item !== null && item !== "") q.append(k, item);
+      });
+    } else if (v !== undefined && v !== null && v !== "") {
+      q.append(k, v);
+    }
   });
   return q.toString();
 }
@@ -22,7 +28,6 @@ export function listSourceUrls(params = {}) {
 }
 
 export const getDetail = (url) => api.get("/sources/detail?url=" + encodeURIComponent(url));
-export const listGroups = () => api.get("/sources/groups");
 export const getStats = () => api.get("/sources/stats");
 export const saveSource = (source, userTags, lockSystemTags = false) =>
   api.post("/sources/save", { source, user_tags: userTags, lock_system_tags: lockSystemTags });

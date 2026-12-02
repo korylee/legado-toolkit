@@ -18,7 +18,6 @@ const props = defineProps({
   // 列表页的查询对象（reactive）。**就地读写**：它就是列表查询本身，不是本组件的
   // 局部状态——两处宿主共用同一个对象，所以在桌面改完条件、切到移动端看到的是同一套
   query: { type: Object, required: true },
-  groups: { type: Array, default: () => [] },
   tags: { type: Array, default: () => [] },
   // bar = 桌面工具条（固定宽度、紧凑）；sheet = 移动端底部抽屉（带字段名、满宽）
   variant: { type: String, default: "bar" },
@@ -56,17 +55,13 @@ const fields = computed(() => [
     options: sourceTypes.value.map((t) => ({ value: t.value, label: t.tag })),
   },
   {
-    key: "health", label: "健康度", kind: "select",
-    barCls: "w-health", barPh: "健康度", sheetPh: "全部",
-    options: HEALTH_OPTIONS.value,
+    key: "result", label: "结果", kind: "select", multiple: true,
+    barCls: "w-health", barPh: "结果", sheetPh: "全部",
+    //: none = 没有 checks 行，与其它结果同为 result 域的值。
+    options: [...HEALTH_OPTIONS.value, { value: "none", label: "未校验" }],
   },
   {
-    key: "group", label: "分组", kind: "select", filterable: true,
-    barCls: "w-group", barPh: "分组", sheetPh: "全部",
-    options: props.groups.map((g) => ({ value: g.group, label: withCount(g.group, g.count) })),
-  },
-  {
-    key: "tag", label: "用户标签", kind: "select", filterable: true,
+    key: "tag", label: "用户标签", kind: "select", multiple: true, filterable: true,
     barCls: "w-group", barPh: "用户标签", sheetPh: "全部",
     options: userTagOptions.value,
   },
@@ -81,7 +76,8 @@ const fields = computed(() => [
               :placeholder="f.barPh" :prefix-icon="f.icon" clearable size="small"
               @keyup.enter="emit('search')" />
     <el-select v-else-if="isBar" v-model="query[f.key]" :class="f.barCls" :placeholder="f.barPh"
-               clearable :filterable="!!f.filterable" size="small">
+               clearable :filterable="!!f.filterable" :multiple="!!f.multiple"
+               collapse-tags collapse-tags-tooltip size="small">
       <el-option v-for="o in f.options" :key="o.value" :value="o.value" :label="o.label" />
     </el-select>
 
@@ -91,7 +87,8 @@ const fields = computed(() => [
       <el-input v-if="f.kind === 'input'" v-model="query[f.key]" :placeholder="f.sheetPh"
                 clearable />
       <el-select v-else v-model="query[f.key]" :placeholder="f.sheetPh" clearable
-                 :filterable="!!f.filterable" style="width: 100%">
+                 :filterable="!!f.filterable" :multiple="!!f.multiple"
+                 collapse-tags collapse-tags-tooltip style="width: 100%">
         <el-option v-for="o in f.options" :key="o.value" :value="o.value" :label="o.label" />
       </el-select>
     </div>

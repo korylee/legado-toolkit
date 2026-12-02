@@ -136,7 +136,8 @@ class DebugSubmitTests(unittest.TestCase):
              mock.patch("core.jvm_env.readiness", return_value={"ok": True}), \
              mock.patch("core.settings_store.load", return_value={"jvm": {}}), \
              mock.patch("core.settings_store.resolve_proxy", return_value=""):
-            got = asyncio.run(rules.jvm_debug(body))
+            store = type("_S", (), {"checks_map": lambda _self: {}})()
+            got = asyncio.run(rules.jvm_debug(body, store))
 
         self.assertEqual(got["job_id"], "job-9")
         self.assertEqual(seen["kind"], "jvm_debug")

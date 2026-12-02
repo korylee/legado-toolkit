@@ -36,7 +36,7 @@ class ShapeParityTests(unittest.TestCase):
     def test_checks_row_maps_validation_facts(self):
         """checks 行直接映射为健康、搜索、目录和正文事实。"""
         it = check_items_from_checks({"https://a.com": CHECKS_ROW})[0]
-        self.assertEqual(it["health"], Health.OK)
+        self.assertEqual(it["result"], Health.OK)
         self.assertTrue(it["toc_complete"])
         self.assertTrue(it["content_ok"])
         self.assertEqual(it["search_hit"], "绍宋")
@@ -77,7 +77,7 @@ class TransitionsOnItemsTests(unittest.TestCase):
 
     def test_detail_list_is_capped_but_the_count_is_not(self):
         prev = {_normalize_url("https://a.com"): {"health": Health.OK}}
-        items = [{"url": "https://a.com", "name": "", "health": Health.DEAD}] * (CHANGED_ITEMS_LIMIT + 5)
+        items = [{"url": "https://a.com", "name": "", "result": Health.DEAD}] * (CHANGED_ITEMS_LIMIT + 5)
         out = summarize_transitions(prev, items)
         self.assertEqual(out["changed"][Health.DEAD], CHANGED_ITEMS_LIMIT + 5)
         self.assertEqual(len(out["changed_items"]), CHANGED_ITEMS_LIMIT)

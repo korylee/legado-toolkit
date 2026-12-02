@@ -20,10 +20,8 @@ from core.tags import (RULE_INCOMPLETE_TAG, extract_user_tags_from_group,
 TYPE_ORDER = {0: 0, 2: 1, 1: 2, 3: 3, 4: 4}
 HEALTH_ORDER = {
     Health.OK: 0,
-    Health.AUTH: 1,
-    Health.GFW: 2,
-    Health.PENDING: 3,
-    Health.DEAD: 4,
+    Health.PENDING: 1,
+    Health.DEAD: 2,
 }
 
 
@@ -41,29 +39,18 @@ HEALTH_ORDER = {
 #: 判据是「下一步动作相同」（都是跑/重跑一次校验），失败原因留在 checks 的
 #: error / steps 里。六个键必须覆盖 HEALTH_NAMES 的每个键（测试钉着）。
 STATUS_GROUP_NAMES = {
-    Health.OK: "可用", Health.AUTH: "需登录", Health.GFW: "需翻墙",
-    Health.DEAD: "已失效", Health.PENDING: "待验证",
+    Health.OK: "可用", Health.DEAD: "已失效", Health.PENDING: "待验证",
 }
 
 
 def infer_health_from_group(group: str) -> str:
-    """从旧分组迁移可确认的健康状态；**无法确认时归为 PENDING（→「待验证」）**。
+    """旧分组只迁移结果：旧「需翻墙/需登录」没有结果事实，一律待验证。
 
-    兜底必须是「待验证」那一档，不能是 AUTH：AUTH 现在会显示成「需登录」，
-    是个肯定的断言。分组认不出来只说明**我们不知道**，把它说成"站点要验证"
-    是凭空造结论——那正是本模块先前把 AUTH 和「待验证」合并时埋下的坑。
+    该函数只服务一次性导入/迁移；运行时不把旧分组当访问事实。
     """
     value = str(group or "")
-    # 「需翻墙」是 STATUS_GROUP_NAMES 里 GFW 的现役写法；旧数据里另有
-    # 「需代理复检 / 代理复检 / 被墙 / 🌐」，一并认——少了它们往返接不上：
-    # 写出去的分组读回来落到兜底，被当成没结论。
-    if ("需翻墙" in value or "被墙" in value or "🌐" in value
-            or "需代理复检" in value or "代理复检" in value):
-        return Health.GFW
     if "失效" in value or "❌" in value:
         return Health.DEAD
-    if "需验证" in value or "需登录" in value or "🔒" in value:
-        return Health.AUTH
     if "✅" in value or "可用" in value:
         return Health.OK
     return Health.PENDING

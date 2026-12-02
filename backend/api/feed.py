@@ -36,7 +36,7 @@ def _json_response(srcs):
 @router.get("/ok.json")
 def feed_ok(st=Depends(get_store)):
     """可用源固定订阅（health=ok 且 enabled=1）。"""
-    return _json_response(st.export_by_filter(health="ok", only_enabled=True))
+    return _json_response(st.export_by_filter(result=["ok"], only_enabled=True))
 
 
 @router.get("/all.json")

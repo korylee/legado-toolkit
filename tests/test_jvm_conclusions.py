@@ -141,7 +141,7 @@ class _ListFillCase(unittest.TestCase):
     def _list(st: Store) -> dict:
         """直调端点函数（本仓库惯例：不起 TestClient）；查询参数全显式给值——不给的话
         默认值是 FastAPI 的 Query 对象，会被当值传进 SQL。"""
-        return list_sources(type=None, health="", group="", tag="", q="",
+        return list_sources(type=None, result=[], tag=[], q="",
                             only_enabled=False, include_deleted=False,
                             limit=50, offset=0, order="id", st=st)
 

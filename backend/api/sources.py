@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 import collections
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 import regex as re
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from core.loader import _normalize_url
+from core.jvm_health import access_facts
 from core.quality import SHORT_CONTENT_CHARS, short_content_note
 from backend.deps import get_store
 from backend.schemas import (MergeIn, MergeUndoIn, NameApplyIn, NamePreviewIn, NameRulesPreviewIn,
@@ -104,6 +105,9 @@ def _attach_jvm_fields(items: list[dict], st) -> None:
                 j.get("render_reason"), str, "jvm_render_reason", url) or ""
             #: 校验失败的原因：checks.error 经视图透出（字段解释在 SourceOut）
             it["check_error"] = str(it.get("check_error") or "")
+            facts = access_facts(it.get("attempts_json"))
+            it["proxy_required"] = facts.get("proxy_required")
+            it["login_required"] = facts.get("login_required")
     except Exception as exc:
         # 静默吞掉的话，「为什么列表上看不到 JVM 结论」就永远查不出来——
         # 这里至少要留下痕迹（不接受静默失败）
@@ -115,9 +119,8 @@ def _attach_jvm_fields(items: list[dict], st) -> None:
 @router.get("", response_model=SourcePage)
 def list_sources(
     type: Optional[int] = Query(None, description="0小说 1听书 2漫画 3下载"),
-    health: str = Query("", description="ok/dead/auth/gfw/pending/none"),
-    group: str = "",
-    tag: str = "",
+    result: List[str] = Query(default=[]),
+    tag: List[str] = Query(default=[]),
     q: str = "",
     only_enabled: bool = False,
     include_deleted: bool = False,
@@ -127,10 +130,10 @@ def list_sources(
     st=Depends(get_store),
 ):
     # 服务端筛选 + 排序 + 分页：不要把 3700 行全量传给浏览器
-    total = st.count_query(source_type=type, group=group, health=health, q=q,
+    total = st.count_query(source_type=type, result=result, q=q,
                            only_enabled=only_enabled, include_deleted=include_deleted,
                            user_tag=tag)
-    items = st.query(source_type=type, group=group, health=health, q=q,
+    items = st.query(source_type=type, result=result, q=q,
                      only_enabled=only_enabled, limit=limit, offset=offset, order=order,
                      include_deleted=include_deleted, user_tag=tag)
     _attach_jvm_fields(items, st)
@@ -143,9 +146,8 @@ def list_source_urls(
     # （本仓库的测试惯例，见 test_settings_api）时会被原样传进 SQL，报
     # 「int() argument must be ... not 'Query'」。校验需求（ge/le）也没有
     type: Optional[int] = None,     # 0小说 1听书 2漫画 3下载；None = 不筛
-    health: str = "",               # ok/dead/auth/gfw/cert/pending/none；空 = 不筛
-    group: str = "",
-    tag: str = "",
+    result: List[str] = Query(default=[]),  # ok/dead/pending/none；可多选
+    tag: List[str] = Query(default=[]),
     q: str = "",
     only_enabled: bool = False,
     st=Depends(get_store),
@@ -158,16 +160,11 @@ def list_source_urls(
     **不接 include_deleted**：全选只能落在未删除范围内。留着那个口子，将来某个
     调用点顺手透传，回收站里的源就会被一起选进来——而这一步的下一步是删除。
     """
-    urls = st.query_urls(source_type=type, group=group, health=health, q=q,
+    urls = st.query_urls(source_type=type, result=result, q=q,
                          only_enabled=only_enabled, user_tag=tag)
     # total 与 urls 同源：前端拿它写「选中全部 N 条」。分头算的话两边可能对不上，
     # 而那个数字正是用户按下删除确认的依据
     return {"urls": urls, "total": len(urls)}
-
-
-@router.get("/groups")
-def list_groups(st=Depends(get_store)):
-    return [{"group": g, "count": n} for g, n in st.groups()]
 
 
 @router.get("/tags")
@@ -183,9 +180,11 @@ def tags_meta():
     （书源类型一度把 3 当成视频、还编出了 Legado 不存在的 4）。
     """
     from core.constants import TYPE_MAP
-    from core.models import BOOK_SOURCE_TYPE_NAMES, HEALTH_NAMES, HEALTH_NEEDS_ACTION
+    from core.models import (BOOK_SOURCE_TYPE_NAMES, HEALTH_NAMES,
+                         HEALTH_NEEDS_ACTION, REQUIREMENT_NAMES)
     from core.tags import (
         SYSTEM_QUALITY_TAG_ORDER,
+        SYSTEM_REQUIREMENT_TAG_ORDER,
         SYSTEM_STATUS_TAG_ORDER,
         USER_TAG_ALIASES,
     )
@@ -200,6 +199,8 @@ def tags_meta():
         "source_types": [{"value": v, "tag": t, "key": key_of_type.get(v, "")}
                          for v, t in sorted(BOOK_SOURCE_TYPE_NAMES.items())],
         "status_tags": list(SYSTEM_STATUS_TAG_ORDER),
+        "requirement_tags": [{"value": k, "tag": v}
+                             for k, v in REQUIREMENT_NAMES.items()],
         "quality_tags": list(SYSTEM_QUALITY_TAG_ORDER),
         # 用户标签别名表。不下发的话，用户手输「精品排版」时界面显示原文，
         # 保存后被后端归一成「精排」，下次打开标签就"变了"——静默不一致

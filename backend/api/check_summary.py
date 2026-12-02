@@ -23,7 +23,7 @@ ITEMS_LIMIT = 500
 
 #: 前端 `applyCheckResults` 逐字段回填的就是这些键。**加字段要两条路一起加**，
 #: 否则另一条路回填时会把那一列清空（它就是按 key 取的）
-ITEM_KEYS = ("url", "name", "health", "error",
+ITEM_KEYS = ("url", "name", "result", "error",
              "toc_complete", "content_ok", "search_hit", "checked_at")
 
 
@@ -34,7 +34,7 @@ def check_items_from_records(results: Iterable[Any]) -> List[Dict[str, Any]]:
         # `source_url` 是 Store 归一化后存的（去空白/尾斜杠/转小写），而 `r.url`
         # 是 build_record 从 bookSourceUrl 直接取的原文——两侧不归一的话前端
         # 一条都匹配不上，表现是「校验完了列表不更新」，且看不出任何异常
-        "url": _normalize_url(r.url), "name": r.name, "health": r.health,
+        "url": _normalize_url(r.url), "name": r.name, "result": r.health,
         "error": r.error,
         "toc_complete": r.toc_complete, "content_ok": r.content_ok,
         "search_hit": r.search_hit, "checked_at": r.checked_at,
@@ -55,7 +55,7 @@ def check_items_from_checks(checks: Dict[str, Dict[str, Any]],
         out.append({
             "url": key,
             "name": (names or {}).get(key, ""),
-            "health": d.get("health"),
+            "result": d.get("health"),
             "error": d.get("error") or "",
             "toc_complete": d.get("toc_complete"),
             "content_ok": d.get("content_ok"),
@@ -85,19 +85,19 @@ def summarize_transitions(prev: Dict[str, Dict[str, Any]],
     changed_items: List[Dict[str, str]] = []
     for it in items:
         url = _normalize_url(str(it.get("url") or ""))
-        health = str(it.get("health") or "")
+        result = str(it.get("result") or "")
         old = (prev.get(url) or {}).get("health")
         if old is None:
             # 之前没有校验记录，这次有了结论 → 首次，不进 changed
             first_checked += 1
-        elif old != health:
+        elif old != result:
             # 只统计**变了**的，按新的 health 分桶
-            changed[health] = changed.get(health, 0) + 1
+            changed[result] = changed.get(result, 0) + 1
             # 明细。**只有计数是不够的**：摘要说「6 条变成失效」，用户下一步
             # 一定是问「哪 6 条」——只给计数等于让他自己去 3800 行里翻。
             # 超出上限时只截明细，**计数仍然准确**（前端靠两者对比报「还有 N 条」）
             if len(changed_items) < CHANGED_ITEMS_LIMIT:
                 changed_items.append({"url": url, "name": it.get("name") or url,
-                                      "from": old, "to": health})
+                                      "from": old, "to": result})
     return {"first_checked": first_checked, "changed": changed,
             "changed_items": changed_items}

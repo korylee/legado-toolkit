@@ -19,7 +19,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence
 
-from core.jvm_health import CACHE_VERSION, static_rule_complete
+from core.jvm_health import CACHE_VERSION, access_facts, static_rule_complete
 
 from core.tags import (
     DEFAULT_USER_TAGS as _DEFAULT_USER_TAGS,
@@ -37,7 +37,7 @@ from core.tags import (
     split_system_user as _split_group,
 )
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 #: 本进程内已经建过 schema 的库（绝对路径）。
 #:
@@ -170,7 +170,9 @@ DDL = [
         checked_at          TEXT NOT NULL,
         state               TEXT DEFAULT '',
         stage               TEXT DEFAULT '',
-        timeout_kind        TEXT DEFAULT ''
+        timeout_kind        TEXT DEFAULT '',
+        attempts_json       TEXT DEFAULT '',
+        runtime_fingerprint TEXT DEFAULT ''
     )""",
     "CREATE INDEX IF NOT EXISTS idx_checks_url ON checks(source_url, checked_at DESC)",
     """CREATE TABLE IF NOT EXISTS diagnosis (
@@ -317,6 +319,8 @@ class Store:
         ("state", "TEXT DEFAULT ''"),
         ("stage", "TEXT DEFAULT ''"),
         ("timeout_kind", "TEXT DEFAULT ''"),
+        ("attempts_json", "TEXT DEFAULT ''"),
+        ("runtime_fingerprint", "TEXT DEFAULT ''"),
     ], "jobs": [
         # 任务保留：对齐 exports（expires_at + pinned + sweep），**原来完全没有**——
         # list_jobs 只是显示时 LIMIT 50，表本身无限增长
@@ -339,9 +343,10 @@ class Store:
     VIEW_DDL = """CREATE VIEW v_sources AS
         SELECT s.id, s.source_url, s.name, s.source_type, s.group_name, s.enabled,
                s.user_tags, s.system_tags_locked, s.fingerprint, s.deleted_at, s.updated_at,
-               c.health, c.checked_at, c.probe_depth, c.error AS check_error,
+               c.health, CASE WHEN c.health IS NULL THEN 'none' ELSE c.health END AS result,
+               c.checked_at, c.probe_depth, c.error AS check_error,
                c.toc_complete, c.content_ok, c.search_hit, c.quality_tags, c.engine,
-               c.state, c.stage, c.timeout_kind
+               c.state, c.stage, c.timeout_kind, c.attempts_json, c.runtime_fingerprint
         FROM sources s
         LEFT JOIN checks c ON c.id = (%s)""" % _latest_check_id_sql("s")
 
@@ -390,8 +395,6 @@ class Store:
         self.conn.execute(self.VIEW_DDL)
         self.conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", ("schema_version", "1"))
-        # 同源分组改为批量改名工具。DDL 不再创建旧分组表；已有库中的历史表保留，
-        # 不迁移也不清空它们，用户标签与书源记录保持原样。
         self.conn.execute("UPDATE meta SET value = ? WHERE key = ?",
                           (str(SCHEMA_VERSION), "schema_version"))
         self.conn.commit()
@@ -478,8 +481,8 @@ class Store:
 # sources ------------------------------------------------------------
     def _system_group_for(self, source_type: int, raw_group: str) -> str:
         """按 source_type 重建类型与状态标签；规则质量标签由 raw_json 单独推导。"""
-        from core.models import BOOK_SOURCE_TYPE_NAMES
-        from core.organizer import group_title, infer_health_from_group
+        from core.models import BOOK_SOURCE_TYPE_NAMES, Health
+        from core.organizer import group_title
 
         system, _user = _split_group(raw_group)
         system = [t for t in system if t not in _SYSTEM_QUALITY_TAGS]
@@ -490,8 +493,7 @@ class Store:
         if has_old_type or status_tags:
             base = [type_tag] + status_tags[:1]
         else:
-            base = _parse_group(group_title(int(source_type),
-                                            infer_health_from_group(raw_group)))
+            base = _parse_group(group_title(int(source_type), Health.PENDING))
         return _merge_group(base, [])
 
     def refresh_rule_quality_tags(self, urls=None) -> int:
@@ -710,13 +712,13 @@ class Store:
                      "ELSE 0 END %s, probe_depth DESC, id"),
     }
 
-    def query(self, source_type: Optional[int] = None, group: str = "",
-              health: str = "", q: str = "", only_enabled: bool = False,
-              user_tag: str = "", urls: Optional[Sequence[str]] = None,
+    def query(self, source_type: Optional[int] = None,
+              result: Any = (), q: str = "", only_enabled: bool = False,
+              user_tag: Any = (), urls: Optional[Sequence[str]] = None,
               limit: int = 50, offset: int = 0, order: str = "id",
               include_deleted: bool = False) -> List[Dict[str, Any]]:
         """前端列表页用：服务端筛选 + 排序 + 分页（不要全量传给浏览器）。"""
-        where, args = self._where(source_type, group, health, q, only_enabled,
+        where, args = self._where(source_type, result, q, only_enabled,
                                  include_deleted, user_tag, urls)
         allowed = ("id", "name", "source_type", "group_name",
                    "probe_depth", "checked_at", "updated_at")
@@ -732,18 +734,18 @@ class Store:
                % (where, order_by))
         return [dict(r) for r in self.conn.execute(sql, args + [int(limit), int(offset)])]
 
-    def count_query(self, source_type: Optional[int] = None, group: str = "",
-                    health: str = "", q: str = "", only_enabled: bool = False,
-                    include_deleted: bool = False, user_tag: str = "",
+    def count_query(self, source_type: Optional[int] = None,
+                    result: Any = (), q: str = "", only_enabled: bool = False,
+                    include_deleted: bool = False, user_tag: Any = (),
                     urls: Optional[Sequence[str]] = None) -> int:
-        where, args = self._where(source_type, group, health, q, only_enabled,
+        where, args = self._where(source_type, result, q, only_enabled,
                                   include_deleted, user_tag, urls)
         sql = "SELECT COUNT(*) AS c FROM v_sources %s" % where
         return self.conn.execute(sql, args).fetchone()["c"]
 
-    def query_urls(self, source_type: Optional[int] = None, group: str = "",
-                   health: str = "", q: str = "", only_enabled: bool = False,
-                   user_tag: str = "", urls: Optional[Sequence[str]] = None) -> List[str]:
+    def query_urls(self, source_type: Optional[int] = None,
+                   result: Any = (), q: str = "", only_enabled: bool = False,
+                   user_tag: Any = (), urls: Optional[Sequence[str]] = None) -> List[str]:
         """只取 source_url 一列，供「选中全部 N 条筛选结果」。
 
         **筛选口径必须与 query/count_query 共用 _where**：这个列表的下一步通常是
@@ -753,13 +755,13 @@ class Store:
         **不接 include_deleted**：全选只能在未删除范围内。留这个口子的话，将来
         有人顺手透传，回收站里的源会被一起选进来，而它们是用户特意删掉的。
         """
-        where, args = self._where(source_type, group, health, q, only_enabled,
+        where, args = self._where(source_type, result, q, only_enabled,
                                   False, user_tag, urls)
         sql = "SELECT source_url FROM v_sources %s" % where
         return [r["source_url"] for r in self.conn.execute(sql, args)]
 
-    def _where(self, source_type, group, health, q, only_enabled,
-               include_deleted: bool = False, user_tag: str = "",
+    def _where(self, source_type, result, q, only_enabled,
+               include_deleted: bool = False, user_tag: Any = (),
                urls: Optional[Sequence[str]] = None):
         sql, args = ["WHERE 1=1"], []
         if not include_deleted:
@@ -767,21 +769,14 @@ class Store:
         if source_type is not None:
             sql.append("AND source_type = ?")
             args.append(int(source_type))
-        if group:
-            sql.append("AND group_name = ?")
-            args.append(group)
-        if user_tag:
-            sql.append("AND (',' || user_tags || ',') LIKE ?")
-            args.append("%," + user_tag + ",%")
-        if health:
-            if health == "none":
-                # 「未校验」= checks 表里没有对应行，LEFT JOIN 出来是 NULL。
-                # 等值过滤（health = ?）表达不出这个条件——传 "none" 会变成
-                # `health = 'none'`，一个恒空的查询。
-                sql.append("AND health IS NULL")
-            else:
-                sql.append("AND health = ?")
-                args.append(health)
+        tags = [str(v).strip() for v in (user_tag or ()) if str(v).strip()]
+        if tags:
+            sql.append("AND (" + " OR ".join("(',' || user_tags || ',') LIKE ?" for _ in tags) + ")")
+            args += ["%," + tag + ",%" for tag in tags]
+        results = [str(v).strip() for v in (result or ()) if str(v).strip()]
+        if results:
+            sql.append("AND result IN (%s)" % ",".join("?" * len(results)))
+            args += results
         if only_enabled:
             sql.append("AND enabled = 1")
         if q:
@@ -834,7 +829,7 @@ class Store:
         比 `export_sources()` 轻得多：不解析 raw_json、不重建分组与标签。
         筛选复用 `_where`，所以 `urls=` 的含义与其它入口一致。
         """
-        where, args = self._where(None, "", "", "", False, False, "", urls)
+        where, args = self._where(None, (), "", False, False, (), urls)
         return [dict(r) for r in self.conn.execute(
             "SELECT source_url AS url, name FROM sources %s" % where, args)]
 
@@ -1149,9 +1144,9 @@ class Store:
         out["types"] = {str(r["source_type"]): r["c"] for r in c(
             "SELECT source_type, COUNT(*) AS c FROM sources "
             "WHERE deleted_at = '' GROUP BY source_type")}
-        out["health"] = {str(r["health"]): r["c"] for r in c(
-            "SELECT health, COUNT(*) AS c FROM v_sources "
-            "WHERE deleted_at = '' GROUP BY health")}
+        out["result"] = {str(r["result"]): r["c"] for r in c(
+            "SELECT result, COUNT(*) AS c FROM v_sources "
+            "WHERE deleted_at = '' GROUP BY result")}
 
 
 
@@ -1209,6 +1204,8 @@ class Store:
                 str(r.get("state", "") or ""),
                 str(r.get("stage", "") or ""),
                 str(r.get("timeout_kind", "") or ""),
+                json.dumps(r.get("attempts") or [], ensure_ascii=False),
+                str(r.get("runtime_fingerprint", "") or ""),
             ))
         if not out:
             return 0
@@ -1217,8 +1214,8 @@ class Store:
             "status_code,response_time_ms,search_hit,search_response_ms,search_probed,"
             "quality_tags,probe_depth,chapter_count,toc_complete,content_ok,"
             "toc_fail_reason,content_fail_reason,content_response_ms,error,checked_at,engine,"
-            "state,stage,timeout_kind) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+            "state,stage,timeout_kind,attempts_json,runtime_fingerprint) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
         with self.conn:
             self.conn.executemany(sql, out)
         return len(out)
@@ -1271,6 +1268,7 @@ class Store:
             # 库里存的是 0/1，转成 bool 与 ndjson 后端返回同样的类型。
             # 老库没有这一列时（补列前落下的行）默认 0 → 保守重验，方向安全
             d["search_probed"] = bool(d.get("search_probed"))
+            d.update(access_facts(d.get("attempts_json")))
             out[d["url"]] = d
         return out
 
@@ -1505,12 +1503,12 @@ class Store:
         return uids
 
 
-    def export_by_filter(self, source_type=None, group: str = "", health: str = "",
-                         q: str = "", only_enabled: bool = False, user_tag: str = "",
+    def export_by_filter(self, source_type=None, result: Any = (),
+                         q: str = "", only_enabled: bool = False, user_tag: Any = (),
                          urls: Optional[Sequence[str]] = None):
         # 按筛选条件导出全部命中源（不分页）。
         # 走 v_sources 视图，这样 health 等只有视图才有的列也能筛。
-        where, args = self._where(source_type, group, health, q, only_enabled,
+        where, args = self._where(source_type, result, q, only_enabled,
                                   user_tag=user_tag, urls=urls)
         # 不能 JOIN sources：两表都有 deleted_at/name/source_url 等列，
         # _where 生成的是不带表名的条件，SQLite 会报 ambiguous column name。

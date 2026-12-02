@@ -142,7 +142,7 @@ def _debug_key(body, source: Dict[str, Any], keyword: str) -> str:
 
 
 @router.post("/jvm-debug", status_code=202)
-async def jvm_debug(body: JvmDebugRequest):
+async def jvm_debug(body: JvmDebugRequest, st=Depends(get_store)):
     """提交一次本机引擎调试（S5-A4）：**不填 IP、不推送**，立刻返回任务号。
 
     调试已经是一个**异步任务**（``kind="jvm_debug"``，执行体见
@@ -166,16 +166,22 @@ async def jvm_debug(body: JvmDebugRequest):
     # 都 `ConnectException`，整条链一次都跑不起来——而来源只是用户在设置里留着
     # 一个代理。调试这条路现在与生成链同一份判据：需翻墙 **且** 端口可连才走。
     from core.proxy_policy import proxy_for_source
+    from core.loader import _normalize_url
+
+    source = dict(body.source or {})
+    latest = st.checks_map().get(_normalize_url(str(source.get("bookSourceUrl") or ""))) or {}
+    if latest.get("proxy_required") is not None:
+        source["proxy_required"] = latest.get("proxy_required")
 
     jvm_conf = settings_store.load().get("jvm", {})
     readiness_result = readiness(
         jvm_conf.get("app_repo", ""), jvm_conf.get("android_sdk_dir", ""))
     # key 在占 lane **之前**拼好：入参不合法就快速 400，不占着 JVM lane 报错
     keyword = str(jvm_conf.get("keyword") or settings_store.DEFAULTS["jvm"]["keyword"])
-    key = _debug_key(body, dict(body.source or {}), keyword)
-    payload = debug_payload(dict(body.source or {}), key=key, timeout=timeout,
+    key = _debug_key(body, source, keyword)
+    payload = debug_payload(source, key=key, timeout=timeout,
                             cookie=body.cookie or "",
-                            proxy=proxy_for_source(dict(body.source or {})),
+                            proxy=proxy_for_source(source),
                             readiness=readiness_result,
                             target=body.target, query=body.query,
                             key_override=bool(str(body.key or "").strip()))

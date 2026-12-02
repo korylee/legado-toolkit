@@ -86,7 +86,7 @@ class _StoreCase(unittest.TestCase):
 class SourceUrlsTests(_StoreCase):
     def test_all_sources_are_returned_with_a_total(self):
         with self._seed() as st:
-            out = list_source_urls(st=st)
+            out = list_source_urls(result=[], tag=[], st=st)
         self.assertEqual(out["total"], 3)
         self.assertEqual(sorted(out["urls"]), sorted([
             "https://ok.com", "https://dead.com", "https://never.com"]))
@@ -98,18 +98,18 @@ class SourceUrlsTests(_StoreCase):
         test_settings_api 的开头记过这个形状的坑：测了函数、没测接线。
         """
         with self._seed() as st:
-            self.assertEqual(list_source_urls(health="ok", st=st)["urls"],
+            self.assertEqual(list_source_urls(result=["ok"], tag=[], st=st)["urls"],
                              ["https://ok.com"])
-            self.assertEqual(list_source_urls(health="none", st=st)["urls"],
+            self.assertEqual(list_source_urls(result=["none"], tag=[], st=st)["urls"],
                              ["https://never.com"])
-            self.assertEqual(list_source_urls(q="失效", st=st)["urls"],
+            self.assertEqual(list_source_urls(q="失效", result=[], tag=[], st=st)["urls"],
                              ["https://dead.com"])
 
     def test_recycle_bin_is_never_included(self):
         """「全选」必须只在未删除范围内——回收站里的源是用户特意删掉的。"""
         with self._seed() as st:
             st.soft_delete(["https://dead.com"], "测试")
-            out = list_source_urls(st=st)
+            out = list_source_urls(result=[], tag=[], st=st)
         self.assertNotIn("https://dead.com", out["urls"])
         self.assertEqual(out["total"], 2)
 

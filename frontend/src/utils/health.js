@@ -29,7 +29,8 @@ const ENGINE_LABELS = {
 };
 
 //: 认不出的取值原样返回：宁可显示 "xxx" 也不要显示 undefined
-export const healthLabel = (health) => HEALTH_LABELS.value[health] || health || "未知";
+export const healthLabel = (health) =>
+  health === "none" ? "未校验" : HEALTH_LABELS.value[health] || health || "未知";
 export const engineLabel = (engine) => ENGINE_LABELS[engine] || engine || "未记录";
 
 /**

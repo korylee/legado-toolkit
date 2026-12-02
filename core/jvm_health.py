@@ -97,6 +97,31 @@ from core.tags import RULE_INCOMPLETE_TAG
 CACHE_VERSION = 20
 
 
+def access_facts(attempts: Any) -> Dict[str, Any]:
+    """从尝试记录派生访问事实；没有 attempts 就没有事实。"""
+    if isinstance(attempts, str):
+        try:
+            attempts = json.loads(attempts or "[]")
+        except (TypeError, ValueError):
+            attempts = []
+    items = [a for a in (attempts or []) if isinstance(a, dict)]
+    route = str(items[-1].get("route") or "") if items else ""
+    proxy_required = None
+    if items:
+        proxy_ok = any(a.get("route") == "proxy" and str(a.get("result") or "") in ("ok", "no_result")
+                       for a in items)
+        direct_ok = any(a.get("route") == "direct" and str(a.get("result") or "") == "ok"
+                        for a in items)
+        if proxy_ok:
+            proxy_required = 1
+        elif direct_ok:
+            proxy_required = 0
+    login_required = (1 if any(str(a.get("result") or "") == "login_wall"
+                               for a in items) else None)
+    return {"route": route, "proxy_required": proxy_required,
+            "login_required": login_required}
+
+
 def classify_transport_error(error: str) -> str:
     """将传输层错误映射为保守状态，避免断网把源误判为永久失效。
 
@@ -106,9 +131,8 @@ def classify_transport_error(error: str) -> str:
     才会升级成 ``DEAD``（两个公共 DNS 都说域名不存在）或 ``GFW``（公共 DNS 能解析
     到）。**别在这里改成 DEAD**：那等于用一次本机解析失败判死。
     """
-    if error in ("reset", "tls"):
-        return Health.GFW
-    # timeout / proxy / dns / 其他传输层错误：都是「这次没测出结论」，
+    # reset / tls / timeout / dns / 其他传输层错误：都是「这次没测出结论」；
+    # 是否需代理由 attempts 派生，不把访问条件写成健康结果。
     # 下一步动作相同——重跑。原因留在 record.error。
     return Health.PENDING
 
@@ -121,7 +145,7 @@ def dns_verdict_text(verdict: str, note: str) -> Tuple[str, str]:
     （两个独立来源都同意才判死）；``note`` 说的是"我们观察到了什么"。
     """
     if verdict == dns_check.POLLUTED:
-        return (Health.GFW,
+        return (Health.PENDING,
                 "本机解析失败，但%s，本地 DNS 疑似被污染，可开代理复检" % note)
     if verdict == dns_check.GONE:
         return Health.DEAD, "域名已注销（%s），建议删除" % note
@@ -148,18 +172,18 @@ def classify_http_status(status: Optional[int], text: str,
     low = (text or "").lower()
     # 401 / 403 / 429 一律 AUTH：它们本身就是「要登录 / 被拒」，不必再看响应体
     if status in (401, 403, 429):
-        return Health.AUTH
+        return Health.PENDING
     # 503 要看响应体：带反爬特征才算「需登录」，否则是服务端挂了
     if status == 503 and any(m in low for m in ANTI_BOT_MARKERS):
-        return Health.AUTH
+        return Health.PENDING
     if status >= 500:
         return Health.DEAD
     if status == 200:
         if any(m in low for m in ANTI_BOT_MARKERS):
-            return Health.AUTH
+            return Health.PENDING
         # 登录墙要看源有没有声明 cookie jar——「请登录」在正常页面的导航栏里太常见
         if any(m in low for m in LOGIN_MARKERS) and enabled_cookie_jar:
-            return Health.AUTH
+            return Health.PENDING
         return Health.OK
     # 2xx / 3xx 都是可达（204、301、302 是大量正常源的形态）
     if 200 <= status < 400:
@@ -180,7 +204,9 @@ def is_login_wall(text: str, enabled_cookie_jar: bool = False) -> bool:
     ``enabled_cookie_jar`` 必须传源自己的：那一档「200 + 登录词」以它为前提
     （「请登录」在正常页面的导航栏里太常见，不声明 cookie 的源不算登录墙）。
     """
-    return classify_http_status(200, text, enabled_cookie_jar) == Health.AUTH
+    low = str(text or "").lower()
+    return bool((any(m in low for m in ANTI_BOT_MARKERS)
+                 or (enabled_cookie_jar and any(m in low for m in LOGIN_MARKERS))))
 
 
 def err_desc(err: str, detail: str = "") -> str:
@@ -295,7 +321,7 @@ _STAGE_DEPTH = {"search": DEPTH_SEARCH, "toc": DEPTH_TOC, "content": DEPTH_CONTE
 #: 这些 state 本身就把话说清了，不再按异常分因。
 _STATE_HEALTH = {
     "ok": Health.OK,
-    "login_wall": Health.AUTH,
+    "login_wall": Health.PENDING,
     #: 一次搜索响应不稳定（JS 跳转壳、非 200、或与已有成功证据矛盾）：
     #: **不是登录墙，也不是源坏了**——不写 auth，稍后复验。判据在 Kotlin
     #: `SearchAttempt.classifyEmpty`。
@@ -444,6 +470,7 @@ def checks_row(row: Dict[str, Any], *, batch: str, checked_at: str = "",
     health, note = health_for(row, host=host, probe=probe)
 
     state = str(row.get("state") or "")
+    attempts = row.get("attempts") if isinstance(row.get("attempts"), list) else []
     stage = str(row.get("stage") or "search")
     cost_ms = int(row.get("cost_ms") or 0)
     # 搜索**真的跑过**才认它连通（口径同本地：search_response_ms > 0）
@@ -456,6 +483,8 @@ def checks_row(row: Dict[str, Any], *, batch: str, checked_at: str = "",
         "engine": Engine.JVM,
         "fingerprint": fp or (fingerprint(raw) if raw else ""),
         "health": health,
+        "attempts": attempts,
+        "runtime_fingerprint": str(row.get("runtime_fingerprint") or ""),
         # 段级结论（S3-4）：`state` / `stage` / `timeout_kind` 原样落库——以前只把
         # `stage` 折成 `probe_depth`、把原因折成一句 `error` 文本，于是界面上同一条
         # 「超时」分不出是搜索段还是正文段、是我们的预算还是站点慢（动作不同）。

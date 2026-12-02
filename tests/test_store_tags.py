@@ -247,8 +247,8 @@ class StoreTagTests(unittest.TestCase):
     def test_query_by_user_tag(self) -> None:
         with Store(self.db) as st:
             st.upsert_sources([make_source("原创")])
-            self.assertEqual(len(st.query(user_tag="原创")), 1)
-            self.assertEqual(len(st.query(user_tag="精排")), 0)
+            self.assertEqual(len(st.query(user_tag=["原创"])), 1)
+            self.assertEqual(len(st.query(user_tag=["精排"])), 0)
 
     def test_known_user_tags_include_defaults(self) -> None:
         """默认标签（R18 / 正版）不依赖库内容就成立，是导入过滤的白名单底座。"""

@@ -79,9 +79,9 @@ class HealthFilterTests(unittest.TestCase):
         return st
 
     def test_none_filters_unchecked_sources(self):
-        """health="none" 筛的是「没有校验记录」——不是「health 字段等于字符串 none」。"""
+        """result=["none"] 筛的是「没有校验记录」——result 是派生域，不是伪造 health。"""
         with self._seed() as st:
-            rows = st.query(health="none")
+            rows = st.query(result=["none"])
         self.assertEqual([r["source_url"] for r in rows], ["https://never.com"])
 
     def test_get_source_uses_the_live_row_not_a_recycled_one(self):
@@ -100,19 +100,19 @@ class HealthFilterTests(unittest.TestCase):
     def test_none_via_count_query_matches(self):
         """列表与计数必须同口径，否则分页会显示「共 1 条」却列出 0 行。"""
         with self._seed() as st:
-            self.assertEqual(st.count_query(health="none"), 1)
-            self.assertEqual(st.count_query(health="ok"), 1)
-            self.assertEqual(st.count_query(health="dead"), 1)
+            self.assertEqual(st.count_query(result=["none"]), 1)
+            self.assertEqual(st.count_query(result=["ok"]), 1)
+            self.assertEqual(st.count_query(result=["dead"]), 1)
 
     def test_equality_filter_still_works(self):
         with self._seed() as st:
-            rows = st.query(health="ok")
+            rows = st.query(result=["ok"])
         self.assertEqual([r["source_url"] for r in rows], ["https://ok.com"])
 
     def test_empty_health_means_no_filter(self):
         """空串 = 不筛。这个语义不能因为加了 "none" 分支而改变。"""
         with self._seed() as st:
-            self.assertEqual(st.count_query(health=""), 3)
+            self.assertEqual(st.count_query(result=[]), 3)
 
 
 class StatsParityTests(unittest.TestCase):
@@ -147,7 +147,7 @@ class StatsParityTests(unittest.TestCase):
         self.assertEqual(s["sources"], 2)
         # 三个分布相加都应等于源总数——含回收站的话会多出来
         self.assertEqual(sum(s["types"].values()), s["sources"])
-        self.assertEqual(sum(s["health"].values()), s["sources"])
+        self.assertEqual(sum(s["result"].values()), s["sources"])
 
 
 class QueryUrlsTests(unittest.TestCase):
@@ -189,8 +189,8 @@ class QueryUrlsTests(unittest.TestCase):
 
     def test_urls_match_query_for_the_same_filter(self):
         with self._seed() as st:
-            for params in ({}, {"health": "ok"}, {"health": "dead"},
-                           {"health": "none"}, {"q": "dead"}):
+            for params in ({}, {"result": ["ok"]}, {"result": ["dead"]},
+                           {"result": ["none"]}, {"q": "dead"}):
                 self.assertEqual(
                     sorted(st.query_urls(**params)),
                     sorted(r["source_url"] for r in st.query(limit=100, **params)),

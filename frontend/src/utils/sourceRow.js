@@ -13,14 +13,13 @@
 //: 候选值与区间那份在后端（`core/settings_store`）——这里只负责显示成中文。
 const DEPTH_SHORT = { 1: "主页", 2: "搜索", 3: "目录", 4: "正文" };
 
-import { isQualityTag, isStatusTag, splitTags, tagOfType } from "./tags";
+import { isQualityTag, isStatusTag, requirementTags, splitTags, tagOfType } from "./tags";
 import { healthLabel } from "./health";
 
 //: 健康态 → el-tag 配色。按「动作的紧急度」分色：可用/已失效是结论的两极
 //: （success/danger），需登录/需翻墙/待验证都是「还没到删的地步」（warning/info）。
 const healthType = {
-  ok: "success", dead: "danger", auth: "warning", gfw: "info",
-  pending: "info",
+  ok: "success", dead: "danger", pending: "info", none: "info",
 };
 
 export const typeLabel = (v) => tagOfType(v) || ("类型" + v);
@@ -68,9 +67,9 @@ function qualityTagsOf(row) {
 export function healthCell(row) {
   const locked = lockedStatus(row);
   if (locked) return { locked: true, label: locked + " · 手动", type: "warning" };
-  if (row.health) {
-    return { locked: false, label: healthLabel(row.health),
-             type: healthType[row.health] || "info" };
+  if (row.result) {
+    return { locked: false, label: healthLabel(row.result),
+             type: healthType[row.result] || "info" };
   }
   return null;
 }
@@ -81,6 +80,21 @@ export function healthCell(row) {
  * `key` 带上来源前缀：同一个词既可能是系统标签也可能是用户标签，只用 label 当 key
  * 会撞（撞了之后 Vue 复用错节点，表现是删除一个标签、另一个跟着变）。
  */
+export function requirementCells(row) {
+  const labelOf = (value) => {
+    const hit = requirementTags.value.find((t) => t.value === value);
+    return hit ? hit.tag : "";
+  };
+  const out = [];
+  if (row.proxy_required === 1 || row.proxy_required === true) {
+    out.push({ key: "req:proxy", label: labelOf("proxy_required"), type: "warning" });
+  }
+  if (row.login_required === 1 || row.login_required === true) {
+    out.push({ key: "req:login", label: labelOf("login_required"), type: "warning" });
+  }
+  return out.filter((t) => t.label);
+}
+
 export function tagCellsOf(row) {
   const out = qualityTagsOf(row).map((t) => ({ key: "q:" + t, label: t, type: "info" }));
   if (row.system_tags_locked) out.push({ key: "locked", label: "手动", type: "warning" });

@@ -13,6 +13,7 @@ import { getTagsMeta } from "../api/sources";
 const sourceTypes = ref([]);    // [{ value: 0, tag: "📖小说" }, ...]
 const statusTags = ref([]);
 const qualityTags = ref([]);
+const requirementTags = ref([]);
 const userTagAliases = ref({});
 // 健康度显示名（[{value: "ok", label: "✅可用"}, ...]）。真源 core/models.HEALTH_NAMES，
 // 前端 health.js 从这里取——那份逐字副本已删
@@ -22,7 +23,7 @@ const healthNames = ref([]);
 // 就是安静地少报一批
 const healthNeedsAction = ref([]);
 
-export { sourceTypes, statusTags, qualityTags, healthNames, healthNeedsAction };
+export { sourceTypes, statusTags, qualityTags, requirementTags, healthNames, healthNeedsAction };
 
 let metaPromise = null;
 
@@ -31,6 +32,7 @@ async function fetchTagMeta() {
   sourceTypes.value = meta.source_types || [];
   statusTags.value = meta.status_tags || [];
   qualityTags.value = meta.quality_tags || [];
+  requirementTags.value = meta.requirement_tags || [];
   userTagAliases.value = meta.user_tag_aliases || {};
   healthNames.value = meta.health_names || [];
   healthNeedsAction.value = meta.health_needs_action || [];
@@ -104,8 +106,12 @@ export function isQualityTag(tag) {
   return _has(qualityTags.value, tag);
 }
 
+export function isRequirementTag(tag) {
+  return requirementTags.value.some((t) => t.tag === String(tag || "").trim());
+}
+
 function isSystemTag(tag) {
-  return isTypeTag(tag) || isStatusTag(tag) || isQualityTag(tag);
+  return isTypeTag(tag) || isStatusTag(tag) || isRequirementTag(tag) || isQualityTag(tag);
 }
 
 export function splitTags(value) {

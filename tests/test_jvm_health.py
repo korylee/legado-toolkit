@@ -103,7 +103,7 @@ class HealthTests(unittest.TestCase):
 
     def test_states_that_speak_for_themselves(self) -> None:
         self.assertEqual(self._h(state="ok"), Health.OK)
-        self.assertEqual(self._h(state="login_wall"), Health.AUTH)
+        self.assertEqual(self._h(state="login_wall"), Health.PENDING)
         for state in ("no_result", "timeout", "empty_js_shell", "invalid", "unstable"):
             self.assertEqual(self._h(state=state), Health.PENDING)
 
@@ -133,9 +133,9 @@ class HealthTests(unittest.TestCase):
 
     def test_transport_causes_follow_the_local_table(self) -> None:
         self.assertEqual(self._h(state="error", reason="SocketException: Connection reset"),
-                         Health.GFW)
+                         Health.PENDING)
         self.assertEqual(self._h(state="error", reason="SSLException: Unable to parse TLS packet header"),
-                         Health.GFW)
+                         Health.PENDING)
         # 证书不被信任**不再单独成档**（2026-09-20 撤）：落「待验证」，原因写进
         # error（App 引擎侧本来就产不出它——要么直接通过，要么报 TLS 阻断）
         cert_row = {"state": "error",
@@ -177,7 +177,7 @@ class HealthTests(unittest.TestCase):
         polluted = lambda h: (dns_check.POLLUTED, "Cloudflare 能解析到 1.2.3.4")
         unknown = lambda h: (dns_check.UNKNOWN, "公共 DNS 无法核实")
         self.assertEqual(H.health_for(row, host="a.com", probe=gone)[0], Health.DEAD)
-        self.assertEqual(H.health_for(row, host="a.com", probe=polluted)[0], Health.GFW)
+        self.assertEqual(H.health_for(row, host="a.com", probe=polluted)[0], Health.PENDING)
         self.assertEqual(H.health_for(row, host="a.com", probe=unknown)[0], Health.PENDING)
         # 没有域名可交叉验证 → 只能维持待复检
         self.assertEqual(H.health_for(row)[0], Health.PENDING)
@@ -280,7 +280,7 @@ class StoreChecksTests(unittest.TestCase):
                 batch="20260920_000000", store=st)
             self.assertEqual(n, 1)
             got = st.checks_map()["https://a.com"]
-        self.assertEqual(got["health"], Health.GFW)
+        self.assertEqual(got["health"], Health.PENDING)
         self.assertEqual(got["engine"], Engine.JVM)
         self.assertIn("连接被重置", got["error"])
         self.assertEqual(got["v"], H.CACHE_VERSION)

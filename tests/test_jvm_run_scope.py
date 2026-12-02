@@ -431,15 +431,15 @@ class FilterScopeTests(_Base):
                             for u in ("https://a.com", "https://b.com", "https://c.com")])
 
     def test_filter_selects_the_matching_sources(self) -> None:
-        self._mark_all("gfw")
-        self._call(filt={"health": "gfw"})
+        self._mark_all("pending")
+        self._call(filt={"result": ["pending"]})
         self.assertEqual(sorted(s["bookSourceUrl"] for s in self._batch()),
                          ["https://A.com/", "https://b.com", "https://c.com/"])
 
     def test_filter_exports_every_match(self) -> None:
         """筛选范围就是命中多少跑多少（不受分页、也没有别的上限）。"""
         self._mark_all("pending")
-        self._call(filt={"health": "pending"})
+        self._call(filt={"result": ["pending"]})
         self.assertEqual(len(self._batch()), 3)
 
     def test_filter_by_keyword(self) -> None:
@@ -447,7 +447,7 @@ class FilterScopeTests(_Base):
         self.assertEqual([s["bookSourceUrl"] for s in self._batch()], ["https://b.com"])
 
     def test_empty_filter_is_refused_with_a_reason(self) -> None:
-        r = self._call(filt={"health": "dead"})
+        r = self._call(filt={"result": ["dead"]})
         self.assertFalse(r["started"])
         self.assertIn("筛选", r["reason"])
         self.assertEqual(self.gradle_calls, 0, "筛选没命中就不该开跑")
@@ -539,7 +539,7 @@ class ResultShapeTests(_Base):
         _r, out = self._run_single()
         it = out["items"][0]
         self.assertEqual(it["url"], "https://a.com")      # 归一化后的键
-        for key in ("name", "health", "error",
+        for key in ("name", "result", "error",
                     "toc_complete", "content_ok", "search_hit", "checked_at"):
             self.assertIn(key, it, "回填缺字段: %s" % key)
         # 结论是 checks 口径来的（engine=jvm），并进了那张表
@@ -547,7 +547,7 @@ class ResultShapeTests(_Base):
             row = st.checks_map().get("https://a.com")
         self.assertIsNotNone(row, "结论没落进 checks")
         self.assertEqual(row.get("engine"), "jvm")
-        self.assertEqual(row.get("health"), it["health"])
+        self.assertEqual(row.get("health"), it["result"])
 
     def test_second_run_reports_no_change(self) -> None:
         """第二次跑同一条源：健康度没变 → 不进「变成 X」（快照读的是跑之前那份）。"""

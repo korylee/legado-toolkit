@@ -633,7 +633,8 @@ class EndpointTests(_RunCase):
 
     def _call(self, **kw):
         body = JvmDebugRequest(source=fake_source(), **kw)
-        return asyncio.run(jvm_debug_endpoint(body))
+        store = type("_S", (), {"checks_map": lambda _self: {}})()
+        return asyncio.run(jvm_debug_endpoint(body, store))
 
     def test_endpoint_submits_a_debug_job_with_the_params(self) -> None:
         r = self._call(target="toc", query="++https://a.test/t", timeout=90,
