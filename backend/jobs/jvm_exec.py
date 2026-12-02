@@ -295,10 +295,10 @@ def _export_sources_file(st, urls: Optional[List[str]] = None,
         d = view
         if want and _normalize_url(str(d.get("bookSourceUrl") or "")) not in want:
             continue
-        row = {k: d.get(k) for k in (
-            "bookSourceName", "bookSourceUrl", "searchUrl", "exploreUrl",
-            "ruleSearch", "ruleBookInfo", "ruleToc", "ruleContent",
-            "header", "bookSourceType", "enabled", "bookSourceGroup") if k in d}
+        # 导出完整源对象。白名单筛字段会把 jsLib / enabledCookieJar / charset 等
+        # 规则依赖的字段漏掉——表现为「调试正常、校验报错」（如 jsLib 里定义的
+        # bhost() 在 searchUrl 里被引用却未注入）。d 本就是 _source_view 的完整书源对象。
+        row = dict(d)
         latest = checks.get(_normalize_url(str(d.get("bookSourceUrl") or ""))) or {}
         row["proxy_required"] = latest.get("proxy_required")
         # 代理走源的 header（App 唯一认的注入点，十-3）。**逐源判**：配了代理不等于
