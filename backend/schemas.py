@@ -466,10 +466,10 @@ class OutlineRequest(BaseModel):
 
 
 class ImageProbeRequest(BaseModel):
-    """图片地址能力探测：前端把已抽好的图片地址交上来，后端统一走代理/header/合并。"""
+    """图片地址能力探测：前端交正文，后端用唯一解析入口抽地址再走代理/header/合并。"""
 
     source: Dict[str, Any] = Field(default_factory=dict)
-    urls: List[str] = Field(default_factory=list)
+    content: str = ""
     page_url: str = ""
     force: bool = False
     #: `/rules/apply-header` 要写进源的头（探测给出的 `required_header`）。

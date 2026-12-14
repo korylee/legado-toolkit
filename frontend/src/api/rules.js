@@ -110,12 +110,12 @@ export const agentPlan = (body) =>
   api.post("/rules/agent-plan", body);
 
 // 图片地址探测（按需/调试后）：后端统一走源代理、站点根 Referer 候选与 header 合并。
-// body: { source, urls, page_url }；返回 {verdict,note,required_header,merged_header,header_error,evidence}
+// body: { source, content, page_url }；返回 {verdict,note,required_header,merged_header,header_error,evidence}
 export const imageProbe = (body) =>
   api.post("/rules/image-probe", body);
 
 // 把探测给出的请求头落进源（唯一实现 `core.header_apply`：图片级优先，写不了才写源级）。
-// body: { source, urls, page_url, required_header }；返回 {status,scope,written,changed,source,reason}
+// body: { source, content, page_url, required_header }；返回 {status,scope,written,changed,source,reason}
 export const applyHeader = (body) =>
   api.post("/rules/apply-header", body);
 

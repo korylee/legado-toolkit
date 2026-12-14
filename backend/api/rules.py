@@ -56,9 +56,11 @@ def _require_source_url(source: Dict[str, Any]) -> str:
 @router.post("/image-probe")
 async def image_probe_endpoint(body: ImageProbeRequest):
     """图片地址探测（按需/调试后）：同一份 core.image_probe，带源代理与 header 合并。"""
+    from core.content_images import content_image_urls
     from core.image_probe import probe_source_images
 
-    probe = probe_source_images(body.source, body.urls, body.page_url, force=bool(body.force))
+    urls = content_image_urls(body.content)
+    probe = probe_source_images(body.source, urls, body.page_url, force=bool(body.force))
     fact = probe.fact
     return {"verdict": fact.verdict, "note": fact.note,
             "required_header": dict(fact.required_header),
@@ -73,11 +75,12 @@ async def apply_header_endpoint(body: ImageProbeRequest):
     复核判据是**这件事自己的目标**：落完之后这些图片地址必须真的能加载；加载不了就回滚，
     不让「加了个头」变成新的坏源。
     """
+    from core.content_images import content_image_urls
     from core.header_apply import apply_required_header
     from core.image_probe import probe_source_images
 
     source = body.source if isinstance(body.source, dict) else {}
-    urls = body.urls or []
+    urls = content_image_urls(body.content)
     required = dict(body.required_header or {})
     if not urls:
         raise HTTPException(400, "缺少图片地址：先调试正文，再补请求头")

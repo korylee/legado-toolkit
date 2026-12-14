@@ -491,15 +491,13 @@ def _mark_content_failed(rows: List[Dict[str, Any]], why: str) -> None:
 
 def _probe_images_for(source, base_url, stage, out, facts=None):
     """图片源正文：抽出实际 <img src> 交给 image_probe（只作事实，不在这里判坏）。"""
-    import re as _re
+    from core.content_images import content_image_urls
 
     if int((source or {}).get("bookSourceType") or 0) != 2:
         return None
     structured = (step_of(out, stage, {}) or {}).get("structured") or {}
     text = str(structured.get("content") or "")
-    urls = _re.findall(r'<img[^>]+src="([^"]+)"', text)
-    if not urls:
-        urls = _re.findall(r'https?://[^\s"\'<>]+', text)
+    urls = content_image_urls(text)
     if not urls:
         return None
     from core.image_probe import probe_source_images

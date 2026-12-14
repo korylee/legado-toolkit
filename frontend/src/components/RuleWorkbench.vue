@@ -200,13 +200,13 @@ async function commitPendingHeader() {
   const item = pendingHeader.value;
   if (!item) return;
   if (running.value) { ElMessage.warning("当前有调试在跑，结束后再补请求头"); return; }
-  const urls = imageUrls.value;
-  if (!urls.length) { ElMessage.warning("没有可用的图片地址：先调试正文"); return; }
+  const content = imageContent.value;
+  if (!content.trim()) { ElMessage.warning("没有可用的图片地址：先调试正文"); return; }
   pendingHeader.value = null;
   headerApplying.value = true;
   try {
     const res = await applyHeader({
-      source: props.form, urls,
+      source: props.form, content,
       page_url: String((evidenceStep.value && evidenceStep.value.url) || ""),
       required_header: { ...(item.extra || {}) },
     });
@@ -512,22 +512,18 @@ const imageProbeLoading = ref(false);
 const imageProbeError = ref("");
 let imageProbeSeq = 0;
 
-/** 从当前内容步的结构化正文抽图片地址（有 <img> 取 src，否则按行取 http 地址）。 */
-const imageUrls = computed(() => {
+/** 内容步的结构化正文。图片地址抽取统一在后端（core.content_images），前端不再自解析一份。 */
+const imageContent = computed(() => {
   const structured = (evidenceStep.value && evidenceStep.value.structured) || {};
-  const text = String(structured.content || "");
-  const uniq = (arr) => [...new Set(arr)];
-  const imgs = uniq([...text.matchAll(/<img[^>]+src="([^"]+)"/g)].map((m) => m[1]));
-  if (imgs.length) return imgs.slice(0, 6);
-  // JSON/普通文本里 URL 不一定在行首：全局再兜一层
-  return uniq([...text.matchAll(/https?:\/\/[^\s"'<>]+/g)].map((m) => m[0])).slice(0, 6);
+  return String(structured.content || "");
 });
-const canProbeImages = computed(() => props.activeRuleTab === "content" && imageUrls.value.length > 0);
+const canProbeImages = computed(
+  () => props.activeRuleTab === "content" && /<img|https?:\/\//i.test(imageContent.value));
 //: 同一任务同页同首图才算同一份；内容等长但换了图也要重探。
 const imageProbeKey = computed(() => {
   if (!canProbeImages.value) return "";
   return [evidenceJobId.value, String((evidenceStep.value && evidenceStep.value.url) || ""),
-          imageUrls.value[0] || ""].join("\n");
+          imageContent.value].join("\n");
 });
 const imageProbeNote = computed(() => {
   if (imageProbeError.value) return imageProbeError.value;
@@ -537,13 +533,13 @@ const imageProbeNote = computed(() => {
 });
 
 async function runImageProbe(force = false) {
-  if (!imageUrls.value.length || imageProbeLoading.value) return;
+  if (!canProbeImages.value || imageProbeLoading.value) return;
   const seq = ++imageProbeSeq;
   imageProbeLoading.value = true;
   imageProbeError.value = "";
   try {
     const res = await imageProbe({
-      source: props.form, urls: imageUrls.value,
+      source: props.form, content: imageContent.value,
       page_url: String((evidenceStep.value && evidenceStep.value.url) || ""),
       force: Boolean(force),
     });

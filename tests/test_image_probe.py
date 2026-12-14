@@ -19,6 +19,23 @@ class All403Fake:
         return 403, "text/html", 0
 
 
+SECOND = "https://two.mhpic.net/second.webp"
+
+
+class SecondImageFake:
+    """第一张图带 Referer 可加载；第二张按 second_ok 决定是否也能加载。"""
+
+    def __init__(self, second_ok):
+        self.second_ok = second_ok
+
+    def __call__(self, url, headers, timeout):
+        if "Referer" not in headers:
+            return 403, "text/html", 0
+        if not self.second_ok and url == SECOND:
+            return 403, "text/html", 0
+        return 200, "image/webp", 2048
+
+
 class ImageProbeTests(unittest.TestCase):
     def test_referer_needed_is_usable_with_header(self):
         fact = probe_images([URL], base_url="https://www.manhuatuan.com/chapter/1",
@@ -26,6 +43,19 @@ class ImageProbeTests(unittest.TestCase):
         self.assertEqual(fact.verdict, "usable")
         self.assertEqual(fact.required_header.get("Referer"),
                          "https://www.manhuatuan.com/chapter/1")
+
+    def test_selected_header_is_confirmed_on_a_second_image(self):
+        base_url = "https://www.manhuatuan.com/chapter/1"
+        both = probe_images([URL, SECOND], base_url=base_url,
+                            fetch=SecondImageFake(second_ok=True))
+        self.assertEqual(both.verdict, "usable")
+        self.assertIn(SECOND, [row["url"] for row in both.evidence])
+        # 只在第一张图可用 → 不判源级缺头
+        one = probe_images([URL, SECOND], base_url=base_url,
+                           fetch=SecondImageFake(second_ok=False))
+        self.assertEqual(one.verdict, "unverifiable")
+        self.assertEqual(one.required_header, {})
+        self.assertIn(SECOND, [row["url"] for row in one.evidence])
 
 
     def test_site_root_referer_preferred_and_options_stripped(self):
