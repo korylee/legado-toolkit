@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from core import candidates as candidates_mod
 from core.candidates import _first_class
@@ -437,7 +437,7 @@ def _no_rule_reason(preselect_reason: str, has_basis: bool) -> str:
     （沿用 preselect 的结论）。不再出现「连 App」——无锚点不是通道问题。
     """
     if not has_basis:
-        return "没有实测值可比：先随便填一条基础规则，重跑后有了实测值再一键填充"
+        return "还没有 App 实测值作基准（这一步的规则是空的）"
     return preselect_reason or "这一页上比不出来"
 
 

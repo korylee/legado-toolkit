@@ -23,9 +23,7 @@ import pathlib
 import shutil
 import tempfile
 import threading
-import time
 import unittest
-import uuid
 from unittest import mock
 
 from backend.api import jvm as jvm_api
@@ -33,7 +31,6 @@ from backend.jobs import jvm_exec
 from backend.jobs import runner as jobs_runner
 from backend.schemas import JvmRunRequest
 from core.jvm_health import CACHE_VERSION
-from core.loader import _normalize_url
 from core.store import Store
 
 
@@ -626,6 +623,20 @@ class ExportTests(_Base):
                               .read_text(encoding="utf-8"))
         self.assertEqual(sorted(r["bookSourceUrl"] for r in rows),
                          ["https://A.com/", "https://c.com/"])
+
+    def test_export_applies_proxy_per_source(self) -> None:
+        """配了代理不等于每个源都走：判成需翻墙的才把 proxy 写进 header。"""
+        def pick(source):
+            return ("http://127.0.0.1:7890"
+                    if source.get("bookSourceUrl") == "https://c.com/" else "")
+
+        with mock.patch("core.proxy_policy.proxy_for_source", side_effect=pick):
+            with Store(self.db) as st:
+                path = jvm_api._export_sources_file(st)
+        rows = {r["bookSourceUrl"]: json.loads(r.get("header") or "{}")
+                for r in json.loads(pathlib.Path(path).read_text(encoding="utf-8"))}
+        self.assertEqual(rows["https://c.com/"]["proxy"], "http://127.0.0.1:7890")
+        self.assertNotIn("proxy", rows["https://A.com/"])
 
 
 class RunDirRetentionTests(_Base):

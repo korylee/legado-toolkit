@@ -39,13 +39,11 @@ def run_dir_of(job_id: str) -> pathlib.Path:
 
 def _land_webview(source: Dict[str, Any], step: str, *,
                   keyword: str, toc_url: str, explore_url: str,
-                  cookie: str, proxy: str) -> Dict[str, Any]:
-    """落 webView + 复核产出该地址的那一步。**实现只有一份**在
-    ``debug_materials.verify_webview``（端点与 AI 链共用）；这里保留这个名字，
-    是因为 AI 链的事件包装与测试按它 mock/计数。"""
-    from backend.jobs import debug_materials
+                  cookie: str, proxy: str) -> Any:
+    """同步入口：AI 链在 threadpool 里调它；落点/复核就是 `verify_webview`。"""
+    from backend.jobs.engine_verify import verify_webview
 
-    return debug_materials.verify_webview(
+    return verify_webview(
         source, step, keyword=keyword, toc_url=toc_url, explore_url=explore_url,
         cookie=cookie, proxy=proxy)
 
@@ -60,9 +58,9 @@ async def _verify_and_land_webview(
     结果，而那种单步结果里往往没有目录步，复核就得多跑一整条链。
     通过 / 被拒 / 跳过三种结果各写一条事件——判据只在这一处，别处不要再判一遍。
     """
-    from backend.jobs import debug_materials
+    from backend.jobs.engine_verify import verify_inputs
 
-    verify_in = debug_materials.verify_inputs(source, debug_result, debug_job_payload,
+    verify_in = verify_inputs(source, debug_result, debug_job_payload,
                                               fallback_keyword=fallback_keyword)
     applied = await run_in_threadpool(
         _land_webview, source, step,
@@ -279,11 +277,11 @@ async def run_agent_loop_job(job_id: str, st: Any, payload: Dict[str, Any],
     source = job_source(debug_job)
     repaired_source: Optional[Dict[str, Any]] = None
     if step == "search":
-        from backend.jobs import debug_materials
+        from backend.jobs.engine_verify import repair_search_encoding, verify_inputs
 
-        verify_in = debug_materials.verify_inputs(
+        verify_in = verify_inputs(
             source, result, debug_job_payload, fallback_keyword=fallback_keyword)
-        repaired = debug_materials.repair_search_encoding(
+        repaired = repair_search_encoding(
             source, result, keyword=str(verify_in.get("keyword") or ""),
             timeout=int(payload.get("timeout") or 120),
             cookie=str(payload.get("cookie") or ""),

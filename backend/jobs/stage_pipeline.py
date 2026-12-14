@@ -139,7 +139,8 @@ async def read_material(source: Dict[str, Any], url: str, stage: str, timeout: i
     # 渲染升级的唯一判据在 `render_step` 里（`material_verdict == needs_render`）：这里不再
     # 先判一遍——同一条判据两处写，改一处就会分叉。搜索段的「url」是关键词不是地址，跳过。
     if stage != "search":
-        from backend.jobs.debug_materials import engine_proxy, render_step
+        from backend.jobs.debug_materials import render_step
+        from backend.jobs.engine_verify import engine_proxy
         from core.debug_keys import render_key
         from core.urls import RuleCarrier
 
@@ -244,14 +245,16 @@ async def _debug_once(source: Dict[str, Any], url: str, stage: str, timeout: int
 
     run_events.append_state(run_dir, 'stage', 'debugging', stage=stage, url=url)
     t0 = time.monotonic()
-    from backend.jobs.debug_materials import engine_proxy
-    from core.proxy_policy import proxy_reachable, transport_failure
-    from core.settings_store import resolve_proxy
+    from backend.jobs.engine_verify import engine_proxy
+    from core.proxy_policy import retry_proxy, transport_failure
 
+    # 这次**实际用的**代理只算一次：后面的「要不要切代理重试」必须看它，
+    # 不能重算（重算会读到可达性缓存，也可能与这次请求用的值不同）。
+    proxy_used = engine_proxy(source=source)
     out = await asyncio.to_thread(
         jvm_debug.run_jvm_debug, copy.deepcopy(source), url,
         timeout=timeout, keep_run_dir=False, job_id=("%s-%s" % (job_id, stage)),
-        proxy=engine_proxy(source=source))
+        proxy=proxy_used)
     # 直连那次失败**可能**只是传输层问题：新源还没有健康（群组没判过），按判据只能直连，
     # 但它其实需要代理。结果说网络不通时拿代理再试一次——不靠预知，靠结果自纠；
     # 代理不可用就如实返回，不伪造通过。
@@ -259,15 +262,19 @@ async def _debug_once(source: Dict[str, Any], url: str, stage: str, timeout: int
     # 只查 `out["error"]` 会漏掉「直连超时」这种最常见的形态（实测 2026-11-08 包子）。
     step = step_of(out, stage, {})
     engine_error = str(out.get("error") or "") or str(step.get("detail") or "")
-    if (transport_failure(engine_error) and not engine_proxy(source=source)):
-        alt = resolve_proxy()
-        if alt and proxy_reachable(alt):
-            run_events.append_state(run_dir, 'stage', 'debug_retry', stage=stage, reason=str(out.get("error"))[:120], proxy=alt)
-            out = await asyncio.to_thread(
-                jvm_debug.run_jvm_debug, copy.deepcopy(source), url,
-                timeout=timeout, keep_run_dir=False,
-                job_id=("%s-%s-p" % (job_id, stage)), proxy=alt)
-    run_events.append_state(run_dir, 'stage', 'debugged', stage=stage, cost_sec=round(time.monotonic() - t0, 1))
+    # 用户在设置里关掉代理就是全不走：重试也不能偷偷用（`retry_proxy` 一处判）。
+    alt = retry_proxy() if transport_failure(engine_error) and not proxy_used else ""
+    if alt:
+        run_events.append_state(run_dir, 'stage', 'debug_retry', stage=stage, reason=str(out.get("error"))[:120], proxy=alt)
+        out = await asyncio.to_thread(
+            jvm_debug.run_jvm_debug, copy.deepcopy(source), url,
+            timeout=timeout, keep_run_dir=False,
+            job_id=("%s-%s-p" % (job_id, stage)), proxy=alt)
+    from core import request_context
+    ident = request_context.request_identity_from_result(source, stage, out)
+    run_events.append_state(run_dir, 'stage', 'debugged', stage=stage,
+                            cost_sec=round(time.monotonic() - t0, 1),
+                            request=ident.payload())
     return out if isinstance(out, dict) else {}
 
 
@@ -466,7 +473,7 @@ def _content_probe_url(st: _Stage, has_webjs: bool) -> Tuple[str, str]:
     from core import request_context
 
     ctx = request_context.effective_request(
-        st.stage, st.source, material_kind=st.kind, rendered=st.rendered,
+        st.stage, st.source, rendered=st.rendered,
         url=st.url, base_url=st.base_url, has_webjs=has_webjs)
     return ctx.key, ctx.error
 
@@ -871,8 +878,12 @@ async def _fill_model(st: _Stage, *, on_event: Optional[Callable[..., None]] = N
     run_events.append_state(run_dir, 'ai_call', 'done', stage=stage, written=len(rows), budget=out.get("budget") or {})
     reason = str((out.get("budget") or {}).get("model_stop") or "")
     if not reason:
-        reason = "；".join(str(r.get("reason") or "") for r in (out.get("fields") or [])
-                          if r.get("reason"))
+        seen: List[str] = []
+        for row in (out.get("fields") or []):
+            why = str(row.get("reason") or "").strip()
+            if why and why not in seen:
+                seen.append(why)
+        reason = "；".join(seen)
     # webJs 是正文在页面运行时求值的唯一入口；Legado 只有 URL 规则带 webView 才执行它。
     # 这个事实由 StageFill 统一交给 job 处理，别在 agent_loop_job 再按字段判一次。
     needs_webview = stage == "content" and any(

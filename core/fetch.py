@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """由 services/add_source.py 拆分而来。"""
 
+import ast
 import collections
 import gzip
 import json
@@ -54,6 +55,24 @@ def _rate_key(source) -> Tuple[str, int]:
     return str(source.get("bookSourceUrl", "") or "").strip(), interval
 
 
+def header_text(raw: Any) -> str:
+    """``header`` 的规范文本：strip + 去 BOM（JSON / 换行 / JS 判定共用这一个入口）。
+
+    BOM 必须先去：否则首字符不是 ``{``，会被当成行式头解析出一堆垃圾真的发出去。
+    先 strip 再剥 BOM（BOM 前常带空格），源码里用转义写法——裸 BOM 零宽不可见，
+    编辑一次就可能变成 ``lstrip("\ufeff")`` 而静默失效。
+    """
+    if not isinstance(raw, str):
+        return ""
+    return raw.strip().lstrip("\ufeff").strip()
+
+
+def header_is_script(raw: Any) -> bool:
+    """``header`` 是不是 JS 脚本（``@js:`` / ``<js>``）：那种形态只能由 App 执行。"""
+    text = header_text(raw)
+    return "<js" in text or "@js:" in text
+
+
 def parse_source_header(raw: str) -> tuple:
     """解析 Legado 书源的 ``header`` 字段，返回 ``(请求头, 不可用原因)``。
 
@@ -76,17 +95,10 @@ def parse_source_header(raw: str) -> tuple:
     if not isinstance(raw, str):
         return {}, "header 不是字符串，已忽略"
 
-    # BOM 必须先去：否则 `{"a":"b"}` 的 startswith("{") 为 False，会落到换行
-    # 分隔分支被解析成 key='{"a"' / value='"b"}' —— 一个垃圾头真的发给服务器，
-    # 比丢掉更糟（会被表现成「源坏了」）。
-    # 注意先 strip 再剥 BOM：书源 JSON 里 BOM 前常带空格（如 ``  \ufeff{"a":"b"}``），
-    # 此时 BOM 不在首位，lstrip("\ufeff") 会剥不掉，故障静默重现（why 仍为 ""）。
-    # BOM 在源码里写成 "\ufeff" 转义而非裸字符：零宽不可见，编辑器清理或复制粘贴
-    # 一次就可能变成 lstrip("") 而静默失效。
-    text = raw.strip().lstrip("\ufeff").strip()
+    text = header_text(raw)
     if not text:
         return {}, ""
-    if "<js" in text or "@js:" in text:
+    if header_is_script(raw):
         return {}, "header 含 JS 规则，需要 Legado 引擎，离线无法应用"
 
     # JSON 写法：看起来像 JSON（无论是否对象）就交给 json.loads 判，
@@ -102,7 +114,11 @@ def parse_source_header(raw: str) -> tuple:
         try:
             obj = json.loads(text)
         except Exception:
-            return {}, "header 的 JSON 解析失败"
+            # 与 App 的宽松 Gson 对齐：单引号键/值（库里 113 条 header 是这种写法）也要读。
+            try:
+                obj = ast.literal_eval(text)
+            except Exception:
+                return {}, "header 的 JSON 解析失败"
         if isinstance(obj, dict):
             return {str(k): str(v) for k, v in obj.items() if v is not None}, ""
         return {}, "header 的 JSON 不是对象"

@@ -369,6 +369,9 @@ def fix_kinds() -> tuple:
     # rerun 不来自路由（它是「结果已过期」的执行动作），执行侧补上
     if "rerun" not in out:
         out.append("rerun")
+    # autofix 也不来自路由：它是缺口码直接触发的确定性修复（`agent_plan._fix_for`）
+    if "autofix" not in out:
+        out.append("autofix")
     return tuple(out)
 
 

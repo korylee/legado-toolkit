@@ -58,7 +58,9 @@ class AutofillDetailTests(unittest.TestCase):
         self.assertTrue(rows["name"].get("no_anchor"),
                         "没有实测值可比要标出来，界面据此说「还没有实测值」")
         self.assertNotIn("rule", rows["name"], "没有锚点不许出规则文本")
-        self.assertIn("实测值", rows["name"].get("reason") or "")
+        self.assertIn("还没有 App 实测值", rows["name"].get("reason") or "")
+        self.assertNotIn("对不上", rows["name"].get("reason") or "",
+                         "没有锚点是「还没跑过」，不是「候选对不上」")
 
     def test_unpicked_candidates_produce_no_rule(self):
         """preselect 拒绝拍板（并列 / 低分 / 只有 weak）：只有原因，没有规则文本。

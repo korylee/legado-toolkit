@@ -15,7 +15,7 @@ import unittest
 from backend.api.rules import agent_plan
 from backend.schemas import AgentPlanRequest
 from core.agent_context import build_agent_context
-from core.agent_plan import (FIX_KINDS, FIX_TARGETS, GAP_CODES, PROBE_KINDS,
+from core.agent_plan import (FIX_KINDS, GAP_CODES, PROBE_KINDS,
                              build_plan)
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -59,11 +59,11 @@ def plan_for(snapshot, **changes):
     return build_plan(build_agent_context(data))
 
 
-class RenderMissingTests(unittest.TestCase):
-    """正文页没走渲染：先说「声明 webView」，别说「改选择器」。
+class RequestConditionTests(unittest.TestCase):
+    """请求条件坏了（没渲染 / 解码失败 / 拦截页）：先说「换请求条件」，别说「改选择器」。
 
     2026-10-21 实测：同一条正文规则、只差 URL 上的 `{"webView":true}`——不带选项时层 L2、
-    静态页 48KB、正文取不到；带上之后渲染成 218KB 的 DOM、正文取得到。所以「没渲染」这一档
+    静态页 48KB、正文取不到；带上之后渲染成 218KB 的 DOM、正文取得到。所以这一档
     必须排在 `no_hit` / `fail_content` 之前，否则用户照着「改选择器」改一百遍也没用。
     """
 
@@ -78,26 +78,48 @@ class RenderMissingTests(unittest.TestCase):
         base["page"].update(page)
         return base
 
-    def test_unrendered_content_page_asks_for_the_webview_declaration(self):
+    def test_unrendered_content_page_asks_for_the_request_condition(self):
         plan = plan_for(self._snapshot(rendered=False))
-        self.assertEqual(plan["gap"]["code"], "render_missing")
-        self.assertEqual(plan["fix"]["kind"], "edit_rule")
-        self.assertEqual(plan["fix"]["target"], "layer")
+        self.assertEqual(plan["gap"]["code"], "request_condition")
+        self.assertEqual(plan["fix"], {"kind": "autofix"})
+
+    def test_decode_failure_takes_the_primary_action_over_selector_gaps(self):
+        """输入条件坏了：先修请求条件，别让「没选中节点」抢走主动作。"""
+        snap = self._snapshot()
+        snap["step"] = {**snap["step"],
+                        "detail": "ScriptException: Error: Malformed UTF-8 data"}
+        plan = plan_for(snap)
+        self.assertEqual(plan["gap"]["code"], "request_condition")
+        self.assertEqual(plan["fix"], {"kind": "autofix"})
+        self.assertIn("no_hit", [g["code"] for g in plan["deferred_gaps"]])
+        # 引擎常把脚本异常放在 values 而不是 detail：同一条判据也要看得到
+        snap["step"] = {**self._snapshot()["step"],
+                        "values": ["ScriptException: Error: Malformed UTF-8 data"]}
+        self.assertEqual(plan_for(snap)["gap"]["code"], "request_condition")
+
+    def test_blocked_page_asks_for_the_request_condition(self):
+        """空层 + unsure = 拦截页：这一步要换请求头，不是改选择器。"""
+        snap = self._snapshot()
+        snap["layer"] = ""
+        snap["page"]["unsure"] = "站点验证页"
+        plan = plan_for(snap)
+        self.assertEqual(plan["gap"]["code"], "request_condition")
+        self.assertEqual(plan["fix"], {"kind": "autofix"})
 
     def test_rendered_page_falls_through_to_the_selector_gap(self):
         """渲染过之后就不再是「缺渲染」：动作回到改规则那一族。"""
         plan = plan_for(self._snapshot(rendered=True))
-        self.assertNotEqual(plan["gap"]["code"], "render_missing")
+        self.assertNotEqual(plan["gap"]["code"], "request_condition")
 
     def test_a_failed_render_keeps_its_own_reason(self):
         """渲染试过但失败（浏览器不可用等）：不冒充「没走渲染」——原因另有出处。"""
         plan = plan_for(self._snapshot(rendered=False, render_reason="browser_unavailable"))
-        self.assertNotEqual(plan["gap"]["code"], "render_missing")
+        self.assertNotEqual(plan["gap"]["code"], "request_condition")
 
     def test_reading_nothing_is_not_a_render_fact(self):
         """读不到渲染事实（老结果 / 设备通道）时不给这一档：不知道 ≠ 没渲染。"""
         plan = plan_for(self._snapshot())
-        self.assertNotEqual(plan["gap"]["code"], "render_missing")
+        self.assertNotEqual(plan["gap"]["code"], "request_condition")
 
 
 class DecisionGapTests(unittest.TestCase):

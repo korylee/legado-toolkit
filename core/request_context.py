@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""保存后请求条件的唯一来源（RequestContext）。
+"""保存后请求条件的唯一来源（RequestIdentity）。
 
 调试、验收、补全、落地只能从这里取 URL/选项/请求头，避免「验收条件 != 保存条件」
 （实测漫画团：json_body 材料下验过的 JSON 解析规则，保存到带 webView 的源上会
@@ -33,14 +33,37 @@ class SourceProbe:
 
 
 @dataclass(frozen=True)
-class RequestContext:
+class RequestIdentity:
+    """保存后这条请求的完整身份：URL 选项（method/body/headers/charset/webView…）+ 派生字段。"""
+
     stage: str
     url: str
     key: str
     options: Dict[str, Any] = field(default_factory=dict)
     headers: Dict[str, str] = field(default_factory=dict)
-    matches_saved: bool = True
     error: str = ""
+
+    @property
+    def method(self) -> str:
+        return str(self.options.get("method") or "GET").upper()
+
+    @property
+    def body(self) -> str:
+        return str(self.options.get("body") or "")
+
+    @property
+    def charset(self) -> str:
+        return str(self.options.get("charset") or "")
+
+    @property
+    def web_view(self) -> bool:
+        return bool(self.options.get("webView"))
+
+    def payload(self) -> Dict[str, Any]:
+        return {"stage": self.stage, "url": self.url, "key": self.key,
+                "method": self.method, "body": self.body, "charset": self.charset,
+                "web_view": self.web_view, "options": dict(self.options),
+                "headers": dict(self.headers), "error": self.error}
 
 
 def step_url_rule(source: Dict[str, Any], stage: str) -> str:
@@ -91,6 +114,27 @@ def request_headers(source: Dict[str, Any], url: str = "") -> Dict[str, str]:
     return headers
 
 
+def request_identity_from_result(source: Dict[str, Any], stage: str, result: Any,
+                                 *, key: str = "") -> "RequestIdentity":
+    """从调试结果对应那一步的**实际请求地址**生成身份（唯一算法）。
+
+    两个入口（调试任务、生成链）都从这里取：输入侧只有 key/关键词，没有地址；
+    先跑后取，``url`` 才是引擎真正请求的那一页——不是规则模板，也不是关键词。
+    结果里没有这一步/没有地址时 ``url`` 留空，不拿模板冒充地址（AGENTS #12）。
+    选项常写在产出地址的规则上（如 searchUrl 的 method/body），所以仍以规则文本解析；
+    规则为空时才退回实际地址。
+    """
+    from core.debug_result import step_of
+    from core.urls import RuleCarrier
+
+    row = step_of(result, stage, {}) or {}
+    url = str(row.get("url") or "")
+    source_rule = str(step_url_rule(source, stage) or url or "")
+    options = dict(RuleCarrier.parse(source_rule, strict=False).options or {})
+    return RequestIdentity(stage=stage, url=url, key=key, options=options,
+                           headers=request_headers(source, source_rule))
+
+
 def json_candidate_allowed(material_kind: str, source: Dict[str, Any], stage: str,
                            *, rendered: bool = False) -> bool:
     """json_body 材料能用 JSON 解析候选，前提是保存后这步不会渲染成 HTML。"""
@@ -98,10 +142,10 @@ def json_candidate_allowed(material_kind: str, source: Dict[str, Any], stage: st
             and not rule_has_webview(source, stage))
 
 
-def effective_request(stage: str, source: Dict[str, Any], *, material_kind: str = "",
+def effective_request(stage: str, source: Dict[str, Any], *,
                       rendered: bool = False, url: str = "", base_url: str = "",
                       has_webjs: bool = False, keyword: str = "",
-                      explore_url: str = "") -> RequestContext:
+                      explore_url: str = "") -> RequestIdentity:
     from core.debug_keys import build_key, render_key
     from core.urls import ensure_option
 
@@ -113,15 +157,14 @@ def effective_request(stage: str, source: Dict[str, Any], *, material_kind: str 
             probe = render_key(stage, str(base_url or ""))
         except ValueError:
             probe = str(url or "")
-    matches = not (str(material_kind or "") == "json_body" and force)
     try:
         probe = build_key(stage, probe, explore_url=explore_url, keyword=keyword)
     except ValueError as exc:
         # 拼 key 的输入不足（没有关键词 / 发现页没配）：**返回原因，不抛**——
         # 调用方（verify_webview）据此如实报「复核跑不了」，而不是让异常穿到任务层。
-        return RequestContext(stage=stage, url=str(url or ""), key="",
+        return RequestIdentity(stage=stage, url=str(url or ""), key="",
                               options={}, headers=request_headers(source, str(url or "")),
-                              matches_saved=matches, error=str(exc))
+                              error=str(exc))
     if force:
         after, _s, why = ensure_option(probe, WEBVIEW, True)
         if why:
@@ -135,7 +178,7 @@ def effective_request(stage: str, source: Dict[str, Any], *, material_kind: str 
     options: Dict[str, Any] = dict(url_options or {})
     if force:
         options[WEBVIEW] = True
-    return RequestContext(stage=stage, url=str(url or ""), key=probe,
+    return RequestIdentity(stage=stage, url=str(url or ""), key=probe,
                           options=options,
                           headers=request_headers(source, str(url or "")),
-                          matches_saved=matches, error=error)
+                          error=error)

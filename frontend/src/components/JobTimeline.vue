@@ -90,6 +90,8 @@ const groupedLines = computed(() => groupTimelineLines(lines.value));
 const failureTotal = computed(() => failures.value.total || 0);
 const notShown = computed(() =>
   Math.max(failureTotal.value - (failures.value.items || []).length, 0));
+//: 旧任务/运行目录已清：没有过程账本，只有终态。不能拿「还没有执行记录」冒充它。
+const noLedger = computed(() => state.value.done && state.value.ledger === false);
 
 /**
  * 默认收起的判据：终态**且线里没有错误行**才收——有失败时这条线就是原因本身，弹窗里
@@ -155,7 +157,9 @@ function toggleCollapsed() {
         </div>
       </div>
 
-      <div v-if="!lines.length && !failures.items.length" class="muted job-timeline-note">还没有执行记录</div>
+      <div v-if="!lines.length && !failures.items.length" class="muted job-timeline-note">
+        {{ noLedger ? "这次运行没有过程账本（只保留终态）" : "还没有执行记录" }}
+      </div>
     </div>
   </div>
 </template>

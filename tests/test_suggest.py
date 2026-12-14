@@ -198,7 +198,7 @@ class PreselectTests(unittest.TestCase):
         out = self._pick(html="<html><body><p>无关</p></body></html>",
                          cands=[{"rule": "class.list .item", "samples": []}], kind="list")
         self.assertIs(out["need_ai"], True)
-        self.assertIn("没法按样本比", out["reason"])
+        self.assertIn("这一页上找不到", out["reason"])
 
     def test_different_value_sets_tie_means_ask_the_model(self):
         """都能对上、但报的不是同一批样本 = 真歧义，不替用户猜。"""

@@ -15,12 +15,12 @@
 """
 from __future__ import annotations
 
-import time
 from typing import Any, Dict, List, Tuple
 
 #: 实体状态机（状态域在这里定义；`to` 必须落在对应实体的状态里）。
 ENTITY_STATES: Dict[str, frozenset] = {
     "job": frozenset({"running", "resumed", "done", "failed", "cancelled", "skipped"}),
+    "repair": frozenset({"diagnosed", "candidate", "needs_evidence", "done", "failed"}),
     "stage": frozenset({"running", "done", "failed", "skipped", "debugging",
                         "debugged", "debug_retry", "confirmed", "fallback_failed"}),
     "material": frozenset({"blocked", "rendered", "unsettled", "skipped",

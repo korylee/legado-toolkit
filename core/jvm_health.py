@@ -94,7 +94,9 @@ from core.tags import RULE_INCOMPLETE_TAG
 # 20：搜索失败判定改为**只使用产生这次空结果的响应**，登录墙只接受本次响应里的
 # 正面证据；原来「另发一次搜索页请求 + 出现请登录」判 auth 的源会改成
 # unstable/no_result。判定口径变了，旧 auth 结论不可继续复用。
-CACHE_VERSION = 20
+# 21：代理路由按**实际注入的 header** 判（脚本 header 不算走代理），旧的 proxy_required
+# 可能来自错误路由；轴变了，旧结论不可复用。
+CACHE_VERSION = 21
 
 
 def access_facts(attempts: Any) -> Dict[str, Any]:

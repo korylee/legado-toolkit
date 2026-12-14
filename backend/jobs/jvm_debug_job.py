@@ -107,7 +107,14 @@ async def run_jvm_debug_job(job_id: str, st: Any, payload: Dict[str, Any]) -> Di
     # 拿到 lane 之后的第一件事：相位从 queued（等引擎）推进到 starting（已交给引擎线程）——
     # 运行条据此换一次词，与旧 `_ACTIVE_RUNS` 登记的两个相位同义
     runner.update_phase(job_id, "starting")
-    run_events.append_state(run_dir, 'debug', 'running', key=str(payload.get("key") or ""), source_url=str((payload.get("source") or {}).get("bookSourceUrl") or ""))
+    from core import request_context
+    _src = payload.get("source") or {}
+    if not isinstance(_src, dict):
+        _src = {}
+    _stage = str(payload.get("target") or "search")
+    _key = str(payload.get("key") or "")
+    run_events.append_state(run_dir, 'debug', 'running', key=_key,
+                            source_url=str(_src.get("bookSourceUrl") or ""))
     tail = _EventTail(run_dir / "debug.ndjson", run_dir)
     tail.start()
     started = time.monotonic()
@@ -150,6 +157,9 @@ async def run_jvm_debug_job(job_id: str, st: Any, payload: Dict[str, Any]) -> Di
                             code=code,
                             cost_sec=cost,
                             reason=error[:300])
+    if isinstance(result, dict):
+        result["request"] = request_context.request_identity_from_result(
+            _src, _stage, result, key=_key).payload()
     return result
 
 

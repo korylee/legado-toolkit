@@ -15,7 +15,7 @@ import unittest
 from unittest import mock
 
 from backend.jobs import agent_loop_job
-from backend.jobs.debug_materials import WebViewOutcome
+from backend.jobs.engine_verify import WebViewOutcome
 from tests.support import (
     fake_rule_try,
     fake_suggest,

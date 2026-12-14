@@ -36,7 +36,7 @@
   的结果），再用一个**分页正文且要渲染**的活源验一遍。别在没有观察位的情况下先落——
   那正是「复核空转」那一类错。
 验收：分页 JS 源上，正文段落点复核通过（产出的下一页地址里解析出 webView）。
-指针：core/autofill.py `STEP_URL_RULE`；backend/jobs/debug_materials.py `_VERIFY_TARGET`；appservice/test/io/legado/app/service/StructuredResult.kt
+指针：core/autofill.py `STEP_URL_RULE`；backend/jobs/engine_verify.py `_VERIFY_TARGET`；appservice/test/io/legado/app/service/StructuredResult.kt
 
 
 ### 条目：jvm-range-disabled-source · 校验时把「已停用」与「不存在」分开说

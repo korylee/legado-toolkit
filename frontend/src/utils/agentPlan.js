@@ -19,7 +19,7 @@ const GAP_TEXT = {
   no_url: "引擎没请求{step}的页面，也没有可用的上游链接：先检查上一步",
   page_fetch_missing: "页面没取回来：调试{step}再试",
   webview_unsupported: "这一段用到了本机没覆盖的页面能力：连 App 调试取证",
-  render_missing: "这一页要渲染才取得到{step}：让 AI 补全补上取数方式，再调试{step}",
+  request_condition: "{step}的请求条件对不上：自动修复会换一种请求方式，引擎通过才写回",
   no_wanted_nodes: "这一页没有这类节点：改选择器没用，先看{step}该不该换取数方式",
   runtime_missing: "内容在页面运行时里：先取运行时材料（本机渲染或连 App 调试）",
   no_hit: "规则在这份页面上一条都没选中：改选择器，或让 AI 提议一条",
@@ -31,11 +31,9 @@ const GAP_TEXT = {
 //: 拿不到步骤名时（非步骤上下文 / 单测）的兜底对象词
 const STEP_FALLBACK = "该步";
 
-//: 渲染声明（URL 规则末尾的请求选项）**不写进给用户看的那句话**：落源这件事由程序做
-//: （`backend/jobs/agent_loop_job.py` 落 webView + 用改后的源复核，只有复核通过才交回
-//: 前端草稿），让用户照抄一段语法本来就是最后手段。这条与「渲染升级」同一件事
-//: （`backend/jobs/debug_materials.upgraded_material` 判为需要渲染就带 webView 重取一次）——
-//: **但那条今天只挂在 AI 补全链上**：所以句子指向 AI 补全，而不是「跑一次调试就能好」。
+//: 渲染声明（URL 规则末尾的请求选项）**不写进给用户看的那句话**：落源由程序做
+//: （自动修复调引擎复核，通过后才把补丁交回草稿），让人照抄一段语法是最后手段。
+//: 句子只说「自动修复会换一种请求方式」，不暴露 charset/webView 这类选项名。
 
 /**
  * 按缺口码取一句话（没有缺口 → null）。
@@ -75,6 +73,8 @@ export function planSnapshot({ source = null, step = null, page = null,
   if (p) {
     if (typeof p.rendered === "boolean") pageFacts.rendered = p.rendered;
     if (p.render_reason) pageFacts.render_reason = String(p.render_reason);
+    // 空层 + unsure = 拦截页：判据要用「为什么不是站点本身」，否则拦页面只能等引擎
+    if (layerVerdict && layerVerdict.unsure) pageFacts.unsure = String(layerVerdict.unsure);
     if (layerVerdict && typeof layerVerdict.has_wanted === "boolean") {
       pageFacts.has_wanted = layerVerdict.has_wanted;
     }
@@ -92,6 +92,11 @@ export function planSnapshot({ source = null, step = null, page = null,
     page: pageFacts,
     channel: String(channel || ""),
   };
+  // 引擎的脚本异常常落在这一步的 values 里（不在 detail）：只转交有界的前几条，
+  // 判据仍在后端——少了它，真正的解码失败会被判成「改选择器」。
+  if (Array.isArray(s.values) && s.values.length) {
+    body.step.values = s.values.slice(0, 20).map((v) => String(v ?? "").slice(0, 400));
+  }
   if (webviewUnsupported) body.webview_unsupported = true;
   return body;
 }

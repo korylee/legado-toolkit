@@ -119,6 +119,7 @@ class JobTimelineTests(unittest.TestCase):
         })
         got = job_timeline.run_frame(st, "j1", 0, 0)
         self.assertTrue(got["done"])
+        self.assertTrue(got["ledger"])
         self.assertEqual([(e["entity"], e["to"]) for e in got["events"]],
                          [("job", "running"), ("job", "done")])
 
@@ -129,6 +130,9 @@ class JobTimelineTests(unittest.TestCase):
             self._store_with_job("j2", kind="add", status="done", with_run_dir=False),
             "j2", 0, 0)
         self.assertTrue(done["done"])
+        # 没有账本只给终态：不从 result_json 重建过程（旧任务的键语义也变过）
+        self.assertFalse(done["ledger"])
+        self.assertEqual(done["failures"]["items"], [])
 
     def test_missing_run_dir_is_tolerated(self) -> None:
         st = self._store_with_job()

@@ -14,9 +14,15 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
-from backend.jobs import debug_materials as DM
+from backend.jobs.engine_verify import (WebViewOutcome, failed_step_key,
+                                        repair_search_encoding, verify_inputs,
+                                        verify_option, verify_webview,
+                                        webview_verify_key)
+from backend.jobs import repair_job
 from core.autofill import STEP_URL_RULE, patch_url_rule, webview_rule_path
+from core.request_conditions import apply_request_options
 
 
 def _src(**toc) -> dict:
@@ -79,13 +85,13 @@ class LandingTests(unittest.TestCase):
             source["searchUrl"] = text if literal else source["searchUrl"]
             if not literal:
                 source["ruleToc"]["chapterUrl"] = text
-            out = DM.apply_webview(source, step)
+            out = apply_request_options(source, step, {"webView": True})
             self.assertIsNone(out["source"])
 
     def test_already_configured_reports_already_without_changes(self):
         source = _src()
         source["searchUrl"] = 'https://x.com/s?q={{key}},{"webView":true}'
-        out = DM.verify_webview(source, "search")
+        out = verify_webview(source, "search")
         self.assertEqual(out.status, "already")
         self.assertFalse(out.changed)
         self.assertEqual(out.before, "")
@@ -93,7 +99,7 @@ class LandingTests(unittest.TestCase):
 
     def test_multi_line_template_is_patched_line_by_line(self):
         """真实库里 2165 条 exploreUrl 有 1792 条是多行——逐行落，空行不动。"""
-        out = DM.apply_webview({"exploreUrl": "https://a.com/1\n\nhttps://a.com/2"}, "explore")
+        out = apply_request_options({"exploreUrl": "https://a.com/1\n\nhttps://a.com/2"}, "explore", {"webView": True})
         self.assertEqual(out["source"]["exploreUrl"],
                          'https://a.com/1,{"webView":true}\n\nhttps://a.com/2,{"webView":true}')
 
@@ -111,7 +117,7 @@ class VerifyTests(unittest.TestCase):
                                "structured": {"chapters": [
                                    {"chapter_url": 'https://x.com/1.html,{"webView":true}'}]}}]}
 
-        out = DM.verify_webview(_src(), "content", toc_url="https://x.com/toc", runner=fake)
+        out = verify_webview(_src(), "content", toc_url="https://x.com/toc", runner=fake)
         self.assertEqual(out.status, "applied")
         self.assertTrue(out.changed)
         self.assertTrue(out.produced)
@@ -135,7 +141,7 @@ class VerifyTests(unittest.TestCase):
                                    "structured": {"chapters": [{"chapter_url": c}
                                                                for c in chapters]}}]}
 
-            out = DM.verify_webview(_src(), "content", toc_url="https://x.com/toc", runner=fake)
+            out = verify_webview(_src(), "content", toc_url="https://x.com/toc", runner=fake)
             self.assertEqual(out.status, want_status, chapters)
             self.assertIsNone(out.source)
             self.assertIn(why_want, out.reason)
@@ -153,11 +159,11 @@ class VerifyTests(unittest.TestCase):
                                "structured": {"chapters": [
                                    {"chapter_url": 'https://x.com/1.html,{"webView":true}'}]}}]}
 
-        out = DM.verify_webview(_src(), "content", toc_url="https://x.com/toc", runner=flaky)
+        out = verify_webview(_src(), "content", toc_url="https://x.com/toc", runner=flaky)
         self.assertEqual(out.status, "applied", out.reason)
         self.assertEqual(len(calls), 2, "验不成要再来一次，不是直接判否决")
 
-        out2 = DM.verify_webview(
+        out2 = verify_webview(
             _src(), "content", toc_url="https://x.com/toc",
             runner=lambda _s, **_k: {"steps": [{"name": "toc", "verdict": "fail",
                                                 "detail": "timeout"}]})
@@ -169,7 +175,7 @@ class VerifyTests(unittest.TestCase):
         """引擎不产出下一页地址 → 复核无从下手 → **先不落**（没闸的改动不进源）。"""
         source = _src()
         source["ruleContent"] = {"nextContentUrl": "class.next@href"}
-        out = DM.verify_webview(source, "nextContent", keyword="我")
+        out = verify_webview(source, "nextContent", keyword="我")
         self.assertEqual(out.status, "rejected")
         self.assertIsNone(out.source)
         self.assertIn("不产出这一步的地址", out.reason)
@@ -178,8 +184,8 @@ class VerifyTests(unittest.TestCase):
 class CharsetRepairTests(unittest.TestCase):
     """搜索页编码壳：只给 searchUrl 加 charset，不在测试里绑定任何站点。"""
 
-    def test_apply_charset_adds_the_option(self):
-        out = DM.apply_charset({"searchUrl": "https://example.com/s?q={{key}}"}, "search")
+    def test_charset_option_is_added(self):
+        out = apply_request_options({"searchUrl": "https://example.com/s?q={{key}}"}, "search", {"charset": "UTF-8"})
         self.assertEqual(out["source"]["searchUrl"],
                          'https://example.com/s?q={{key}},{"charset":"UTF-8"}')
 
@@ -198,7 +204,7 @@ class CharsetRepairTests(unittest.TestCase):
                                "structured": {"items": [{"name": "x",
                                                          "book_url": "https://example.com/b/1"}]}}]}
 
-        out = DM.repair_search_encoding(
+        out = repair_search_encoding(
             {"bookSourceUrl": "https://example.com", "searchUrl": "https://example.com/s?q={{key}}"},
             result, keyword="中文", runner=fake)
         self.assertEqual(out.status, "applied")
@@ -209,10 +215,10 @@ class VerifyKeyTests(unittest.TestCase):
     """复核 key 构造：搜索/发现步用关键词/发现页 URL；页面步（toc）用地址 + 保存后选项。"""
 
     def test_search_steps_use_keyword_or_explore_url(self):
-        step, key, why = DM.webview_verify_key(
+        step, key, why = webview_verify_key(
             "bookUrl", _src(), keyword="KW", toc_url="https://x.com/toc")
         self.assertEqual((step, key, why), ("search", "KW", ""))
-        step, key, why = DM.webview_verify_key(
+        step, key, why = webview_verify_key(
             "explore", {"exploreUrl": "https://x.com/top"}, keyword="KW")
         # 发现步的 key 带 EXPLORE_PREFIX（发现::），不是裸地址
         self.assertEqual((step, key, why), ("explore", "发现::https://x.com/top", ""))
@@ -220,7 +226,7 @@ class VerifyKeyTests(unittest.TestCase):
     def test_page_step_uses_url_and_saved_options(self):
         src = _src()
         src["ruleBookInfo"]["tocUrl"] = 'class.t@href##$##,{"webView":true}'
-        step, key, why = DM.webview_verify_key(
+        step, key, why = webview_verify_key(
             "toc", src, keyword="KW", toc_url="https://x.com/toc")
         self.assertEqual(step, "toc")
         self.assertIn("x.com/toc", key)
@@ -228,11 +234,91 @@ class VerifyKeyTests(unittest.TestCase):
         self.assertEqual(why, "")
 
     def test_missing_inputs_return_reason_not_exception(self):
-        _step, key, why = DM.webview_verify_key("toc", _src(), keyword="", toc_url="")
+        _step, key, why = webview_verify_key("toc", _src(), keyword="", toc_url="")
         self.assertTrue(why)
         self.assertEqual(key, "")
-        _step2, _key2, why2 = DM.webview_verify_key("search", _src(), keyword="")
+        _step2, _key2, why2 = webview_verify_key("search", _src(), keyword="")
         self.assertTrue(why2)
+
+
+class SourceScopeTests(unittest.TestCase):
+    """源级请求头：补丁路径是 `header`，复核跑**失败的那一步本身**。"""
+
+    def test_source_scope_patches_the_header_and_verifies_the_failed_step(self):
+        out = apply_request_options({"header": '{"A":"1"}'}, "content",
+                                    {"Referer": "https://x.com/"}, scope="source")
+        self.assertEqual(out["path"], "header")
+        self.assertIn("Referer", out["source"]["header"])
+        already = apply_request_options(out["source"], "content",
+                                        {"Referer": "https://x.com/"}, scope="source")
+        self.assertEqual((already["path"], already["shape"]), ("header", "already"))
+
+        self.assertEqual(
+            failed_step_key("content", chapter_url="https://x.com/1"),
+            ("content", "--https://x.com/1", ""))
+        self.assertEqual(
+            failed_step_key("bookUrl", book_url="https://x.com/b/1"),
+            ("bookUrl", "https://x.com/b/1", ""))
+        self.assertTrue(failed_step_key("content")[2])
+        # 单步调试（从详情 / 章节 URL 起跑）：那一步自己的 url 就是复核地址
+        one = verify_inputs({}, {"steps": [{"name": "bookUrl", "url": "https://x/b/1"}]},
+                            {"key": "https://x/b/1"})
+        self.assertEqual(one["book_url"], "https://x/b/1")
+        one = verify_inputs({}, {"steps": [{"name": "content", "url": "https://x/c/1"}]},
+                            {"key": "--https://x/c/1"})
+        self.assertEqual(one["chapter_url"], "https://x/c/1")
+
+        seen = {}
+
+        def fake(_s, key, **_kw):
+            seen["key"] = key
+            return {"steps": [{"name": "content", "verdict": "pass"}]}
+
+        verified = verify_option(
+            {"bookSourceUrl": "https://x.com", "header": '{"A":"1"}'}, "content",
+            apply=lambda src: apply_request_options(
+                src, "content", {"Referer": "https://x.com/"}, scope="source"),
+            accept=lambda *_args: (True, ""),
+            run_target=failed_step_key(
+                "content", chapter_url="https://x.com/1")[:2],
+            proxy="direct", runner=fake)
+        self.assertEqual(verified.status, "applied")
+        self.assertTrue(seen["key"].startswith("--https://x.com/1"))
+
+    def test_already_candidate_does_not_stop_the_next_candidate(self):
+        tried = []
+
+        def fake(_source, _stage, *, apply, **_kw):
+            out = apply(_source)
+            tried.append(out["after"])
+            if len(tried) == 1:
+                return WebViewOutcome(status="already", changed=False,
+                                      path=out["path"], source=_source)
+            return WebViewOutcome(status="applied", changed=True, path=out["path"],
+                                  before=out["before"], after=out["after"],
+                                  source=out["source"])
+
+        with mock.patch.object(repair_job, "verify_option", fake):
+            out = repair_job.autofix_stage(
+                _src(), "search", kind="decode_failed", keyword="k")
+        self.assertEqual(out.status, "applied")
+        self.assertEqual(len(tried), 2, "already 的候选不能终止后续候选")
+        self.assertEqual(out.candidate.options, {"charset": "UTF-8"})
+        self.assertEqual([(p.path, p.after) for p in out.patches],
+                         [("searchUrl", 'https://x.com/s?q={{key}},{"charset":"UTF-8"}')])
+
+    def test_applied_without_a_patch_path_is_a_contract_error(self):
+        """复核说通过了却给不出落点：写不了任何字段，不能当 applied 收下。"""
+        def fake(_source, _stage, *, apply, **_kw):
+            out = apply(_source)
+            return WebViewOutcome(status="applied", changed=True, path="",
+                                  before=out["before"], after=out["after"],
+                                  source=out["source"])
+
+        with mock.patch.object(repair_job, "verify_option", fake):
+            with self.assertRaises(RuntimeError):
+                repair_job.autofix_stage(
+                    _src(), "search", kind="decode_failed", keyword="k")
 
 
 if __name__ == "__main__":

@@ -828,6 +828,8 @@ def network_entries(raw: Any) -> List[Dict[str, Any]]:
                 "url": url,
                 "method": str(item.get("method") or "GET").upper(),
                 "post_data": str(item.get("post_data") or ""),
+                "headers": ({str(k): str(v) for k, v in item["headers"].items()}
+                            if isinstance(item.get("headers"), dict) else {}),
                 "status": Q.safe_int(item.get("status"), 0),
                 "mime": str(item.get("mime") or ""),
                 "body": str(body)[:MAX_NET_BODY_CHARS] if isinstance(body, str) else "",

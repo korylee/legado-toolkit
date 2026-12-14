@@ -119,6 +119,12 @@ export const imageProbe = (body) =>
 export const applyHeader = (body) =>
   api.post("/rules/apply-header", body);
 
+// 一步的请求条件修复：**提交任务**（kind="repair"），过程与候选走任务事件流，
+// 终态用 `getJobDetail(job_id).result` 取补丁（`patches`），前端按 path 落草稿。
+// 没有同步旁路：同一件事只留任务这一条观测与结论路径。
+export const repair = (body) =>
+  api.post("/rules/repair", body);
+
 // Agent 循环（一轮）：**AI 段是一次任务**——提交后返回 {job_id}，过程从那条观测流
 // 看（events 里有 ai_family / ai_try / ai_accepted / ai_failed），模型调用的输入输出
 // 落该任务的 llm.jsonl（`/api/jobs/{id}/llm-calls`）。跑完的结果体走 getJobDetail。

@@ -61,6 +61,20 @@ class BrowserBridgeNetworkTest {
     }
 
     @Test
+    fun request_headers_are_carried_through() {
+        // 抓包要带「请求头」：页面接口的 Referer/Origin/X-Requested-With 是
+        // 「换一次请求也要带」的候选，缺了它页面级补头就没有证据。
+        val msg = "{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"1\"," +
+            "\"type\":\"XHR\",\"request\":{\"url\":\"https://a.com/api\",\"method\":\"GET\"," +
+            "\"headers\":{\"Referer\":\"https://a.com/\",\"X-Requested-With\":\"XMLHttpRequest\"}}}}"
+        val got = BrowserBridge.networkRequests(listOf(msg))
+        @Suppress("UNCHECKED_CAST")
+        val h = got[0]["headers"] as Map<String, String>
+        assertEquals("https://a.com/", h["Referer"])
+        assertEquals("XMLHttpRequest", h["X-Requested-With"])
+    }
+
+    @Test
     fun status_and_mime_come_from_the_response_event() {
         val got = BrowserBridge.networkRequests(listOf(
             request("1", "https://a.com/api/list", "XHR"),

@@ -53,7 +53,8 @@ class JvmDebugJobTests(unittest.TestCase):
         (run_dir / "debug.ndjson").write_text(
             json.dumps({"elapsed_ms": 120, "text": "≡获取成功:搜索"}) + "\n",
             encoding="utf-8")
-        return {"source": "jvm", "steps": [{"name": "search", "ok": True}],
+        return {"source": "jvm", "steps": [{"name": "search",
+                                            "url": "https://a.com/s?q=我", "ok": True}],
                 "pages": [], "all_ok": True, "code": 0, "error": "",
                 "events": [{"t": 0.12, "text": "≡获取成功:搜索"}]}
 
@@ -74,8 +75,11 @@ class JvmDebugJobTests(unittest.TestCase):
         with mock.patch("core.jvm_debug.run_jvm_debug", side_effect=self._ok_run):
             result = self._run_job()
         self.assertEqual(result["steps"][0]["name"], "search")
+        # 请求身份从结果那一步的实际地址生成；运行中的那一行还没跑，不带身份
+        self.assertEqual(result["request"]["url"], "https://a.com/s?q=我")
         events = _lines(self._run_dir("debug-1") / "events.jsonl")
         self.assertEqual((events[0]["entity"], events[0]["to"]), ("debug", "running"))
+        self.assertNotIn("request", events[0]["data"])
         self.assertEqual((events[-1]["entity"], events[-1]["to"]), ("job", "done"))
         steps = [e for e in events if e.get("entity") == "debug" and e.get("to") == "line"]
         self.assertEqual(steps[0]["data"]["text"], "≡获取成功:搜索")

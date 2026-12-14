@@ -16,16 +16,12 @@
 from __future__ import annotations
 
 import asyncio
-import copy
-import json
 import pathlib
 import time
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 from backend.jobs import runner, run_events, stage_pipeline
 from backend.jobs.stage_pipeline import (
-    StageFill,
-    StageMaterial as _Stage,
     plan_stage,
     read_material,
     _apply_rules,
@@ -326,7 +322,6 @@ async def _apply_required_header(source: Dict[str, Any], outcome: Dict[str, Any]
 async def run_generate_job(job_id: str, st: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
     """一键生成：四段逐步补全与验收，任一段不过就停在那里并把原因交出去。"""
     from core import settings_store
-    from core.settings_store import resolve_proxy
 
     run_dir = run_dir_of(job_id)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -423,7 +418,7 @@ async def run_generate_job(job_id: str, st: Any, payload: Dict[str, Any]) -> Dic
             stages_out.append({"stage": stage, "ok": False, "reason": stop_reason})
             break
         if stage == "search" and not fill.rows:
-            from backend.jobs.debug_materials import repair_search_encoding
+            from backend.jobs.engine_verify import repair_search_encoding
 
             repaired = repair_search_encoding(source, fill.result, keyword=keyword,
                                               timeout=timeout)
@@ -604,11 +599,11 @@ async def run_generate_job(job_id: str, st: Any, payload: Dict[str, Any]) -> Dic
         # App 里还是占位图」。复核不过就不落，并如实说。
         if stage_needs_render(result, stage) or fill.needs_webview:
             # 落点：给产出这一步地址的那条 URL 规则加 `,{"webView":true}`，并在
-            # **产出地址的那一步**复核（判据与写法都在 debug_materials.verify_webview）
-            from backend.jobs import debug_materials as DM
+            # **产出地址的那一步**复核（判据与写法都在 engine_verify.verify_webview）
+            from backend.jobs.engine_verify import verify_webview as _repair_verify_webview
 
             landed = await asyncio.to_thread(
-                DM.verify_webview, source, stage, keyword=keyword,
+                _repair_verify_webview, source, stage, keyword=keyword,
                 toc_url=str(stage_urls.get("toc") or stage_urls.get("bookUrl") or ""),
                 explore_url=str(source.get("exploreUrl") or ""), timeout=timeout)
             if landed.status in ("applied", "already"):

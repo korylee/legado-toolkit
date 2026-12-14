@@ -317,6 +317,15 @@ def build_agent_context(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
     values_count = step_raw.get("values_count")
     if isinstance(values_count, (int, float)) and not isinstance(values_count, bool):
         step["values_count"] = max(0, int(values_count))
+    # 引擎的脚本异常常落在这一步的 values 里：只带**有界**的拼接文本，供失败分类
+    # 找已知标记（`core.request_conditions.DECODE_MARKERS`）；整份页面内容不过界。
+    values_raw = step_raw.get("values")
+    if isinstance(values_raw, Sequence) and not isinstance(values_raw, (str, bytes)):
+        joined = " ".join(_text(v, 160) for v in values_raw[:20]
+                          if str(v or "").strip())
+        values_text = _redact(joined, key="values_text", limit=400) if joined else ""
+        if isinstance(values_text, str) and values_text:
+            step["values_text"] = values_text
     page = snapshot.get("page")
     page = page if isinstance(page, Mapping) else {}
     runtime = _runtime(snapshot.get("runtime"))
@@ -365,6 +374,9 @@ def build_agent_context(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
     #: 设备通道）就不带这个键——把「没说」当成「没渲染」会让判据凭空多出一档（AGENTS #12）。
     page_rendered = page.get("rendered") if isinstance(page.get("rendered"), bool) else None
     render_reason = _redact(page.get("render_reason"), key="render_reason", limit=80)
+    #: 空层 + unsure = 拦截页/错误页（判据在 `core.page_layer.material_verdict`）。
+    #: 只带「为什么不是站点本身」的原因，不带页面内容；读不到就不带这个键。
+    page_unsure = _redact(page.get("unsure"), key="unsure", limit=120)
     channel = _text(snapshot.get("channel"), 16)
     replay_raw = snapshot.get("replay")
     replay_raw = replay_raw if isinstance(replay_raw, Mapping) else {}
@@ -410,6 +422,8 @@ def build_agent_context(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
         context["page_rendered"] = page_rendered
     if render_reason:
         context["render_reason"] = render_reason
+    if page_unsure:
+        context["page_unsure"] = page_unsure
     return context
 
 

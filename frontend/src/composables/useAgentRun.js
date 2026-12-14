@@ -161,7 +161,10 @@ export function useAgentRun() {
     if (String(ev.entity || "") !== "ai_call" || String(ev.to || "") !== "done") return;
     const data = (ev.data && typeof ev.data === "object") ? ev.data : {};
     summary.value = `写入 ${data.written} 条 · 模型 ${data.model_calls} 次 · 快验 ${data.rule_tries} 次`;
-    if (data.stop) error.value = String(data.stop);
+    if (data.stop) {
+      const uniq = [...new Set(String(data.stop).split("；").map((s) => s.trim()).filter(Boolean))];
+      error.value = uniq.join("；");
+    }
   }
 
   /** 盯住这次任务直到终态；返回结果体（失败/取消给 `null`，原因在 `error`）。

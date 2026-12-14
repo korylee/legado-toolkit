@@ -15,6 +15,8 @@ export function emptyRun() {
     eventSeq: 0,
     failureSeq: 0,
     done: false,
+    // 过程账本是否存在：false = 旧任务/运行目录已清，只剩终态
+    ledger: null,
   };
 }
 
@@ -58,6 +60,7 @@ export function mergeFrame(state, frame) {
   next.failuresTotal = Number(
     (frame && frame.failures && frame.failures.total) ?? prev.failuresTotal) || 0;
   next.failuresTruncated = !!(frame && frame.failures && frame.failures.truncated);
+  next.ledger = frame && "ledger" in frame ? !!frame.ledger : prev.ledger;
   next.done = !!(frame && frame.done);
   return next;
 }

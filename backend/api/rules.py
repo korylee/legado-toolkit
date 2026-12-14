@@ -3,7 +3,6 @@
 
 import asyncio
 import json
-import pathlib
 import urllib.parse
 
 from typing import Any, Dict, Optional
@@ -14,6 +13,7 @@ from backend.deps import get_store
 from backend.jobs import debug_materials, runner
 from backend.schemas import (
     AgentPlanRequest,
+    RepairRequest,
     AppDebugRequest,
     AutofillRunRequest,
     AppHostRequest,
@@ -354,6 +354,17 @@ async def agent_plan(body: AgentPlanRequest):
 
     context = build_agent_context(body.model_dump())
     return build_plan(context, model_available=body.model_available)
+
+
+@router.post("/repair", status_code=202)
+async def repair(body: RepairRequest):
+    """提交一次修复任务（kind="repair"）：过程与结论走任务事件流，工作台按补丁落草稿。"""
+    if not (body.source and body.stage and body.debug_job_id):
+        raise HTTPException(400, "缺 source / stage / debug_job_id")
+    return {"job_id": runner.submit("repair", {
+        "source": body.source, "stage": body.stage,
+        "debug_job_id": body.debug_job_id, "keyword": body.keyword,
+        "timeout": body.timeout, "cookie": body.cookie, "proxy": body.proxy})}
 
 
 @router.post("/outline")

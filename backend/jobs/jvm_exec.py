@@ -20,7 +20,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from fastapi import HTTPException
 from fastapi.concurrency import run_in_threadpool
@@ -30,7 +30,7 @@ from backend.api.check_summary import (ITEMS_LIMIT, check_items_from_checks,
 from backend.jobs import run_events, runner
 from backend.jobs.run_events import append_state as _append_state
 from core import settings_store
-from core.jvm_debug import RUN_LOCK
+from core.jvm_debug import RUN_LOCK, applied_proxy
 from core.jvm_env import process_environment
 from core.loader import _normalize_url
 from core.paths import ARGS_PARTS, data_dir, runs_dir
@@ -263,7 +263,6 @@ def _export_sources_file(st, urls: Optional[List[str]] = None,
        形状与 `POST /api/export` 的 `filter` 一致（同一个前端对象直接递过来）。
     3. 都没有 —— 全部在用源。
     """
-    import io
     from core.jvm_debug import apply_proxy_header
     from core.proxy_policy import proxy_for_source
 
@@ -401,7 +400,11 @@ def _gradle_failure_reason(result: Dict[str, Any]) -> str:
 
 
 def _source_routes(source_file: str) -> Dict[str, str]:
-    """从导出源文件读每个 URL 的实际路由（header 里带 proxy = 走代理）。"""
+    """从导出源文件读每个 URL 的**实际**路由（header 里真有 proxy 键才算走代理）。
+
+    不能用子串猜：脚本 header 读不出代理，普通头的值里也可能出现 "proxy"。
+    判据与 `apply_proxy_header` 同一个（`core.jvm_debug.applied_proxy`）。
+    """
     try:
         data = json.loads(Path(source_file).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -410,9 +413,8 @@ def _source_routes(source_file: str) -> Dict[str, str]:
     for src in data if isinstance(data, list) else []:
         if not isinstance(src, dict):
             continue
-        header = src.get("header")
         out[_normalize_url(str(src.get("bookSourceUrl") or ""))] = (
-            "proxy" if isinstance(header, str) and "proxy" in header else "direct")
+            "proxy" if applied_proxy(src) else "direct")
     return out
 
 
@@ -450,8 +452,7 @@ def _run_proxy_retry(rows: List[Dict[str, Any]], *, source_file: str,
                      runtime: Dict[str, Any]) -> List[Dict[str, Any]]:
     """直连失败后，仅把传输失败的源用代理重跑一次，并合并 attempts。"""
     from core.jvm_debug import apply_proxy_header
-    from core.proxy_policy import (proxy_reachable, resolve_proxy,
-                                   transport_failure)
+    from core.proxy_policy import retry_proxy, transport_failure
 
     if not source_file or args_path is None:
         return rows
@@ -460,8 +461,8 @@ def _run_proxy_retry(rows: List[Dict[str, Any]], *, source_file: str,
                   r.get("error") or r.get("reason") or "")}
     if not failed:
         return rows
-    proxy = resolve_proxy()
-    if not proxy or not proxy_reachable(proxy):
+    proxy = retry_proxy()
+    if not proxy:
         return rows
     try:
         sources = json.loads(Path(source_file).read_text(encoding="utf-8"))
@@ -472,8 +473,12 @@ def _run_proxy_retry(rows: List[Dict[str, Any]], *, source_file: str,
         if not isinstance(src, dict):
             continue
         url = _normalize_url(str(src.get("bookSourceUrl") or ""))
-        if url in failed:
-            subset.append(apply_proxy_header(src, proxy))
+        if url not in failed:
+            continue
+        patched = apply_proxy_header(src, proxy)
+        # 脚本 header（@js:/<js>）注入不进去：重跑仍是直连，不能记 proxy。
+        if applied_proxy(patched):
+            subset.append(patched)
     if not subset:
         return rows
 
@@ -508,11 +513,12 @@ def _run_proxy_retry(rows: List[Dict[str, Any]], *, source_file: str,
         if second is None:
             merged.append(row)
             continue
+        # 路由以 pass2 源文件里**实际存在的 proxy 键**为准（`_annotate_routes` 已判）。
+        actual = str(second.get("route") or "direct")
         second["attempts"] = [
             {"route": "direct", "result": "transport_error"},
-            {"route": "proxy", "result": str(second.get("state") or "")},
+            {"route": actual, "result": str(second.get("state") or "")},
         ]
-        second["route"] = "proxy"
         merged.append(second)
     return merged
 

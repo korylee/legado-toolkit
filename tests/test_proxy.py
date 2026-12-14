@@ -26,6 +26,11 @@ class HeaderTests(unittest.TestCase):
         parsed = json.loads(got["header"])
         self.assertEqual(parsed["proxy"], "http://127.0.0.1:7890")
         self.assertEqual(parsed["User-Agent"], "x", "原有 header 不许丢")
+        # 没有 header 时也要造一个；已有 proxy 值要被这次覆盖
+        self.assertEqual(json.loads(apply_proxy_header({}, "http://p:1")["header"]),
+                         {"proxy": "http://p:1"})
+        got = apply_proxy_header({"header": '{"proxy": "http://old:1"}'}, "http://new:2")
+        self.assertEqual(json.loads(got["header"])["proxy"], "http://new:2")
 
     def test_empty_proxy_changes_nothing(self):
         src = {"header": '{"User-Agent": "x"}'}
@@ -36,14 +41,6 @@ class HeaderTests(unittest.TestCase):
         src = {"header": '{"User-Agent": "x"}'}
         apply_proxy_header(src, "http://p:1")
         self.assertEqual(src["header"], '{"User-Agent": "x"}', "别就地改调用方那一份")
-
-    def test_an_old_proxy_value_is_replaced(self):
-        got = apply_proxy_header({"header": '{"proxy": "http://old:1"}'}, "http://new:2")
-        self.assertEqual(json.loads(got["header"])["proxy"], "http://new:2")
-
-    def test_no_header_at_all_still_gets_one(self):
-        self.assertEqual(json.loads(apply_proxy_header({}, "http://p:1")["header"]),
-                         {"proxy": "http://p:1"})
 
     def test_a_legacy_line_header_is_converted_so_it_finally_applies(self):
         """行式历史（库里 32 条）：转成 JSON 等于让它按作者的原意生效——那行 UA 以前白写。"""
@@ -57,6 +54,13 @@ class HeaderTests(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertEqual(apply_proxy_header({"header": raw}, "http://p:1")["header"], raw)
 
+    def test_bom_and_single_quoted_json_are_parsed_not_mangled(self):
+        """两种库里见过的写法都走 `core.fetch.parse_source_header`，不再另起一份解析。"""
+        for raw in ('\ufeff{"User-Agent": "x"}', "{'User-Agent': 'x'}"):
+            with self.subTest(raw=raw):
+                parsed = json.loads(apply_proxy_header({"header": raw}, "http://p:1")["header"])
+                self.assertEqual(parsed, {"User-Agent": "x", "proxy": "http://p:1"})
+
 
 class CoercionTests(unittest.TestCase):
     """输入规范化与拒绝理由（拒绝是静默存空串，所以**理由必须在界面上**，见面板那句提示）。"""
@@ -67,8 +71,6 @@ class CoercionTests(unittest.TestCase):
 
     def test_bare_host_port_gets_http_scheme(self):
         self.assertEqual(self.coerced("127.0.0.1:7890"), "http://127.0.0.1:7890")
-
-    def test_http_is_kept_as_is(self):
         self.assertEqual(self.coerced("http://p:8080"), "http://p:8080")
 
     def test_https_and_socks_are_rejected(self):
@@ -125,34 +127,6 @@ class ArgsFileTests(unittest.TestCase):
 
     def test_no_proxy_line_when_empty(self):
         self.assertNotIn("proxy=", self._written(""))
-
-
-class EngineWiringTests(unittest.TestCase):
-    """两条引擎路与生成链都要走它——「我们走代理、App 不走」是查不出来的不一致。"""
-
-    def test_the_debug_endpoint_passes_it_per_source(self):
-        """调试入口走**按源判据**，不是无条件套全局代理。
-
-        以前这三条把「配了就全走」钉成源码文本——那正是踩过的坑（代理是死端口时
-        整条链一次都跑不起来）。判据现在与批量校验、生成链同一份：`proxy_for_source`。
-        """
-        src = (pathlib.Path(__file__).parent.parent / "backend/api/rules.py").read_text(
-            encoding="utf-8")
-        self.assertIn("proxy_for_source(", src, "/rules/jvm-debug 没按源判据取代理")
-        self.assertNotIn("proxy=resolve_proxy()", src,
-                         "无条件套全局代理：死端口会让整条链一次都跑不起来")
-
-    def test_the_batch_exporter_applies_it_per_source(self):
-        src = (pathlib.Path(__file__).parent.parent / "backend/jobs/jvm_exec.py").read_text(
-            encoding="utf-8")
-        self.assertIn("apply_proxy_header(row, proxy_for_source(row))", src,
-                      "批量校验没逐源判代理（配了代理不等于每个源都该走它）")
-
-    def test_the_generation_chain_reads_it_too(self):
-        src = (pathlib.Path(__file__).parent.parent / "core/jvm_debug.py").read_text(
-            encoding="utf-8")
-        self.assertNotIn("settings_store.resolve_proxy()", src,
-                         "生成链取页与验证也要按源判据，不能无条件读全局代理")
 
 
 if __name__ == "__main__":

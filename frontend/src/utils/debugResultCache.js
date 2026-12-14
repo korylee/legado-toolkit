@@ -61,6 +61,8 @@ export function debugResult(jobId, fetchDetail) {
         pages: Array.isArray(body.pages) ? body.pages : [],
         // 这次跑在哪台引擎上（`jvm` / `app`）：只用来把「命中片段为什么是空」说准
         source: String(body.source || ""),
+        // 本机引擎的结果体带「这次实际发的请求」（RequestIdentity）；原样带出供工作台展示
+        request: (body.request && typeof body.request === "object") ? body.request : null,
         error: String((detail && detail.error) || body.error || ""),
       };
       remember(id, Promise.resolve(out));

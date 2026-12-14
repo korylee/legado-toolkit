@@ -7,11 +7,10 @@
 两种状态，而读者无从判断该信哪一份。
 
 事件与失败都来自**运行目录里的两本账**（生产者见 ``backend/jobs/run_events``）：
-行号即游标，成功清场也保留它们，所以运行态与终态是**同一条读法**——不再有
-「跑的时候读目录、跑完读 result_json 尾巴（上限 500 条）」那两套。
+行号即游标，成功清场也保留它们，所以运行态与终态是**同一条读法**。
 
-旧任务的事件只存在 ``result_json`` 里（清场就删目录那版实现的遗留）：这里留一条
-**读旧数据**的兜底，别在它上面加新逻辑，新的运行一律走文件。
+升级前完成、运行目录已被清掉的任务没有账本：帧里 ``ledger=False``，只给终态。
+**不从 result_json 重建过程**——那是第二套读法，和账本必然漂，且旧条目的键语义已经变过。
 """
 
 from __future__ import annotations
@@ -20,7 +19,7 @@ import asyncio
 import json
 import pathlib
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
@@ -164,40 +163,6 @@ def _failures_after(run_dir: pathlib.Path, after: int) -> Tuple[List[Dict[str, s
     return items, cursor, total
 
 
-# ------------------------------------------------- 旧数据：事件只存在 result_json
-
-
-def _legacy_result(st: Store, job_id: str) -> Dict[str, Any]:
-    """旧任务行里的完整结果（解析不出来给空对象）。只在"运行目录里没有账本"时读。"""
-    job = st.get_job(job_id)
-    try:
-        parsed = json.loads((job or {}).get("result_json") or "{}")
-    except (TypeError, ValueError):
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
-def _failures_from_result(parsed: Dict[str, Any]) -> Dict[str, Any]:
-    """终态旧行的失败清单：计数用 ``dist``（引擎原值 state 的精确分布），
-    清单从 ``items`` 里筛——items 只带五档 result 键且本身有截断上限，
-    所以 total 以 dist 为准，清单不足时如实报 truncated。"""
-    raw_dist = parsed.get("dist")
-    dist: Dict[Any, Any] = raw_dist if isinstance(raw_dist, dict) else {}
-    total = sum(int(v or 0) for k, v in dist.items() if k != "ok")
-    items: List[Dict[str, Any]] = []
-    raw_items = parsed.get("items")
-    raw_items = raw_items if isinstance(raw_items, list) else []
-    for idx, it in enumerate(raw_items, start=1):
-        if not isinstance(it, dict) or it.get("result") == "ok":
-            continue
-        if len(items) >= _FAILURES_CAP:
-            break
-        items.append(_failure_item({"url": it.get("url"), "name": it.get("name"),
-                                    "state": it.get("result"),
-                                    "reason": it.get("error")}, idx))
-    return {"total": total, "truncated": total > len(items), "cursor": 0, "items": items}
-
-
 # ------------------------------------------------------------------ 帧的组装
 
 
@@ -224,6 +189,9 @@ def _run_dir_of(row: Dict[str, Any]) -> pathlib.Path:
         return run_dir_of(job_id)
     if job_id and kind == "agent_loop":
         from backend.jobs.agent_loop_job import run_dir_of
+        return run_dir_of(job_id)
+    if job_id and kind == "repair":
+        from backend.jobs.repair_job import run_dir_of
         return run_dir_of(job_id)
     if job_id and kind == "generate_source":
         # 一键生成也有一本账（`runs/generate-<job_id>`，四段的起跑/验收都写进去）：
@@ -282,11 +250,6 @@ def run_frame(st: Store, job_id: str, after: int = 0,
     has_events = (run_dir / run_events.EVENTS_NAME).is_file()
     has_failures = (run_dir / run_events.FAILURES_NAME).is_file()
 
-    legacy: Dict[str, Any] = {}
-    if done and not (has_events and has_failures):
-        # 旧任务：事件/失败只在 result_json 里。**只在缺账本时读**，别让新运行也付这份钱
-        legacy = _legacy_result(st, job_id)
-
     if has_events:
         events, cursor = _events_after(run_dir, after)
     else:
@@ -296,8 +259,6 @@ def run_frame(st: Store, job_id: str, after: int = 0,
         items, f_cursor, total = _failures_after(run_dir, after_failures)
         failures: Dict[str, Any] = {"total": total, "truncated": total > len(items),
                                     "cursor": f_cursor, "items": items}
-    elif done:
-        failures = _failures_from_result(legacy)
     else:
         failures = {"total": 0, "truncated": False, "cursor": after_failures, "items": []}
 
@@ -307,6 +268,7 @@ def run_frame(st: Store, job_id: str, after: int = 0,
         "cursor": cursor,
         "events": events,
         "failures": failures,
+        "ledger": has_events or has_failures,
         "done": done,
         "elapsed_ms": _elapsed_ms(row.get("created_at")),
         "phase_ms": _elapsed_ms(row.get("updated_at")),

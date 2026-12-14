@@ -5,12 +5,12 @@ import test from "node:test";
 import { gapLine, planSnapshot } from "./agentPlan.js";
 
 test("gapLine speaks one sentence per gap code, unknown codes show raw", () => {
-  // 渲染这一档指向**能替人做的动作**（AI 补全会落成源改动并复核）；语法字面
-  // （`,{"webView":true}`）不进给用户看的那句话——落源是程序的事，不是让人照抄的作业
-  const line = gapLine({ gap: { code: "render_missing" } });
-  assert.equal(line.code, "render_missing");
-  assert.match(line.text, /AI 补全/);
-  assert.doesNotMatch(line.text, /webView/);
+  // 请求条件这一档指向**能替人做的动作**（自动修复会落成源改动并复核）；选项语法
+  // （`,{"webView":true}` / charset）不进给用户看的那句话——落源是程序的事
+  const line = gapLine({ gap: { code: "request_condition" } });
+  assert.equal(line.code, "request_condition");
+  assert.match(line.text, /自动修复/);
+  assert.doesNotMatch(line.text, /webView|charset/);
   // 句子里的对象是**当前步骤名**（调用侧注入）：不写「这一步」这类代词
   assert.match(gapLine({ gap: { code: "stale" } }, { stepLabel: "正文" }).text, /调试正文/);
   assert.match(gapLine({ gap: { code: "stale" } }).text, /该步/);
@@ -38,6 +38,18 @@ test("planSnapshot only carries facts it actually has", () => {
   assert.equal(withFacts.page.rendered, false);
   assert.equal(withFacts.page.has_wanted, false);
   assert.equal(withFacts.page.render_reason, undefined, "空原因不带（空串不是事实）");
+  // 拦截页：空层 + unsure 是「材料不是站点本身」的事实，必须带出去
+  const blocked = planSnapshot({
+    source, step, layer: "", channel: "jvm",
+    page: { page_layer: { layer: "", unsure: "站点验证页" } },
+  });
+  assert.equal(blocked.page.unsure, "站点验证页");
+  // 引擎脚本异常在 values 里：有界转交，判据仍在后端
+  const withValues = planSnapshot({
+    source, step: { ...step, values: ["Malformed UTF-8 data"] },
+    page: null, layer: "L1", channel: "jvm",
+  });
+  assert.deepEqual(withValues.step.values, ["Malformed UTF-8 data"]);
   // 换到非正文步：不算 rule_empty（其它步的规则是组规则，不是这一个字段）
   const search = planSnapshot({
     source, step: { name: "search", verdict: "ok" }, page: null, layer: "L1", channel: "jvm",

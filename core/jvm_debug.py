@@ -287,25 +287,17 @@ def _header_map(source: Dict[str, Any]):
     三种返回：dict（能合并）、``None``（`@js:` / `<js>`——**脚本形态，别动它**：合并会改变它
     的语义，只能放弃注入并让调用方知道）、``{}``（空）。
     """
-    raw = str((source or {}).get("header") or "").strip()
+    raw = (source or {}).get("header")
     if not raw:
         return {}
-    if raw.lower().startswith(("@js:", "<js>")):
+    # 解析只有一处（`core.fetch.parse_source_header`）：JSON/换行/BOM/JS 的边界都在那。
+    # 这里只多一个「脚本形态」判定——脚本合并不了，必须让调用方知道。
+    from core.fetch import header_is_script, parse_source_header
+
+    if header_is_script(raw):
         return None
-    if raw.startswith("{"):
-        try:
-            got = json.loads(raw)
-            return {str(k): str(v) for k, v in got.items()} if isinstance(got, dict) else {}
-        except Exception:
-            return {}
-    # 行式：`k: v` 一行一条（历史形态）。转成 dict 等于让它按作者的原意生效
-    out = {}
-    for ln in raw.splitlines():
-        if ":" in ln:
-            k, v = ln.split(":", 1)
-            if k.strip():
-                out[k.strip()] = v.strip()
-    return out
+    head, _why = parse_source_header(raw)
+    return head
 
 
 def webview_unsupported(value: Any) -> List[Dict[str, str]]:
@@ -339,6 +331,22 @@ def webview_unsupported(value: Any) -> List[Dict[str, str]]:
         print("警告：侧车 webview_unsupported 有 %d 条形状不对，已丢弃（保留 %d 条）"
               % (dropped, len(out)), flush=True)
     return out
+
+
+def applied_proxy(source: Dict[str, Any]) -> str:
+    """源 header 里**实际会生效的代理**（App 读 `proxy` 键，见 `apply_proxy_header`）。
+
+    「这次到底走没走代理」的唯一判据：App 的 `getHeaderMap()` 只认 JSON，行式/脚本
+    header 读不出 → 空串。不要在别处用 ``"proxy" in header`` 猜——脚本文本或普通头的
+    值都会误中。
+    """
+    from core.fetch import header_text
+
+    if not header_text((source or {}).get("header")).startswith("{"):
+        return ""
+    head = _header_map(source)
+    return str((head or {}).get("proxy") or "").strip()
+
 
 def apply_proxy_header(source: Dict[str, Any], proxy: str) -> Dict[str, Any]:
     """把代理写进**源的 header**（JSON），返回副本（不改调用方那份）。

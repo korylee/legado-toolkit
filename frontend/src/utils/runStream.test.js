@@ -14,6 +14,7 @@ test("增量帧按行号累加", () => {
   });
   state = mergeFrame(state, {
     id: "j1", status: "running", progress: 50, cursor: 3, done: true,
+    ledger: false,
     events: [{ seq: 3, kind: "done" }],
     failures: { total: 1, cursor: 1, truncated: false,
                 items: [{ seq: 1, url: "https://b.com", state: "error" }] },
@@ -22,6 +23,7 @@ test("增量帧按行号累加", () => {
   assert.deepEqual(state.failures.map((f) => f.url), ["https://b.com"]);
   assert.equal(state.failuresTotal, 1);
   assert.equal(state.job.progress, 50);
+  assert.equal(state.ledger, false);
   assert.ok(state.done);
 });
 

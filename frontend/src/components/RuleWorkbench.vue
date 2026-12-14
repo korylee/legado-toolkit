@@ -10,8 +10,9 @@ import { ElMessage } from "element-plus";
 import { QuestionFilled } from "@element-plus/icons-vue";
 
 import { getJobDetail } from "../api/jobs";
-import { agentPlan, applyHeader, imageProbe } from "../api/rules";
+import { agentPlan, applyHeader, imageProbe, repair } from "../api/rules";
 import { useMobile } from "../composables/useMobile";
+import { useJobs } from "../composables/useJobs";
 import RuleField from "./RuleField.vue";
 import EvidencePanel from "./EvidencePanel.vue";
 import StepStrip from "./StepStrip.vue";
@@ -159,12 +160,19 @@ const imageStyleHint = "正文图片怎么显示：留空 = 居中，FULL = 最�
 const agent = useAgentRun();
 const agentDialog = ref(null);
 const aiRunning = computed(() => agent.running.value);
+//: AI 补全停下来的原因：就地灰字提示，不再用 toast 弹一段（人机感/重复的投诉）
+const aiHint = ref("");
+//: 自动修复：提交修复任务（kind="repair"），候选逐个过引擎复核；终态按补丁落草稿，不保存
+const autofixLoading = ref(false);
+const autofixHint = ref("");
 const detailDialog = ref(null);
 
-/** 字段路径（`ruleBookInfo.name`）读写：AI 落框与「用户填过的不覆盖」都要它 */
+/** 字段路径（`ruleBookInfo.name` / 顶层 `header`）读写：AI 落框与「用户填过的不覆盖」都要它 */
 function pathValue(path) {
   const [group, key] = String(path || "").split(".");
-  const bag = group && props.form[group];
+  if (!group) return "";
+  const bag = props.form[group];
+  if (!key) return bag ?? "";
   return bag && typeof bag === "object" ? bag[key] : "";
 }
 
@@ -273,9 +281,10 @@ async function aiFillStep() {
     // 这里把「调试选项」里此刻的关键词带上（用户刚用过的真事实）
     keyword: debugQuery.value,
   });
+  aiHint.value = "";
   const result = await done;
   if (result) applyAiResult(result);
-  else ElMessage.warning((agent.error && agent.error.value) || "AI 补全没有结果");
+  else aiHint.value = (agent.error && agent.error.value) || "AI 补全没有结果";
 }
 
 // —— 字段结论：**宿主算好给字段**（字段自己不再存事实，免得两个事实源）
@@ -393,16 +402,21 @@ provide("ruleFacts", {
 onUnmounted(() => {
   for (const timer of verifyTimers.values()) clearTimeout(timer);
   verifyTimers.clear();
+  if (stopAutofixWatch) { stopAutofixWatch(); stopAutofixWatch = null; }
 });
 
-//: 「下一步做什么」只由后端判（`core/agent_plan`）；**只问正文这一步**——其余段的
-//: 缺口码还没补齐，摊开只会多出说不到点上的话（工作台同一条判据）
+//: 「下一步做什么」只由后端判（`core/agent_plan`）。**判据每步都问**：按钮出不出看
+//: `plan.fix.kind`；那句话只在正文步摊开——其余段的缺口码还没补齐，摆出来只会说不到点上。
+const plan = ref(null);
 const planLine = ref(null);
 const planError = ref("");
+let planSeq = 0;                     // 换步/换材料后迟到的旧应答不得覆盖
 async function loadPlan() {
+  const seq = ++planSeq;
+  plan.value = null;
   planLine.value = null;
   planError.value = "";
-  if (props.activeRuleTab !== "content" || !evidenceStep.value) return;
+  if (!evidenceStep.value) return;
   const body = planSnapshot({
     source: props.form,
     step: evidenceStep.value,
@@ -414,12 +428,21 @@ async function loadPlan() {
   });
   if (!body) return;
   try {
-    planLine.value = gapLine(await agentPlan(body), { stepLabel: stepLabel.value });
+    const got = await agentPlan(body);
+    if (seq !== planSeq) return;
+    plan.value = got;
+    if (props.activeRuleTab === "content") {
+      planLine.value = gapLine(got, { stepLabel: stepLabel.value });
+    }
   } catch (e) {
     // 取不到也要说：静默消失会让界面看着一切正常（AGENTS #4）
-    planError.value = "判据没取到：" + String((e && e.message) || e);
+    if (seq === planSeq) planError.value = "判据没取到：" + String((e && e.message) || e);
   }
 }
+//: 自动修复按钮只在判据说「下一步就是换请求条件」时出现（AGENTS #24：界面不自判）
+const canAutofix = computed(
+  () => String(((plan.value || {}).fix || {}).kind || "") === "autofix",
+);
 
 const evidence = ref(null);          // 这次调试的完整结果体（按任务号懒取）
 const evidenceLoading = ref(false);
@@ -438,6 +461,10 @@ const evidenceStepName = computed(() => EVIDENCE_STEP[props.activeRuleTab] || ""
 const evidenceJobId = computed(
   () => String((workspace.state.debug || {}).jobId || ""),
 );
+/** 这次调试实际会发的请求（后端 RequestIdentity；仅本机引擎有）。 */
+const evidenceRequest = computed(() => (evidence.value && evidence.value.request) || null);
+const evidenceRequestHeaders = computed(() =>
+  Object.keys((evidenceRequest.value && evidenceRequest.value.headers) || {}).join("、"));
 
 async function loadEvidence() {
   const jobId = evidenceJobId.value;
@@ -470,9 +497,8 @@ async function loadEvidence() {
 
 //: 换材料才重取：本机引擎看任务号；连 App 没有任务号，靠工作区材料换新（壳写完即换对象）
 watch(() => [evidenceJobId.value, workspace.state.debug], loadEvidence, { immediate: true });
-//: 「下一步做什么」跟着这一步、这份材料变（只在正文步有）
-watch([() => props.activeRuleTab, evidenceJobId,
-       () => String((evidence.value || {}).source || "")], () => {
+//: 「下一步做什么」跟着这一步、这份材料变（判据每步都问，按钮看 fix.kind）
+watch([() => props.activeRuleTab, evidenceJobId, evidence], () => {
   void loadPlan();
 });
 
@@ -580,25 +606,79 @@ const evidencePage = computed(() => {
   ) || null;
 });
 
-//: 「这一步的材料要渲染后才能读」——判据来自后端（`pages[].material_verdict`），
-//: 前端只据此给动作，不按层码自己解释（AGENTS #24：后端出缺口，消费侧取词）。
-const renderNeeded = computed(
-  () => String((evidencePage.value || {}).material_verdict || "") === "needs_render",
-);
-const canRenderStep = computed(
-  () => renderNeeded.value && !!evidenceJobId.value && !!evidenceStepName.value,
-);
+/** 点「自动修复」：提交修复任务；候选与结论走任务事件流，终态按补丁落草稿（不保存）。 */
+const { watchJob } = useJobs();
+let stopAutofixWatch = null;
 
-/** 点「带渲染调试」= 用 **webView 那条 key 再跑一次这一步的调试**（与「从〈段〉开始调试」同一条链）。
- *  跑完由壳写入新任务号，证据面板按任务号重取——不篡改旧任务的结果，也不改任何规则。 */
-function doRenderStep() {
-  const stage = evidenceStepName.value;
-  const url = stepUrlOf(stage, debugSources.value);
-  if (!stage || !url) {
-    const word = STEP_LABELS[stage] || stage || "这一步";
-    return ElMessage.warning(`${word}还没有可用的页面地址：先跑一次调试`);
+function applyRepairResult(result) {
+  const status = String((result && result.status) || "");
+  if (status === "applied" && Array.isArray(result.patches)) {
+    for (const p of result.patches) {
+      const path = String((p && p.path) || "");
+      if (!path) continue;
+      const after = String((p && p.after) ?? "");
+      if (after !== String(pathValue(path) || "")) props.updateField(path, after);
+    }
+    const passed = Object.keys(result.candidate || {}).join("/");
+    autofixHint.value = passed ? "已通过：" + passed : "已通过并写回草稿";
+    return;
   }
-  return debugRun({ target: STEP_TARGETS[stage], query: url, render: true });
+  // 原因原样带到界面（AGENTS #4）；后端对每种非 applied 都给了 reason
+  autofixHint.value = String((result && result.reason) || status || "");
+}
+
+async function runAutofix() {
+  if (autofixLoading.value) return;
+  const stage = evidenceStepName.value;
+  if (!stage || !evidenceJobId.value) return;
+  if (stopAutofixWatch) { stopAutofixWatch(); stopAutofixWatch = null; }
+  autofixLoading.value = true;
+  autofixHint.value = "";
+  let jobId = "";
+  try {
+    const submitted = await repair({
+      source: props.form,
+      stage,
+      debug_job_id: evidenceJobId.value,
+      keyword: debugQuery.value,
+    });
+    jobId = String((submitted && submitted.job_id) || "");
+  } catch (e) {
+    autofixHint.value = String((e && e.message) || e);
+    autofixLoading.value = false;
+    return;
+  }
+  if (!jobId) {
+    autofixHint.value = "没有拿到任务号，修复没跑起来";
+    autofixLoading.value = false;
+    return;
+  }
+  stopAutofixWatch = watchJob(jobId, async (state) => {
+    const status = String((state && state.job && state.job.status) || "");
+    if (!["done", "failed", "cancelled", "unknown"].includes(status)) return;
+    if (stopAutofixWatch) { stopAutofixWatch(); stopAutofixWatch = null; }
+    try {
+      const detail = await getJobDetail(jobId);
+      const result = (detail && detail.result) || null;
+      const jobStatus = String((detail && detail.status) || status);
+      if (result && jobStatus === "done") {
+        applyRepairResult(result);
+      } else if (["pending", "running", "cancel_requested"].includes(jobStatus)) {
+        autofixHint.value = "修复任务还在跑（" + jobStatus + "）：稍后到任务明细看结论";
+      } else {
+        autofixHint.value = String(
+          (state && state.job && state.job.error)
+          || (detail && detail.error)
+          || (result && result.reason)
+          || jobStatus
+        );
+      }
+    } catch (e) {
+      autofixHint.value = "修复结果读取失败：" + String((e && e.message) || e);
+    } finally {
+      autofixLoading.value = false;
+    }
+  });
 }
 
 //: 工作区记着的**调试材料**（壳打开时查、调试跑完写入）。材料行与「去调试」读它
@@ -698,7 +778,7 @@ onMounted(() => {
       <RunFacts :page="evidencePage" :run="evidence" :material="material" />
       <div class="pane-split__row">
         <div class="pane-split__main">
-          <!-- 下一步做什么：判据在后端，这里只渲染后端给的那一句（只在正文步有） -->
+          <!-- 下一步做什么：判据在后端；那句话只在正文步摊开，判据失败照实说 -->
           <p v-if="planLine" class="rule-plan">{{ planLine.text }}</p>
           <p v-else-if="planError" class="rule-plan muted">{{ planError }}</p>
           <el-form :label-width="isMobile ? 'auto' : '96px'"
@@ -797,12 +877,16 @@ onMounted(() => {
                        @click="aiFillStep">
               AI 补全
             </el-button>
+            <span v-if="aiHint" class="muted">{{ aiHint }}</span>
             <el-button v-if="canProbeImages" size="small" :loading="imageProbeLoading"
                        @click="runImageProbe(true)">检查图片地址</el-button>
-            <!-- 材料判「先渲染」时的动作：与「检查图片地址」同一条操作栏（用 webView 再跑一次这一步的调试，不改规则） -->
-            <el-button v-if="canRenderStep" size="small" :loading="running"
-                       title="这一页要渲染后才有内容：用 webView 再跑一次这一步的调试（不改任何规则）"
-                       @click="doRenderStep">带渲染调试</el-button>
+            <!-- 判据说「下一步是换请求条件」才出现：提交修复任务，候选逐个过引擎复核，
+                 终态补丁落草稿。选项语法（charset/webView/请求头）不进界面文案。 -->
+            <el-button v-if="canAutofix && !!evidenceJobId && !!evidenceStepName" size="small"
+                       :loading="autofixLoading"
+                       title="引擎复核通过才写回草稿"
+                       @click="runAutofix">自动修复</el-button>
+            <span v-if="autofixHint" class="muted">{{ autofixHint }}</span>
             <!-- 起跑点：主按钮 = 「从搜索开始调试」（最常用，点一次就到）；
                  右侧箭头展开四项 = App 的 key 语法那四档。主按钮**固定这个文案**，不随选中段变
                  （同一位置变含义是踩过的坑）。名字负责指起点，悬停补「会跑到哪」。 -->
@@ -832,6 +916,13 @@ onMounted(() => {
              数据是**同一次调试的结果体**（按任务号懒取）；没有材料时这里只说缺什么，
              不去另抓页面。与上次相比的差异只出现在步骤条的芯片上，这里不再复述一遍。 -->
         <aside v-if="evidenceJobId" class="pane-split__aside rule-evidence">
+          <div v-if="evidenceRequest" class="rule-request muted">
+            本次请求：{{ evidenceRequest.method }} {{ evidenceRequest.url }}
+            <span v-if="evidenceRequest.charset"> · {{ evidenceRequest.charset }}</span>
+            <span v-if="evidenceRequest.web_view"> · webView</span>
+            <template v-if="evidenceRequest.body"><br />body：{{ evidenceRequest.body }}</template>
+            <template v-if="evidenceRequestHeaders"><br />headers：{{ evidenceRequestHeaders }}</template>
+          </div>
           <EvidencePanel
             ref="evidenceRef"
             :step="evidenceStep"
@@ -873,6 +964,13 @@ onMounted(() => {
   border: 1px solid var(--app-border-light);
   border-radius: 6px;
 }
+.rule-request {
+  margin: 0 0 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
 /* 「下一步做什么」那一行：判据在后端，这里只摆那一句 */
 .rule-plan {
   margin: 0 0 8px;
@@ -889,6 +987,9 @@ onMounted(() => {
   background: var(--el-fill-color-lighter, #fafafa);
   border: 1px solid var(--el-border-color-lighter, #ebeef5);
   border-radius: 4px;
+}
+.rule-runbar .el-button {
+    margin-left: 0;
 }
 /* 字段标签旁的说明图标：恒显示（说明是常态，警告是例外），黄=漫画源未选 FULL */
 .rule-help {

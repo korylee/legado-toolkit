@@ -16,7 +16,7 @@
   3. 其余（没有该事实 / 代理不可用）走直连。
 
 没有 `proxy_required` 事实时按直连走；若这次真的传输层失败，直连后再用代理重跑一次
-（`backend.jobs.jvm_exec` 的代理重试，判据 :func:`transport_failure`）——不靠预知，靠结果自纠。
+（批量校验与生成链都经 :func:`retry_proxy`，判据 :func:`transport_failure`）——不靠预知，靠结果自纠。
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from __future__ import annotations
 import re
 import socket
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Tuple
 from urllib.parse import urlsplit
 
 from core.settings_store import resolve_proxy
@@ -108,3 +108,15 @@ def proxy_for_source(source: Any, payload_proxy: Any = "") -> str:
     if not proxy:
         return ""
     return proxy if proxy_reachable(proxy) else ""
+
+
+def retry_proxy() -> str:
+    """直连失败后拿哪个代理重试；``off`` 或不可用 → 空串（不重试）。
+
+    这是「重试也不能偷偷用代理」的唯一判据：批量校验与生成链都从这里取，
+    别在调用点各自再判一次 ``proxy_mode``——那种复制会漏（生成链就漏过一次）。
+    """
+    if proxy_mode() == "off":
+        return ""
+    proxy = resolve_proxy()
+    return proxy if proxy and proxy_reachable(proxy) else ""

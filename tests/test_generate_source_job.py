@@ -111,7 +111,7 @@ class GenerateFailureTests(unittest.TestCase):
              mock.patch.object(gen, "read_material",
                                new=mock.AsyncMock(return_value=_material())), \
              mock.patch.object(gen, "plan_stage", new=mock.AsyncMock(
-                 return_value=gen.StageFill({}, [], "缺少目标材料"))):
+                 return_value=stage_pipeline.StageFill({}, [], "缺少目标材料"))):
             out = asyncio.run(gen.run_generate_job("reason", _Store(), {
                 "url": "https://example.com/s?q=x", "keyword": "x", "source": dict(SOURCE)}))
         self.assertFalse(out["passed"])
@@ -207,9 +207,10 @@ class ProxyRetryTests(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = pathlib.Path(tmp)
+            first_proxy = mock.Mock(return_value="")
             with mock.patch("core.jvm_debug.run_jvm_debug", fake_debug), \
-                    mock.patch("backend.jobs.debug_materials.engine_proxy",
-                               lambda **kw: ""), \
+                    mock.patch("backend.jobs.engine_verify.engine_proxy", first_proxy), \
+                    mock.patch("core.proxy_policy.proxy_mode", return_value="auto"), \
                     mock.patch("core.settings_store.resolve_proxy",
                                lambda: "http://127.0.0.1:7890"), \
                     mock.patch("core.proxy_policy.proxy_reachable", lambda p: True):
@@ -218,10 +219,36 @@ class ProxyRetryTests(unittest.IsolatedAsyncioTestCase):
             events = [json.loads(line) for line in
                       (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
                       if line.strip()]
+        # patch 面必须就是实现实际读的那个符号：换成别的名字/位置，这里会红
+        self.assertTrue(first_proxy.called)
         self.assertEqual(calls, ["", "http://127.0.0.1:7890"])
         self.assertEqual(out["steps"][0]["verdict"], "pass")
         self.assertTrue(any(e.get("entity") == "stage" and e.get("to") == "debug_retry"
                             for e in events))
+
+    async def test_proxy_mode_off_skips_the_retry(self):
+        calls = []
+
+        def fake_debug(source, key, timeout=None, keep_run_dir=False, job_id="", proxy=""):
+            calls.append(proxy)
+            return {"steps": [{"name": "bookUrl", "verdict": "fail",
+                               "detail": "java.net.SocketTimeoutException: Connect timed out"}],
+                    "pages": []}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = pathlib.Path(tmp)
+            with mock.patch("core.jvm_debug.run_jvm_debug", fake_debug), \
+                    mock.patch("core.settings_store.resolve_proxy",
+                               lambda: "http://127.0.0.1:7890"), \
+                    mock.patch("core.proxy_policy.proxy_mode", return_value="off"), \
+                    mock.patch("core.proxy_policy.proxy_reachable", lambda p: True):
+                await gen._debug_once(SOURCE, "https://example.com", "bookUrl",
+                                      5, "t", run_dir)
+            events = [json.loads(line) for line in
+                      (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+                      if line.strip()]
+        self.assertEqual(calls, [""], "用户关掉代理后，重试也不能偷偷用")
+        self.assertFalse(any(e.get("to") == "debug_retry" for e in events))
 
 
 class ListArbiterFillTests(unittest.TestCase):
@@ -355,10 +382,10 @@ class TocProvisionalFlowTests(unittest.TestCase):
         content = self._res("content", {}, "https://example.com/chapter/1")
         rows = [{"field": "chapter_list", "rule": "ul.chapter > li"}]
         fills = [
-            gen.StageFill(search, [{"field": "book_list", "rule": "ul > li"}], verified=True),
-            gen.StageFill(book, [{"field": "name", "rule": "h1@text"}], verified=True),
-            gen.StageFill(toc, rows, verified=True, provisional=True),
-            gen.StageFill(content, [{"field": "content", "rule": "@js:result"}], verified=True),
+            stage_pipeline.StageFill(search, [{"field": "book_list", "rule": "ul > li"}], verified=True),
+            stage_pipeline.StageFill(book, [{"field": "name", "rule": "h1@text"}], verified=True),
+            stage_pipeline.StageFill(toc, rows, verified=True, provisional=True),
+            stage_pipeline.StageFill(content, [{"field": "content", "rule": "@js:result"}], verified=True),
         ]
 
         def expect(out, events):
@@ -379,13 +406,13 @@ class TocProvisionalFlowTests(unittest.TestCase):
         rows = [{"field": "chapter_list", "rule": "ul.chapter > li"}]
         alt_rows = [{"field": "chapter_list", "rule": "ul.real > li"}]
         fills = [
-            gen.StageFill(search, [{"field": "book_list", "rule": "ul > li"}], verified=True),
-            gen.StageFill(book, [{"field": "name", "rule": "h1@text"}], verified=True),
-            gen.StageFill(toc, rows, verified=True, provisional=True,
+            stage_pipeline.StageFill(search, [{"field": "book_list", "rule": "ul > li"}], verified=True),
+            stage_pipeline.StageFill(book, [{"field": "name", "rule": "h1@text"}], verified=True),
+            stage_pipeline.StageFill(toc, rows, verified=True, provisional=True,
                           alternatives=(alt_rows,)),
-            gen.StageFill(content, [{"field": "content", "rule": "@js:result"}], verified=False),
-            gen.StageFill(content, [], "重试无规则"),
-            gen.StageFill(content, [{"field": "content", "rule": "@js:result"}], verified=True),
+            stage_pipeline.StageFill(content, [{"field": "content", "rule": "@js:result"}], verified=False),
+            stage_pipeline.StageFill(content, [], "重试无规则"),
+            stage_pipeline.StageFill(content, [{"field": "content", "rule": "@js:result"}], verified=True),
         ]
 
         def expect(out, events):

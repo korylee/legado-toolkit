@@ -548,7 +548,7 @@ def preselect(
                 "没法按样本比：点一次 AI，或直接用引擎验"
             )
             return out
-        out["reason"] = "候选报的样本和 App 实测值都对不上"
+        out["reason"] = "候选报的样本和 App 实测值都对不上：点一次 AI，或直接用引擎验"
         return out
     if not any(r["strong"] for r in scored):
         # 只有「包含」没有「完全相等」→ 基线里没有真正的值，撑不起挑一条的结论。

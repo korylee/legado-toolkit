@@ -948,11 +948,17 @@ object BrowserBridge {
                         onDrop?.invoke("limit")
                         continue
                     }
+                    val hdr = req.optJSONObject("headers")
+                    val headers = LinkedHashMap<String, String>()
+                    if (hdr != null) {
+                        for (k in hdr.keys()) headers[k] = hdr.optString(k, "")
+                    }
                     val item = mutableMapOf<String, Any?>(
                         "requestId" to id,
                         "url" to req.optString("url"),
                         "method" to req.optString("method", "GET"),
                         "post_data" to req.optString("postData", ""),
+                        "headers" to headers,
                         "status" to 0,
                         "mime" to "",
                     )

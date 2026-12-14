@@ -476,6 +476,18 @@ class ImageProbeRequest(BaseModel):
     required_header: Dict[str, str] = Field(default_factory=dict)
 
 
+class RepairRequest(BaseModel):
+    """提交一次修复任务：给源+stage+调试任务号，后台跑诊断/候选/复核并出事件。"""
+
+    source: Dict[str, Any] = Field(default_factory=dict)
+    stage: str = ""
+    debug_job_id: str
+    keyword: str = ""
+    timeout: int = 0
+    cookie: str = ""
+    proxy: str = ""
+
+
 class RuleTryRequest(BaseModel):
     """轻量验证（rule_try）的输入：**只报引用**——材料从任务行取（同 `/agent-loop`）。
 
