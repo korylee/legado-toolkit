@@ -12,6 +12,11 @@ test("状态事件按实体/to 取词", () => {
                "正文 · 没过：x");
   assert.equal(formatTimelineEvent(J("material", "rendered", {}, "content")).tone, "info");
   assert.equal(formatTimelineEvent(J("chunk", "failed", { index: 1, reason: "x" })).tone, "error");
+  assert.equal(formatTimelineEvent(
+    J("engine", "stage", { status: "done", cost_sec: 10.79 }, "daemon_request"),
+  ).text, "引擎：常驻引擎校验 · 10.79 秒");
+  assert.equal(formatTimelineEvent(J("engine", "stage", { cost_sec: 2 }, "queue_wait")).text,
+               "引擎：等待空闲引擎 · 2 秒");
 });
 
 test("失败源一行：名字优先、理由收尾", () => {

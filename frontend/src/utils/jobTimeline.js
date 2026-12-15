@@ -21,6 +21,12 @@ const DEBUG_CODE_TEXT = {
   5: "事件流截断",
 };
 
+// 「引擎阶段」的取词（jvm_exec 的 engine.stage 事件）：事件码在 ev.stage，不在 data 里。
+const ENGINE_STAGE_TEXT = {
+  daemon_request: "常驻引擎校验",
+  queue_wait: "等待空闲引擎",
+};
+
 const secText = (v) => (v != null ? `${v} 秒` : "");
 
 const JOB_EVENT_TEXT = {
@@ -119,7 +125,13 @@ function formatStateEvent(ev, opts = {}) {
     if (to === "preparing") return { text: "准备引擎", tone: "info" };
     if (to === "prepared") return { text: "引擎就绪", tone: "info" };
     if (to === "waiting") return { text: `等待引擎${sec(data.elapsed_sec)}`, tone: "info" };
-    if (to === "stage") return { text: `引擎：${data.stage || ""}`, tone: "info" };
+    if (to === "stage") {
+      const detail = [
+        ENGINE_STAGE_TEXT[ev.stage] || ev.stage || "",
+        data.cost_sec != null ? sec(data.cost_sec) : "",
+      ].filter(Boolean).join(" · ");
+      return { text: `引擎：${detail}`, tone: "info" };
+    }
   }
   if (entity === "chunk") {
     if (to === "running") return { text: `第 ${(data.index ?? 0) + 1} 块开始`, tone: "info" };
