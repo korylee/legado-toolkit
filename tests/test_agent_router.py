@@ -12,7 +12,7 @@ class AgentRouterTests(unittest.TestCase):
         context = {
             "layer": layer,
             "target": {"step": "content", "want": "text"},
-            "capabilities": {"jvm_debug": True, "app_debug": True},
+            "capabilities": {"jvm_debug": True},
             "evidence_refs": [{"id": "evidence-001"}],
         }
         context.update(changes)
@@ -31,11 +31,11 @@ class AgentRouterTests(unittest.TestCase):
         self.assertEqual(plan["reason_code"], "unsupported_layer")
         self.assertIsNone(plan["proposal"])
 
-    def test_l1_candidate_uses_app_when_jvm_is_unavailable(self):
-        plan = route_agent_context(self._context("L1", capabilities={"app_debug": True}, candidates=[
+    def test_l1_candidate_without_engine_verifies_with_user(self):
+        plan = route_agent_context(self._context("L1", capabilities={}, candidates=[
             {"kind": "text", "rule": ".content"},
         ]))
-        self.assertEqual(plan["verification"]["method"], "app")
+        self.assertEqual(plan["verification"]["method"], "user")
 
     def test_l3_runtime_plan_names_the_field_to_inspect(self):
         plan = route_agent_context(self._context("L3", runtime={
@@ -50,11 +50,11 @@ class AgentRouterTests(unittest.TestCase):
         self.assertEqual(plan["action"], "ask_user")
         self.assertEqual(plan["reason_code"], "insufficient_evidence")
 
-    def test_l4_network_plan_uses_app_verification_when_available(self):
-        plan = route_agent_context(self._context("L4", capabilities={"app_debug": True}, network=[
+    def test_l4_network_plan_uses_jvm_verification_when_available(self):
+        plan = route_agent_context(self._context("L4", network=[
             {"method": "GET", "path_shape": "/api/books", "status": 200},
         ]))
-        self.assertEqual(plan["verification"]["method"], "app")
+        self.assertEqual(plan["verification"]["method"], "jvm")
 
         plan = route_agent_context(self._context("L1", candidates=[
             {"kind": "text", "rule": ".content", "count": 2},
@@ -87,11 +87,14 @@ class AgentRouterTests(unittest.TestCase):
         self.assertEqual(plan["action"], "inspect_runtime")
         self.assertEqual(plan["reason_code"], "needs_runtime")
 
-    def test_l3_prefers_app_before_jvm_without_runtime_material(self):
+    def test_l3_uses_jvm_debug_without_runtime_material(self):
         plan = route_agent_context(self._context("L3"))
-        self.assertEqual(plan["action"], "run_app_debug")
-        self.assertEqual(plan["reason_code"], "needs_app_debug")
-        self.assertEqual(plan["verification"]["method"], "app")
+        self.assertEqual(plan["action"], "run_jvm_debug")
+        self.assertEqual(plan["reason_code"], "needs_jvm_debug")
+        self.assertEqual(plan["verification"]["method"], "jvm")
+        fallback = route_agent_context(self._context("L3", capabilities={}))
+        self.assertEqual(fallback["action"], "ask_user")
+        self.assertEqual(fallback["verification"]["method"], "user")
 
     def test_l4_network_evidence_is_only_api_candidate_route(self):
         plan = route_agent_context(self._context("L4", network=[
@@ -108,7 +111,7 @@ class AgentRouterTests(unittest.TestCase):
 
     def test_l5_always_requires_user_session_choice(self):
         plan = route_agent_context(self._context("L5", capabilities={
-            "jvm_debug": True, "app_debug": True, "login_context": True,
+            "jvm_debug": True, "login_context": True,
         }))
         self.assertEqual(plan["action"], "ask_user")
         self.assertEqual(plan["reason_code"], "needs_login")

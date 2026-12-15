@@ -33,11 +33,11 @@ class AgentContextTests(unittest.TestCase):
         context = build_agent_context({
             "layer": "L2",
             "page": {"stats": {"images": 3}, "container": "empty-image-container"},
-            "capabilities": {"jvm_debug": True, "app_debug": False, "unexpected": True},
+            "capabilities": {"jvm_debug": True, "app_debug": True, "unexpected": True},
         })
         self.assertEqual(context["facts"]["container"], "empty-image-container")
         self.assertEqual(context["facts"]["available_engines"], {
-            "jvm_debug": True, "app_debug": False,
+            "jvm_debug": True,
         })
 
     def test_l3_excludes_ciphertext_and_keeps_runtime_shape(self):

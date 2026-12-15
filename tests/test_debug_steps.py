@@ -1,27 +1,19 @@
 # -*- coding: utf-8 -*-
-"""连 App 调试：事件流 → steps[] 的聚合，以及 WS 客户端。
+"""调试结果步骤构造：事件流 → steps[] 的聚合与页面补抓。
 
-**不连真 App**：
-  - 聚合逻辑做成纯函数 ``build_steps``，直接喂事件文本（本文件大半用例）
-  - WS 客户端用一个**标准库手写的假服务端**（只做握手 + 推文本帧 + close），
-    钉住「请求体长什么样」「事件怎么收」「分帧/ping/close 怎么处理」
-
-样本取自实测抓下来的真实事件流（含 ``[mm:ss.SSS]`` 前缀）。
+聚合逻辑做成纯函数 ``build_steps``，直接喂事件文本；样本取自实测抓下来的
+真实事件流（含 ``[mm:ss.SSS]`` 前缀）。
 """
 
-import json
-import socket
-import struct
-import threading
 import unittest
 from unittest.mock import patch
 
 from core import quality as Q
-from core.app_debug import (
+from core.debug_steps import (
     EMPTY_CONTENT_REASON, RENDER_FAIL_TODO,
     engine_pages,
-    MAX_MATCHED_CHARS, MAX_PAGES, PAGE_IDS, build_steps, collect_debug_events,
-    fetch_debug_pages, matched_map, run_app_debug, structured_map,
+    MAX_MATCHED_CHARS, MAX_PAGES, PAGE_IDS, build_steps,
+    fetch_debug_pages, matched_map, structured_map,
 )
 from core.fetch import Fetched
 
@@ -190,7 +182,7 @@ class MatchedHtmlTests(unittest.TestCase):
         self.assertEqual(step_of(steps, "toc")["matched_html"], "")
 
     def test_bookinfo_field_keys_absent_means_empty(self):
-        """引擎没记字段子键（设备通道 / 旧侧车）：详情段命中照旧是空串，不报错。"""
+        """引擎没记字段子键（旧侧车）：详情段命中照旧是空串，不报错。"""
         steps = build_steps(SAMPLE, matched={self.TOC_URL: {"toc": "<li></li>"}})
         self.assertEqual(step_of(steps, "bookUrl")["matched_html"], "")
 
@@ -208,7 +200,7 @@ class RuntimeMapTests(unittest.TestCase):
     CONTENT_URL = "https://a.com/book/1/c1.html"
 
     def test_hangs_on_content_step_only(self):
-        from core.app_debug import runtime_map
+        from core.debug_steps import runtime_map
         steps = build_steps(EMPTY_CONTENT_SAMPLE,
                             runtime=runtime_map(dict(self.SHAPE)))
         content = step_of(steps, "content")
@@ -219,7 +211,7 @@ class RuntimeMapTests(unittest.TestCase):
                 self.assertNotIn("runtime", s)
 
     def test_bad_shape_is_dropped_whole(self):
-        from core.app_debug import runtime_map
+        from core.debug_steps import runtime_map
         with patch("sys.stderr") as err:
             self.assertEqual(runtime_map("nope"), {})
             self.assertEqual(runtime_map(123), {})
@@ -234,7 +226,7 @@ class RuntimeMapTests(unittest.TestCase):
         cache/source/java）。这里钉两件事——值不带出去；「只列了前 N 个」不能被读成
         「页面只有 N 个」。
         """
-        from core.app_debug import RUNTIME_GLOBALS_MAX, runtime_map
+        from core.debug_steps import RUNTIME_GLOBALS_MAX, runtime_map
         raw = {"params_type": "[object Undefined]",
                "globals": [
                    {"name": "pageData", "type": "[object Object]",
@@ -260,7 +252,7 @@ class RuntimeMapTests(unittest.TestCase):
 
     def test_empty_globals_is_not_the_same_as_collection_failure(self):
         """空清单 ≠ 采集失败（AGENTS #12）：前者没有 `fails`，后者有。"""
-        from core.app_debug import runtime_map
+        from core.debug_steps import runtime_map
         self.assertNotIn("globals", runtime_map({"globals": []}))
         self.assertNotIn("fails", runtime_map({"globals": []}))
 
@@ -271,7 +263,7 @@ class RuntimeMapTests(unittest.TestCase):
         实测该页 9 条候选里 CryptoJS / jQuery / chrome 是方法袋（自有键几乎全是函数），
         `params` / `imgs` 是值袋。
         """
-        from core.app_debug import data_likeness, rank_globals
+        from core.debug_steps import data_likeness, rank_globals
         data_arr = {"name": "imgs", "type": "[object Array]", "count": 137}
         data_obj = {"name": "params", "type": "[object Object]", "fn": 0,
                     "keys": ["chapter_images", "host"]}
@@ -295,7 +287,7 @@ class RuntimeMapTests(unittest.TestCase):
 
     def test_oversized_keys_are_clipped(self):
         """键名列表带上界（RUNTIME_KEYS_MAX）：防御手改侧车，正常采集远小于它。"""
-        from core.app_debug import RUNTIME_KEYS_MAX, runtime_map
+        from core.debug_steps import RUNTIME_KEYS_MAX, runtime_map
         raw = {"params_type": "[object Object]",
                "keys": ["k%d" % i for i in range(RUNTIME_KEYS_MAX + 10)]}
         self.assertEqual(len(runtime_map(raw)["keys"]), RUNTIME_KEYS_MAX)
@@ -303,14 +295,14 @@ class RuntimeMapTests(unittest.TestCase):
     def test_collection_failures_pass_through(self):
         """Kotlin 记的采集失败随 fails 键带出（AGENTS #4）：没有它，「params 未就绪」
         与「不是正文页」在侧车上分不开。"""
-        from core.app_debug import runtime_map
+        from core.debug_steps import runtime_map
         raw = {"fails": ["形状表达式没跑成（ReferenceError: params is not defined）"]}
         self.assertEqual(runtime_map(raw)["fails"], raw["fails"])
 
     def test_secret_looking_key_names_are_dropped(self):
         """键名疑似密钥的丢弃（与 core.agent_context.SECRET_KEY_RE 同一判据）：
         侧车可能被手改，键名列表也不该把 token/cookie 这类名字带出去。"""
-        from core.app_debug import runtime_map
+        from core.debug_steps import runtime_map
         out = runtime_map({"params_type": "[object Object]",
                            "keys": ["chapter_images", "access_token", "sign"]})
         self.assertEqual(out["keys"], ["chapter_images", "sign"])
@@ -324,13 +316,13 @@ class StructuredMapTests(unittest.TestCase):
     """
 
     def test_clip_over_long_values_with_note(self):
-        from core.app_debug import STRUCTURED_STR_MAX
+        from core.debug_steps import STRUCTURED_STR_MAX
         got = structured_map({"steps": {"content": {"content": "字" * (STRUCTURED_STR_MAX + 1000)}}})
         self.assertLess(len(got["content"]["content"]), STRUCTURED_STR_MAX + 100)
         self.assertIn("已截断", got["content"]["content"])
 
     def test_items_are_clipped_per_field(self):
-        from core.app_debug import STRUCTURED_STR_MAX
+        from core.debug_steps import STRUCTURED_STR_MAX
         got = structured_map({"steps": {"search": {
             "items": [{"name": "甲" * (STRUCTURED_STR_MAX + 1000)}]}}})
         self.assertIn("已截断", got["search"]["items"][0]["name"])
@@ -426,7 +418,7 @@ class TestSegmenting(unittest.TestCase):
         self.assertEqual(step_of(steps, "content")["page_id"], "chapter")
 
     def test_matched_html_is_always_empty(self):
-        """App 只推文本，不给 HTML——这个字段恒为空串（抽屉据此显示空状态）。"""
+        """事件流只有文本，不给 HTML——这个字段恒为空串（抽屉据此显示空状态）。"""
         for s in build_steps(SAMPLE):
             self.assertEqual(s["matched_html"], "")
 
@@ -592,8 +584,8 @@ class TestEmptyAndError(unittest.TestCase):
     def test_error_line_with_time_prefix(self):
         """事件带 ``[mm:ss.SSS]`` 前缀时，错误判定要**剥完前缀再判**。
 
-        连 App 与我们自己的 JVM 通道（S5-A1）都是这个形态：`Debug.log` 把时间前缀
-        加在 message 上。前缀没剥就 startswith，异常行会被读成正常。
+        调试事件都是这个形态：`Debug.log` 把时间前缀加在 message 上。
+        前缀没剥就 startswith，异常行会被读成正常。
         """
         events = [
             "︾开始解析正文页",
@@ -660,7 +652,7 @@ class TestFetchPages(unittest.TestCase):
 
     def test_pages_have_the_judgement_shape(self):
         steps = self._steps()
-        with patch("core.app_debug.fetch_ex", side_effect=fake_fetch):
+        with patch("core.debug_steps.fetch_ex", side_effect=fake_fetch):
             pages = fetch_debug_pages(steps)
         self.assertEqual([p["id"] for p in pages], ["search", "detail", "chapter"])
         self.assertEqual(len(pages), MAX_PAGES)
@@ -684,7 +676,7 @@ class TestFetchPages(unittest.TestCase):
             return Fetched("<html>x</html>", False, "")
 
         src = {"header": '{"Referer":"https://a.com/"}', "charset": "gbk"}
-        with patch("core.app_debug.fetch_ex", side_effect=spy):
+        with patch("core.debug_steps.fetch_ex", side_effect=spy):
             fetch_debug_pages(steps, src)
         self.assertEqual(seen["headers"], {"Referer": "https://a.com/"})
         self.assertEqual(seen["charset"], "gbk")
@@ -698,7 +690,7 @@ class TestFetchPages(unittest.TestCase):
             raise OSError("连接超时")
 
         steps = self._steps()
-        with patch("core.app_debug.fetch_ex", side_effect=boom):
+        with patch("core.debug_steps.fetch_ex", side_effect=boom):
             pages = fetch_debug_pages(steps)
         self.assertEqual(pages, [])
         search = step_of(steps, "search")
@@ -709,7 +701,7 @@ class TestFetchPages(unittest.TestCase):
 
     def test_empty_html_is_not_registered(self):
         """抓回空 HTML 不登记（new_page 的口径），但不报错。"""
-        with patch("core.app_debug.fetch_ex", side_effect=lambda *a, **k: Fetched("", False, "")):
+        with patch("core.debug_steps.fetch_ex", side_effect=lambda *a, **k: Fetched("", False, "")):
             self.assertEqual(fetch_debug_pages(self._steps()), [])
 
     def test_explore_chain_keeps_four_steps_to_three_pages(self):
@@ -721,7 +713,7 @@ class TestFetchPages(unittest.TestCase):
         也最不该丢的正文页。所以「4 个段 → 3 个 id」这件事必须有用例守着。
         """
         steps = build_steps(EXPLORE_SAMPLE)
-        with patch("core.app_debug.fetch_ex", side_effect=fake_fetch):
+        with patch("core.debug_steps.fetch_ex", side_effect=fake_fetch):
             pages = fetch_debug_pages(steps)
         self.assertEqual([p["id"] for p in pages], ["explore", "detail", "chapter"])
         self.assertEqual(len(pages), MAX_PAGES)
@@ -738,7 +730,7 @@ class TestFetchPages(unittest.TestCase):
                 method="GET", body=""):
             return Fetched("<html>x</html>", True, "2026-09-17 16:20:11")
 
-        with patch("core.app_debug.fetch_ex", side_effect=hit):
+        with patch("core.debug_steps.fetch_ex", side_effect=hit):
             pages = fetch_debug_pages(self._steps())
         self.assertIs(pages[0]["cached"], True)
         self.assertEqual(pages[0]["fetched_at"], "2026-09-17 16:20:11")
@@ -749,194 +741,9 @@ class TestFetchPages(unittest.TestCase):
         for s in steps:
             if s["name"] == "toc":
                 s["url"] = "https://www.52shuku.net/toc.html"
-        with patch("core.app_debug.fetch_ex", side_effect=fake_fetch):
+        with patch("core.debug_steps.fetch_ex", side_effect=fake_fetch):
             pages = fetch_debug_pages(steps)
         self.assertEqual([p["id"] for p in pages], ["search", "detail", "chapter"])
-
-
-# ------------------------------------------------------------------ 假 WS 服务端
-
-def _server_frame(payload: bytes, opcode: int = 0x1) -> bytes:
-    """服务端发出的帧**不掩码**。"""
-    n = len(payload)
-    head = struct.pack("!BB", 0x80 | opcode, n) if n < 126 else \
-        struct.pack("!BBH", 0x80 | opcode, 126, n)
-    return head + payload
-
-
-def _read_frame(conn: socket.socket):
-    """读一帧客户端帧（必掩码），返回 (opcode, payload)。"""
-    def _exact(n):
-        buf = b""
-        while len(buf) < n:
-            chunk = conn.recv(n - len(buf))
-            if not chunk:
-                raise ConnectionError("closed")
-            buf += chunk
-        return buf
-
-    h = _exact(2)
-    opcode = h[0] & 0x0F
-    masked = h[1] & 0x80
-    n = h[1] & 0x7F
-    if n == 126:
-        n = struct.unpack("!H", _exact(2))[0]
-    mkey = _exact(4) if masked else b""
-    data = _exact(n) if n else b""
-    if masked:
-        data = bytes(b ^ mkey[i % 4] for i, b in enumerate(data))
-    return opcode, data
-
-
-class FakeDebugServer:
-    """最小 WS 服务端：握手 → 读请求 → 逐条推文本 → 发 ping → 发 close。
-
-    只实现到「够钉住客户端行为」的程度，不追求 RFC 完整性。
-    """
-
-    def __init__(self, messages, ping_first=False):
-        self.messages = messages
-        self.ping_first = ping_first
-        self.request = None                 # 客户端发来的 {"tag","key"}
-        self.sock = socket.socket()
-        self.sock.bind(("127.0.0.1", 0))
-        self.sock.listen(1)
-        self.sock.settimeout(10)
-        self.port = self.sock.getsockname()[1]
-        self.error = None
-        self._thread = threading.Thread(target=self._serve, daemon=True)
-        self._thread.start()
-
-    def _serve(self):
-        try:
-            conn, _ = self.sock.accept()
-            conn.settimeout(10)
-            with conn:
-                head = b""
-                while b"\r\n\r\n" not in head:
-                    head += conn.recv(1)
-                # 客户端只校验首行含 101，Accept 值不必真算
-                conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\n"
-                             b"Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                             b"Sec-WebSocket-Accept: dummy\r\n\r\n")
-                opcode, data = _read_frame(conn)
-                self.request = json.loads(data.decode("utf-8"))
-                if self.ping_first:
-                    conn.sendall(_server_frame(b"", opcode=0x9))
-                    _read_frame(conn)        # 等客户端回 pong
-                for msg in self.messages:
-                    conn.sendall(_server_frame(msg.encode("utf-8")))
-                conn.sendall(_server_frame(b"", opcode=0x8))   # close
-        except Exception as e:                 # pragma: no cover - 只在测试自身出错时
-            self.error = e
-
-    def close(self):
-        try:
-            self.sock.close()
-        except OSError:
-            pass
-        self._thread.join(timeout=5)
-
-
-class TestWebSocketClient(unittest.TestCase):
-    def test_collects_events_and_sends_raw_tag(self):
-        """端到端：tag 原样发出（含尾部斜杠）、事件按序收回、t 用前缀的耗时。"""
-        raw_url = "https://www.52shuku.net/"      # 带尾部斜杠的导入原文
-        server = FakeDebugServer([
-            "[00:00.500]︾开始解析正文页",
-            "[00:01.250]└正文",
-            "[00:02.000]︽正文页解析完成",
-        ])
-        try:
-            events = collect_debug_events("127.0.0.1", raw_url, "我",
-                                          port=server.port, timeout=10)
-        finally:
-            server.close()
-        self.assertIsNone(server.error)
-        # tag 必须原样：规范化（去尾部斜杠）过的话 App 查不到源
-        self.assertEqual(server.request, {"tag": raw_url, "key": "我"})
-        self.assertEqual([e["text"] for e in events],
-                         ["[00:00.500]︾开始解析正文页",
-                          "[00:01.250]└正文",
-                          "[00:02.000]︽正文页解析完成"])
-        self.assertEqual([e["t"] for e in events], [0.5, 1.25, 2.0])
-
-    def test_answers_ping_and_stops_on_close(self):
-        """ping 必须回 pong（否则 App 判死）；收到 close 就停，不空等超时。"""
-        server = FakeDebugServer([
-            "[00:00.100]︾开始解析搜索页",
-            "[00:00.200]︽搜索页解析完成",
-        ], ping_first=True)
-        try:
-            events = collect_debug_events("127.0.0.1", "https://a.com", "我",
-                                          port=server.port, timeout=10)
-        finally:
-            server.close()
-        self.assertIsNone(server.error)
-        self.assertEqual(len(events), 2)
-
-    def test_empty_key_falls_back_to_default(self):
-        """key 为空时补默认值「我」，不让 App 收到空 key。"""
-        server = FakeDebugServer([])
-        try:
-            collect_debug_events("127.0.0.1", "https://a.com", "",
-                                 port=server.port, timeout=10)
-        finally:
-            server.close()
-        self.assertEqual(server.request["key"], "我")
-
-    def test_missing_host_raises_value_error(self):
-        with self.assertRaises(ValueError):
-            collect_debug_events("", "https://a.com", "我", timeout=1)
-
-
-class TestRunAppDebug(unittest.TestCase):
-    def test_success_shape_and_pages(self):
-        """run_app_debug 端到端：形状与判定链一致 + 抓到页面。"""
-        server = FakeDebugServer(SAMPLE)
-        try:
-            with patch("core.app_debug.fetch_ex", side_effect=fake_fetch):
-                out = run_app_debug("127.0.0.1", "https://www.52shuku.net/", "我",
-                                    port=server.port, timeout=10,
-                                    source={"header": '{"Referer":"https://a.com/"}'})
-        finally:
-            server.close()
-        self.assertEqual(out["source"], "app")
-        self.assertEqual(out["error"], "")
-        self.assertTrue(out["all_ok"])
-        self.assertEqual(len(out["events"]), len(SAMPLE))
-        self.assertEqual([s["name"] for s in out["steps"]],
-                         ["search", "bookUrl", "toc", "content"])
-        self.assertEqual([p["id"] for p in out["pages"]],
-                         ["search", "detail", "chapter"])
-
-    def test_connect_failure_returns_readable_error_not_raise(self):
-        """连不上（端口没人听）→ 返回可读 error，不抛异常（接口就不会 500）。"""
-        # 先占一个端口再关掉，拿到一个几乎肯定没人监听的端口号
-        s = socket.socket()
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-        s.close()
-        # 连接超时（`CONNECT_TIMEOUT`，外部边界）桩到 0.3s：本机对「刚关掉的端口」
-        # 要等约 2s 才由系统给出失败（2026-10-28 实测）；这条验的是错误文案，
-        # 不是等待时长——`timeout` 是收帧预算，与连接那一段无关
-        with patch("core.app_debug.CONNECT_TIMEOUT", 0.3):
-            out = run_app_debug("127.0.0.1", "https://a.com", "我", port=port, timeout=2)
-        self.assertEqual(out["steps"], [])
-        self.assertEqual(out["pages"], [])
-        self.assertIn("连不上 App", out["error"])
-        self.assertIn("Web 服务", out["error"])
-
-    def test_zero_events_explains_tag_mismatch(self):
-        """零事件：把「tag 必须用导入原文」这条排查线索写进 error。"""
-        server = FakeDebugServer([])
-        try:
-            out = run_app_debug("127.0.0.1", "https://a.com", "我",
-                                port=server.port, timeout=10)
-        finally:
-            server.close()
-        self.assertIn("bookSourceUrl", out["error"])
-        self.assertEqual(out["steps"], [])
 
 
 class TestQualityNewPageShared(unittest.TestCase):
@@ -1024,7 +831,7 @@ class EnginePagesTests(unittest.TestCase):
         def boom(*a, **kw):
             raise AssertionError("引擎已经给了这一页，不该再发请求")
 
-        with patch("core.app_debug.fetch_ex", side_effect=boom):
+        with patch("core.debug_steps.fetch_ex", side_effect=boom):
             pages = fetch_debug_pages(self._steps(), {},
                                       engine_html={"https://a.com/s": "<html>引擎给的</html>"})
         self.assertEqual(len(pages), 1)
@@ -1032,7 +839,7 @@ class EnginePagesTests(unittest.TestCase):
         self.assertEqual(pages[0]["origin"], "engine")
 
     def test_fallback_still_marks_the_origin_as_ours(self):
-        with patch("core.app_debug.fetch_ex",
+        with patch("core.debug_steps.fetch_ex",
                    side_effect=lambda *a, **k: Fetched("<html>我们抓的</html>", False, "t")):
             pages = fetch_debug_pages(self._steps(), {}, engine_html={})
         self.assertEqual(pages[0]["html"], "<html>我们抓的</html>")
@@ -1120,7 +927,7 @@ class TestEmptyContentFallback(unittest.TestCase):
                         method=method, body=body)
             return Fetched("<html>正文页</html>", False, "")
 
-        with patch("core.app_debug.fetch_ex", side_effect=spy):
+        with patch("core.debug_steps.fetch_ex", side_effect=spy):
             pages = fetch_debug_pages(steps)
         return steps, pages, seen
 
@@ -1176,14 +983,14 @@ class TestEmptyContentFallback(unittest.TestCase):
         self.assertEqual([p["id"] for p in pages], ["detail", "chapter"])
 
     def test_post_body_template_is_skipped_with_note(self):
-        """body 里的模板只有 App（Rhino）求得值：不抓、note 说明，判定不受影响。"""
+        """body 里的模板/JS 只有引擎求得了值：不抓、note 说明，判定不受影响。"""
         sample = list(EMPTY_CONTENT_SAMPLE)
         sample[6] = ("[00:01.100]⇒正文规则为空,使用章节链接:"
                      '/book/1/c1.html,{"method":"POST","body":"kw={{key}}"}')
         steps, pages, seen = self._run(sample)
         content = step_of(steps, "content")
         self.assertTrue(content["has_notes"])
-        self.assertIn("连 App", content["notes"][-1])
+        self.assertIn("未求值的模板/JS", content["notes"][-1])
         self.assertEqual([p["id"] for p in pages], ["detail"])
 
     def test_no_fallback_line_leaves_content_without_page(self):
@@ -1206,7 +1013,7 @@ class HomeEntriesTests(unittest.TestCase):
               "◇书籍总数:4", "︽搜索页解析完成"]
 
     def _steps(self, items):
-        from core.app_debug import build_steps, structured_map
+        from core.debug_steps import build_steps, structured_map
 
         raw = {"steps": {"search": {"total": len(items), "items": items}}}
         return build_steps(self.EVENTS, structured=structured_map(raw))

@@ -1,5 +1,5 @@
-// 调试结果的下一步动作：把 verdict 与当前通道收敛成一个用户可执行动作。
-// 这里只决定动作，不重算规则结论；动态层的真机出口仍由 debugOutlets 负责。
+// 调试结果的下一步动作：把 verdict 与当前运行来源收敛成一个用户可执行动作。
+// 这里只决定动作，不重算规则结论；动态层的本机缺口诊断仍由 debugOutlets 负责。
 import { debugOutletFor } from "./debugOutlets.js";
 import { STEP_LABELS } from "./steps.js";
 
@@ -15,7 +15,7 @@ function lookAction(word) {
 
 /**
  * @param {Object} step 结果体里的一步（`name` 决定动作名里的对象）
- * @param {string} channel jvm / app
+ * @param {string} channel 当前运行来源（jvm）
  * @param {string} layer L1-L5 / ""
  * @param {boolean} stale 规则变更后结论是否过期
  * @returns {{kind: string, label: string} | null}

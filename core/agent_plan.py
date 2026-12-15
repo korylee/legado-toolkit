@@ -21,12 +21,12 @@ from core.agent_actions import fix_kinds, probe_kinds
 #: 缺口码：**元组顺序就是优先级**。前端按这些码取中文句子，契约测试逐码比对。
 #: `no_engine` 压过 `rule_missing`：下一步动作不同才分先后——还没跑时唯一能说的
 #: 是「先跑一次调试」（跑起来才拿得到页面证据，规则空也会被真实验证）；跑过之后
-#: 规则空才是主动作（#24③ 的「全局前置」语义是「换通道白费」，跑调试不是换通道）。
+#: 规则空才是主动作（#24③ 的「全局前置」语义是「规则没写，跑调试也读不出东西」）。
 GAP_CODES = (
     "no_engine",  # 还没有真实引擎结果：后面的判断都无从谈起
     "rule_missing",  # 规则为空：跑过之后它就是第一优先
-    "page_not_recorded",  # App 没为这一步记录页面
-    "no_url",  # App 没请求这一步的页面，也没有可用的章节链接
+    "page_not_recorded",  # 引擎没为这一步记录页面
+    "no_url",  # 引擎没请求这一步的页面，也没有可用的章节链接
     "page_fetch_missing",  # 页面没抓回来
     "webview_unsupported",  # 这一段走的 WebView 能力本机没覆盖：拿不到材料，不是规则错
     "request_condition",  # 编码/渲染/拦截类请求条件失败：换请求条件再复核
@@ -55,7 +55,7 @@ MATERIAL_KINDS = {
     "L5": "session",
 }
 
-#: 需要换通道取材料的缺口：本机引擎拿不到运行时材料的那些
+#: 需要先取证取材料的缺口：本机引擎拿不到运行时材料的那些
 _PROBE_GAPS = frozenset(
     (
         "no_url",
@@ -79,8 +79,8 @@ def _decision_gaps(context: Mapping[str, Any]) -> List[Dict[str, Any]]:
     """按优先级排出缺口（只出码）。顺序即 `GAP_CODES`。
 
     事实分两层：**引擎结果**（`verdict` 非空 = 这一步真的跑过）与**引擎结果里
-    的观测**（页面记录、命中数…）。App 侧事实缺口（页面没记录 / 没有 URL /
-    页面没抓回）只在有引擎结果时判——「还没跑」不是「App 没记录」，没跑的
+    的观测**（页面记录、命中数…）。引擎侧事实缺口（页面没记录 / 没有 URL /
+    页面没抓回）只在有引擎结果时判——「还没跑」不是「引擎没记录」，没跑的
     时候唯一说得出口的缺口是 `no_engine`（AGENTS #12：没给的事实不当成假）。
     """
     layer = str(context.get("layer") or "")
@@ -128,7 +128,7 @@ def _decision_gaps(context: Mapping[str, Any]) -> List[Dict[str, Any]]:
     if _gap == GAP_REQUEST_CONDITION:
         add("request_condition")
     if context.get("webview_unsupported") is True:
-        # 这一段 App 走了 WebView 的某条能力边界，本机引擎**跑不了**它：给换通道的动作，
+        # 这一段撞了本机没覆盖的 WebView 能力边界，本机引擎**跑不了**它：给取证提示，
         # 不给「改规则」。与上面同族——判据只认显式给的事实（读不到 ≠ 有，见文件头约定）
         add("webview_unsupported")
     if context.get("has_wanted") is False:
@@ -203,20 +203,14 @@ def _probe_for(code: str, channel: str,
                capabilities: Optional[Mapping[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """取证动作：本机引擎拿不到材料时怎么再观测一次。
 
-    **本机渲染是 jvm 通道的一种形态**（key 上挂 `{"webView":true}`，见
-    `core.debug_keys.render_key`），不是新通道：所以能力位有 ``webview_runtime``
-    时优先给 ``{"kind":"jvm","render":True}``；App 只在它不可用时作为补充通道
-    （``app_debug``），这也是 App 逐步退场的落点。两者都不具备就不给动作——
-    按钮点了没用等于骗人，原因码由调用方标 ``no_probe_channel``。
-
-    真机已是最后一条通道，所以 `channel == "app"` 时不再给 probe——再给就只剩换回来。
+    **本机渲染是 jvm 调试的一种形态**（key 上挂 `{"webView":true}`，见
+    `core.debug_keys.render_key`），不是另一种调试方式：所以能力位有 ``webview_runtime``
+    时给 ``{"kind":"jvm","render":True}``。不具备就不给动作——按钮点了没用等于骗人，
+    原因码由调用方标 ``no_probe_channel``。
     """
     caps = capabilities if isinstance(capabilities, Mapping) else {}
-    if channel == "jvm" and code in _PROBE_GAPS:
-        if caps.get("webview_runtime"):
-            return {"kind": "jvm", "render": True}
-        if caps.get("app_debug"):
-            return {"kind": "app"}
+    if channel == "jvm" and code in _PROBE_GAPS and caps.get("webview_runtime"):
+        return {"kind": "jvm", "render": True}
     return None
 
 
@@ -283,7 +277,7 @@ def build_plan(
     probe = _probe_for(gap["code"], channel, context.get("capabilities")) if gap else None
     probe_reason = ""
     if gap and probe is None and channel == "jvm" and gap["code"] in _PROBE_GAPS:
-        # 两条取证通道都不具备：不给点了没用的按钮，把原因交给界面取词（AGENTS #4）。
+        # 本机取证能力不具备：不给点了没用的按钮，把原因交给界面取词（AGENTS #4）。
         probe_reason = "no_probe_channel"
     return {
         "layer": layer,

@@ -191,7 +191,7 @@ function structuredFields(name, structured) {
  * 「取到 k / n 个字段」的那半句都要 n 这个分母，而 `structuredFields` 只回非空的那些。
  *
  * 字段集由 `STEP_FIELDS` 定（引擎按同一套解出来的）——**只有拿到 structured 才给表**：
- * 连 App 通道没有 structured，那是「没读到引擎的字段集」，不是「字段全是空的」
+ * 没有 structured（老结果 / 非本机结果）时，那是「没读到引擎的字段集」，不是「字段全是空的」
  * （读不到 ≠ 没有），那种情形返回 null，由调用侧回落事件行里记到的值。引擎**没给这个键**
  * 也不摆那一行（那是这一步不该有它，不是取到空）。
  */

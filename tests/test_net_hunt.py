@@ -133,7 +133,7 @@ class JsonPathTests(unittest.TestCase):
 
 
 class ShapeGateTests(unittest.TestCase):
-    """侧车那个键的形状闸门（`core/app_debug.network_entries`）。
+    """侧车那个键的形状闸门（`core/debug_steps.network_entries`）。
 
     为什么必须另钉：上面那些测试全把 `page_from_engine` 整个换掉了——**闸门就从没被执行过**
     （变异验证抓到的第二个缺口）。而它的失败模式正是「静默」：形状不对时整块丢掉 + 一句日志，
@@ -147,14 +147,14 @@ class ShapeGateTests(unittest.TestCase):
         return item
 
     def test_a_good_entry_is_normalized(self):
-        from core.app_debug import network_entries
+        from core.debug_steps import network_entries
         got = network_entries([self._one()])
         self.assertEqual(got[0]["method"], "POST", "方法统一成大写")
         self.assertEqual(got[0]["status"], 200, "状态码转成整数")
         self.assertEqual(got[0]["body"], '{"a":1}')
 
     def test_bad_shapes_are_dropped_not_crashed(self):
-        from core.app_debug import network_entries
+        from core.debug_steps import network_entries
         self.assertEqual(network_entries("不是数组"), [])
         self.assertEqual(network_entries(None), [])
         self.assertEqual(network_entries([{"no_url": 1}, "garbage"]), [])
@@ -162,7 +162,7 @@ class ShapeGateTests(unittest.TestCase):
                          "body 不是字符串就当没有（别把列表塞进规则材料）")
 
     def test_long_body_is_cut(self):
-        from core.app_debug import MAX_NET_BODY_CHARS, network_entries
+        from core.debug_steps import MAX_NET_BODY_CHARS, network_entries
         got = network_entries([self._one(body="x" * (MAX_NET_BODY_CHARS + 100))])
         self.assertEqual(len(got[0]["body"]), MAX_NET_BODY_CHARS)
 

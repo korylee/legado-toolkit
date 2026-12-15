@@ -47,8 +47,8 @@ def _ok_body():
 
 
 FIELDS = [
-    {"field": "name", "want_label": "书名", "app_values": ["甲书"]},
-    {"field": "author", "want_label": "作者", "app_values": []},
+    {"field": "name", "want_label": "书名", "engine_values": ["甲书"]},
+    {"field": "author", "want_label": "作者", "engine_values": []},
 ]
 
 
@@ -62,18 +62,18 @@ class FragmentPlanTests(unittest.TestCase):
     def test_sections_follow_the_facts(self):
         full = build_batch_prompt({
             "html": HTML, "step": "bookUrl", "step_label": "详情",
-            "fields": [{"field": "name", "want_label": "书名", "app_values": ["甲书"]}],
+            "fields": [{"field": "name", "want_label": "书名", "engine_values": ["甲书"]}],
             "runtimes": [{"name": "params", "type": "[object Object]", "keys": ["a"]}],
             "known_webjs": "var imgs = params.chapter_images;",
             "rule": "class.title@text",
         })
         for header in ("【要的字段】", "【页面 DOM 大纲", "【页面里的全局数据",
-                       "【源里已有的页面脚本", "【App 实测取到的值", "【当前规则】"):
+                       "【源里已有的页面脚本", "【引擎实测取到的值", "【当前规则】"):
             self.assertIn(header, full, "给了这份事实就该出这一段：%s" % header)
         # 只给页面：其余段一律缺席（不造默认值）
         bare = build_batch_prompt({"html": HTML, "step": "bookUrl", "step_label": "详情"})
         for header in ("【要的字段】", "【页面里的全局数据", "【源里已有的页面脚本",
-                       "【App 实测取到的值", "【当前规则】", "【已知的问题】"):
+                       "【引擎实测取到的值", "【当前规则】", "【已知的问题】"):
             self.assertNotIn(header, bare, "没给这份事实就不该出这一段：%s" % header)
         self.assertIn("【页面 DOM 大纲", bare)
 
@@ -94,12 +94,12 @@ class FragmentPlanTests(unittest.TestCase):
         """易变段在最后：它的顺序错了，前缀缓存就吃不到，等于每次改一次规则就全量计费。"""
         prompt = build_batch_prompt({
             "html": HTML, "step": "bookUrl", "step_label": "详情",
-            "fields": [{"field": "name", "want_label": "书名", "app_values": ["甲书"]}],
+            "fields": [{"field": "name", "want_label": "书名", "engine_values": ["甲书"]}],
             "runtimes": [{"name": "params", "type": "[object Object]"}],
             "rule": "class.title@text",
         })
         self.assertGreater(prompt.index("【当前规则】"),
-                           prompt.index("【App 实测取到的值"))
+                           prompt.index("【引擎实测取到的值"))
         self.assertGreater(prompt.index("【当前规则】"), prompt.index("【页面 DOM 大纲"))
 
     def test_empty_values_do_not_produce_a_section(self):
@@ -107,8 +107,8 @@ class FragmentPlanTests(unittest.TestCase):
         prompt = build_batch_prompt({"html": HTML, "step": "bookUrl",
                                      "step_label": "详情",
                                      "fields": [{"field": "name",
-                                                 "app_values": ["  ", None, ""]}]})
-        self.assertNotIn("App 实测取到的值", prompt)
+                                                 "engine_values": ["  ", None, ""]}]})
+        self.assertNotIn("引擎实测取到的值", prompt)
         self.assertNotIn("None", prompt.split("【页面 DOM 大纲")[0])
 
 
@@ -200,11 +200,11 @@ class SuggestManyTests(unittest.TestCase):
         self.assertIn(long, long_prompt)
         self.assertNotIn("脚本已截断", long_prompt)
 
-    def test_app_values_are_not_silently_truncated(self):
+    def test_engine_values_are_not_silently_truncated(self):
         value = "甲" * 600
         prompt = build_batch_prompt({
             "html": HTML, "step": "bookUrl", "step_label": "详情",
-            "fields": [{"field": "name", "want_label": "书名", "app_values": [value]}],
+            "fields": [{"field": "name", "want_label": "书名", "engine_values": [value]}],
         })
         self.assertIn(value, prompt)
         self.assertNotIn("已截断", prompt)

@@ -145,10 +145,10 @@ tests/test_jvm_debug_contract.py
   也没有可落的行，写完读不回来。
 约束：三件一起做才作数——前端加字段行、写入落到 `BookSource.header`、结果里能读回；
   已有过一版只加提示词段落（`_sec_header`），因为无落点已撤掉。触发它的事实要用
-  `core.quality.interstitial_marker`（一份判据），**不是**图片探活（打不开 ≠ 源坏）。「哪一步被拦」这个事实已经在 `core.app_debug` 的
+  `core.quality.interstitial_marker`（一份判据），**不是**图片探活（打不开 ≠ 源坏）。「哪一步被拦」这个事实已经在 `core.debug_steps` 的
   `page_layer` 上判过，别再判第二遍。
 验收：工作台能看到 `header` 行、AI 能提议、写入与读回都通；拦截页那一格给的是动作。
 指针：frontend/src/utils/steps.js（RULE_FIELD_DEFS），core/autofill.py（FILL_SPECS），
-core/app_debug.py（page_layer）
+core/debug_steps.py（page_layer）
 
 

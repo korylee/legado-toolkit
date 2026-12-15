@@ -12,7 +12,7 @@ import org.robolectric.annotation.Config
 
 /**
  * 结构化结果采集的离线契约（不联网）：固定 HTML 上钉住每段的字段语义与形状，
- * 与 Python 侧 `core/app_debug.structured_map` / 前端 `debugStepResult` 的消费对齐。
+ * 与 Python 侧 `core/debug_steps.structured_map` / 前端 `debugStepResult` 的消费对齐。
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(application = android.app.Application::class, sdk = [35],

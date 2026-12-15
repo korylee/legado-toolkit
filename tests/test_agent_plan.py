@@ -33,7 +33,7 @@ POCKET_COMIC = {
              "stats": {"links": 7, "images": 2, "images_with_src": 0}},
     "channel": "jvm",
     "signals": {"can_suggest": True, "llm_ready": True},
-    "capabilities": {"jvm_debug": True, "app_debug": True},
+    "capabilities": {"jvm_debug": True},
 }
 
 
@@ -49,7 +49,7 @@ WEBVIEW_STEP = {
     "channel": "jvm",
     "signals": {"can_suggest": True, "llm_ready": True},
     #: 本机渲染能力在：取证走 jvm 的渲染形态（key 挂 webView），不是另开通道
-    "capabilities": {"jvm_debug": True, "app_debug": True, "webview_runtime": True},
+    "capabilities": {"jvm_debug": True, "webview_runtime": True},
 }
 
 
@@ -117,7 +117,7 @@ class RequestConditionTests(unittest.TestCase):
         self.assertNotEqual(plan["gap"]["code"], "request_condition")
 
     def test_reading_nothing_is_not_a_render_fact(self):
-        """读不到渲染事实（老结果 / 设备通道）时不给这一档：不知道 ≠ 没渲染。"""
+        """读不到渲染事实（老结果）时不给这一档：不知道 ≠ 没渲染。"""
         plan = plan_for(self._snapshot())
         self.assertNotEqual(plan["gap"]["code"], "request_condition")
 
@@ -125,7 +125,7 @@ class RequestConditionTests(unittest.TestCase):
 class DecisionGapTests(unittest.TestCase):
 
     def test_webview_unsupported_wins_over_rule_gaps_and_probes(self):
-        """本机跑不了的这一段：给「换通道取证」，不给「改规则」。
+        """本机跑不了的这一段：给「取证补足」，不给「改规则」。
 
         它的语义与 `no_url` / `runtime_missing` 同族（本机引擎拿不到材料），所以必须
         排在 `no_hit` 之前——否则界面会说「改选择器」，用户照着改还是跑不了这一段。
@@ -139,16 +139,17 @@ class DecisionGapTests(unittest.TestCase):
                       "规则类缺口要降级进折叠，不许抢主动作")
 
     def test_no_probe_channel_is_said_not_offered(self):
-        """两条取证通道都不具备：不给点了没用的按钮，给原因码。"""
+        """没有可用的取证能力：不给点了没用的按钮，给原因码。"""
         plan = plan_for(WEBVIEW_STEP, webview_unsupported=True, capabilities={})
         self.assertIsNone(plan["probe"])
         self.assertEqual(plan["probe_reason"], "no_probe_channel")
 
-    def test_app_is_the_fallback_when_local_render_is_missing(self):
-        """本机渲染不可用才退到 App（App 逐步退场：它是补充通道，不是默认）。"""
+    def test_missing_local_render_capability_gets_no_probe(self):
+        """本机渲染能力不具备：不给点了没用的按钮，给原因码。"""
         plan = plan_for(WEBVIEW_STEP, webview_unsupported=True,
-                        capabilities={"app_debug": True})
-        self.assertEqual(plan["probe"], {"kind": "app"})
+                        capabilities={"jvm_debug": True})
+        self.assertIsNone(plan["probe"])
+        self.assertEqual(plan["probe_reason"], "no_probe_channel")
 
     def test_webview_unsupported_absent_means_no_such_gap(self):
         """没给这个事实就不许出现（读不到 ≠ 有，AGENTS #12），按原来的判据走。"""
@@ -162,7 +163,7 @@ class DecisionGapTests(unittest.TestCase):
         self.assertEqual([g["code"] for g in plan["deferred_gaps"]],
                          ["no_wanted_nodes", "runtime_missing"])
         self.assertEqual(plan["fix"], {"kind": "edit_rule", "target": "rule"})
-        self.assertIsNone(plan["probe"], "规则没写，换通道也读不出东西")
+        self.assertIsNone(plan["probe"], "规则没写，跑调试也读不出东西")
         self.assertEqual(plan["ai"]["reason_code"], "rule_missing")
 
     def test_rule_empty_also_routes_to_editing_the_rule(self):
@@ -177,18 +178,19 @@ class DecisionGapTests(unittest.TestCase):
         self.assertEqual(len(codes), len(set(codes)))
 
     def test_runtime_gap_splits_fix_and_probe(self):
-        """解决是改源（按层模板），取证是换通道——两者不同栏。"""
+        """解决是改源（按层模板），取证是本机渲染——两者不同栏。"""
         plan = plan_for(POCKET_COMIC, layer="L2",
                         target={"step": "search", "want": "list"},
-                        page={"present": True, "has_wanted": True})
+                        page={"present": True, "has_wanted": True},
+                        capabilities={"jvm_debug": True, "webview_runtime": True})
         self.assertEqual(plan["gap"]["code"], "runtime_missing")
         self.assertEqual(plan["fix"], {"kind": "edit_rule", "target": "layer",
                                        "layer": "L2"})
-        self.assertEqual(plan["probe"], {"kind": "app"})
+        self.assertEqual(plan["probe"], {"kind": "jvm", "render": True})
 
-    def test_app_channel_gets_no_probe(self):
-        """真机已经是最后一条通道，再给 probe 就只剩换回来。"""
-        plan = plan_for(POCKET_COMIC, layer="L2", channel="app",
+    def test_non_jvm_channel_gets_no_probe(self):
+        """只有本机引擎能执行取证动作。"""
+        plan = plan_for(POCKET_COMIC, layer="L2", channel="other",
                         target={"step": "search", "want": "list"},
                         page={"present": True, "has_wanted": True},
                         step={"verdict": "unknown"})
@@ -224,8 +226,8 @@ class DecisionGapTests(unittest.TestCase):
         """没给的事实不当成假（AGENTS #12）。
 
         空上下文 = 这一步还没跑过：唯一说得出口的缺口是 no_engine（下一步是
-        跑调试），App 侧事实缺口（页面没记录等）不得出现——「还没跑」不是
-        「App 没记录」。
+        跑调试），引擎侧事实缺口（页面没记录等）不得出现——「还没跑」不是
+        「引擎没记录」。
         """
         plan = build_plan(build_agent_context({}))
         self.assertEqual(plan["gap"]["code"], "no_engine")
@@ -233,9 +235,9 @@ class DecisionGapTests(unittest.TestCase):
         self.assertIsNone(plan["probe"])
         self.assertEqual(
             [g["code"] for g in plan["deferred_gaps"]],
-            [], "App 侧事实缺口不该在「还没跑」时出场")
+            [], "引擎侧事实缺口不该在「还没跑」时出场")
 
-    def test_not_yet_run_suppresses_app_side_fact_gaps(self):
+    def test_not_yet_run_suppresses_engine_side_fact_gaps(self):
         """截图那个形状：规则空 + 没跑过 + 页面观测全空。
 
         主缺口是 no_engine（先跑一次调试），rule_missing 降级进折叠；

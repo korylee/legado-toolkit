@@ -408,7 +408,7 @@ def new_page(
     """把抓到的页面登记进 ``pages``（按 id 去重），返回实际可用的 page_id。
 
     原先这是 ``core/verify.py`` 的私有函数 ``_new_page``。提到这里是因为
-    **「试跑」与「连 App 调试」两个调用方都要产出同形状的 ``pages[]``**，
+    **「试跑」与「本机引擎调试」两个调用方都要产出同形状的 ``pages[]``**，
     而 ``html`` 的截断口径（``MAX_PAGE_HTML_CHARS``）本来就定义在本模块——
     口径定义在这儿、实现却抄到第二个调用方去，正是本次改造反复在消灭的
     「同一件事写两处」。
@@ -893,7 +893,7 @@ def rate_interval_ms(value: Any) -> int:
     请求，也不凭猜测给正常源插一个间隔把它拖慢。
 
     放在 quality 而不是 checker：checker（异步批量校验）与 fetch（同步抓取，
-    试跑 / App 调试补抓 / 快速新增源都走它）都要用，而 fetch 不该反向依赖 checker
+    试跑 / 本机调试补抓 / 快速新增源都走它）都要用，而 fetch 不该反向依赖 checker
     （这个反向依赖的坑有前例）。判定与限速的口径全仓库只此一处。
 
     注意这个字段在 Legado 里是 String（``BaseSource.kt:35``），别按 int 解析——
@@ -1017,7 +1017,7 @@ def segment_usable(stage: str, result: Any, site_url: str = "",
     if key and not structured.get(key):
         return False, reason
     if stage == "content" and source_type is not None:
-        from core.app_debug import content_output
+        from core.debug_steps import content_output
 
         # 正文全文的取法只有一份（`content_output` 认那条 `└` 记账行）：
         # 直接把 `step["values"]` 拼起来会把事件日志一起当正文算。

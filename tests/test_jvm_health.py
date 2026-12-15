@@ -108,10 +108,10 @@ class HealthTests(unittest.TestCase):
             self.assertEqual(self._h(state=state), Health.PENDING)
 
     def test_human_check_is_pending_not_dead_and_says_next_step(self) -> None:
-        """反爬/验证页：不下「源坏了」断言（临时门，过了就好），判词指向换通道。
+        """反爬/验证页：不下「源坏了」断言（临时门，过了就好），判词指向人工过验证。
 
         与 login_wall 的差别：登录态我们能预热（profile cookie），人机验证**只有人**能过
-        ——所以它不是 AUTH 的「连 App 试登录」，而是「先人工过一次验证再复测」。
+        ——所以它不是 AUTH 的「补登录态」，而是「先人工过一次验证再复测」。
         """
         health, note = H.health_for({
             "state": "human_check",
@@ -161,14 +161,14 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(health, Health.PENDING)
         self.assertIn("修", note)
 
-    def test_browser_required_points_at_the_other_channel(self) -> None:
-        """需要人机校验 ≠ 源的规则错：动作是换通道，不是去改规则（实测曾判反）。"""
+    def test_browser_required_points_at_human_verification(self) -> None:
+        """需要人机校验 ≠ 源的规则错：动作是人工完成校验后重测，不是去改规则（实测曾判反）。"""
         health, note = H.health_for({
             "state": "error",
             "reason": "ScriptException: Wrapped io.legado.app.service.BrowserRequiredException: x",
         })
         self.assertEqual(health, Health.PENDING)
-        self.assertIn("连 App 调试", note)
+        self.assertIn("人工完成校验后重测", note)
         self.assertNotIn("修", note)
 
     def test_dns_needs_two_agreeing_resolvers(self) -> None:

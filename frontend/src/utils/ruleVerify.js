@@ -30,7 +30,7 @@ export async function verifyFieldRule({ jobId, step, field, rule } = {}) {
     return { count: 0, values: [], error: UNFAITHFUL_TEXT.rule_empty };
   }
   if (!jobId) {
-    // 连 App 调试没有任务行（材料在后端），快验只在本机引擎通道可用
+    // 没有任务号就没有挂在那次调试上的页面材料
     return { count: 0, values: [], error: "快验要用本机引擎那次调试的页面材料" };
   }
   try {

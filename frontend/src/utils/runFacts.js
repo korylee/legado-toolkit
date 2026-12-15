@@ -12,7 +12,7 @@ import { webviewUnsupportedTitle, webviewUnsupportedView } from "./webviewCapabi
 
 /**
  * 登录态（本机引擎那台才有这份事实：`cookie_len` / `cookie_note`）。
- * 设备通道读不到 ⇒ 返回 null，不给这条——读不到 ≠ 没带（AGENTS #12）。
+ * 非本机结果读不到 ⇒ 返回 null，不给这条——读不到 ≠ 没带（AGENTS #12）。
  */
 function loginFact(run) {
   if (!run || String(run.source || "") !== "jvm") return null;

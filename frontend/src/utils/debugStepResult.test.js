@@ -85,7 +85,7 @@ test("content prefers the event text over the engine sample, and says when it is
   assert.equal(fromEvents.content.sampleChars, 20);
   assert.ok(fromEvents.content.sampleChars < fromEvents.content.chars);
 
-  // 事件里没记正文（连 App 之外的情形）才回落样本：它**就是**样本，不许被读成全文
+  // 事件里没记正文的情形才回落样本：它**就是**样本，不许被读成全文
   const onlySample = stepResult({
     name: "content", values: ["︽正文页解析完成"], structured: { content: sample },
   });
@@ -108,7 +108,7 @@ test("detail step exposes the fields BookInfo records; toc samples come from ◇
   const toc = stepResult({ name: "toc", values: ["◇目录总数:108", "◇章节名称:第1页"] });
   assert.equal(toc.total, 108);
   // 目录段的样本记在 `◇章节名称:` 这一行（`┌获取章节名称` 是正文段的）——旧口径读不到，
-  // 等于目录步在连 App 通道永远空白
+  // 等于目录步永远空白
   assert.deepEqual(toc.fields, [{ label: "章节名", value: "第1页" }]);
 });
 
@@ -173,7 +173,7 @@ test("detail step lists every field it should have, missing ones counted and mar
   assert.deepEqual(view.totals, ["取到 7 / 8 个字段"]);
   assert.deepEqual(view.scale, { strong: "7/8", rest: "字段" });
 
-  // 没有 structured（连 App 通道）：只有事件里记到的值，那时**不给分母**
+  // 没有 structured（只有事件流）：只有事件里记到的值，那时**不给分母**
   const fallback = stepResultView({
     name: "bookUrl", values: ["┌获取书名", "└甲"],
   });

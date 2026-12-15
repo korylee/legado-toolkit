@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""App 调试 key 的拼装——**唯一一份**：权威形态是 Kotlin `Debug.startDebug`
+"""调试 key 的拼装——**唯一一份**：权威形态是 Kotlin `Debug.startDebug`
 的 when 链（Debug.kt:236-279），Python 是唯一的编码处。
 
-key 是 App `Debug.startDebug`（BookSource 分派，Debug.kt:236-279）的入口语法，
-App 按这一串 when 分派：``isAbsUrl`` → 详情起步 / 含 ``::`` → 发现页 /
+key 是上游 App `Debug.startDebug`（BookSource 分派，Debug.kt:236-279）的入口语法，
+上游按这一串 when 分派：``isAbsUrl`` → 详情起步 / 含 ``::`` → 发现页 /
 ``++URL`` → 目录起步 / ``--URL`` → 正文起步 / 其余 → 搜索关键词。
 
-**拼错的后果不是报错，是 App 静默无响应**（或整个落进 else 被当关键词搜掉），
+**拼错的后果不是报错，是引擎静默无响应**（或整个落进 else 被当关键词搜掉），
 所以形态判据集中在这里、有测试钉着（tests/test_debug_keys.py），不再各语言抄一份。
 """
 
@@ -29,15 +29,15 @@ def _strip_once(text: str, prefix: str) -> str:
 
 
 def build_key(target: str, query: str, explore_url: str = "", keyword: str = "") -> str:
-    """目标 + 用户输入 → App 的调试 key。
+    """目标 + 用户输入 → 上游的调试 key。
 
     **输入为空时的回落是界面承诺的一部分**：详情/目录/正文留空 = 从搜索起步
-    （App 自己沿链往下串），所以回落到 ``keyword``；发现留空 = 用源配置的
+    （上游自己沿链往下串），所以回落到 ``keyword``；发现留空 = 用源配置的
     ``exploreUrl``，两者都没有就抛 ``ValueError``——静默回落成搜索会把
     「想逛发现页」偷偷变成「搜默认词」，原因必须走到调用方眼前（AGENTS #4）。
 
-    URL 用**原文**（含 `,{...}` 请求选项）：它是要交给 App ``AnalyzeUrl`` 的目标，
-    库内那种规范化（AGENTS #5）是关联键的口径，用在这里反而改坏 App 的目标。
+    URL 用**原文**（含 `,{...}` 请求选项）：它是要交给上游 ``AnalyzeUrl`` 的目标，
+    库内那种规范化（AGENTS #5）是关联键的口径，用在这里反而改坏上游的目标。
     """
     t = str(target or "").strip()
     q = str(query or "").strip()

@@ -10,7 +10,7 @@ import org.junit.Test
  *
  * - `bookUrl` 段按 `bookUrl.<字段>` 子键逐字段记（详情段是 `ruleBookInfo.*`
  *   字段规则族，单条 DOM 装不下）；字段名与 Python 侧
- *   `core.app_debug.BOOKINFO_FIELD_LABELS` 逐词比对钉在
+ *   `core.debug_steps.BOOKINFO_FIELD_LABELS` 逐词比对钉在
  *   `tests/test_jvm_debug_contract.py::TestMatchedStepNameParity`；
  * - 空规则字段不出现在字段表里——没配的规则不该被记成「命中为空」。
  *

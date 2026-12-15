@@ -305,9 +305,8 @@ class Store:
         # `core/jvm_health` 的 `CACHE_VERSION`。**不落这一列等于没修**：
         # item 里写了但没建列，读回来恒为 None，新旧口径在库里分不出来
         ("search_probed", "INTEGER DEFAULT 0"),
-        # 结论**是谁判的**（core/models.Engine：jvm / device）。本机引擎与真机的
-        # 判据强度不同（真机有登录态和用户自己的网络出口），不记出处就是一份
-        # 没有来源的结论。**本地回放那个取值随本地校验链退场（十-4）**
+        # 结论**是谁判的**（core/models.Engine）。不同证据来源的判据强度不同，
+        # 不记出处就是一份没有来源的结论。
         ("engine", "TEXT NOT NULL DEFAULT ''"),
         # 段级结论（S3-4）：**哪一段、哪一类超时**要结构化，不能只留 `error` 里那句
         # 文案——529 条超时结论今天只剩「超时」两个字加一句话，动作分不出来（AGENTS #4）。

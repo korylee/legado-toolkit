@@ -11,7 +11,7 @@ const props = defineProps({
   page: { type: Object, default: null },
   //: 结果体：登录态、静态错配、WebView 能力边界从它读
   run: { type: Object, default: null },
-  //: 工作区记着的调试材料（{ready, text, hint}）：通道 / 时间。与「材料来源」同一行摆
+  //: 工作区记着的调试材料（{ready, text, hint}）：来源 / 时间。与「材料来源」同一行摆
   material: { type: Object, default: null },
 });
 

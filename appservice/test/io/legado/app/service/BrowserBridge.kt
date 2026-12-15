@@ -628,7 +628,7 @@ object BrowserBridge {
      * `params` 仍在（存在时照旧采 `params_type` / `keys` / `chapter_images` 五键）——
      * 兼容现有消费方，等 `globals` 的消费方长齐再谈退役。
      *
-     * 字段名与 Python 闸门（`core.app_debug.runtime_map`）逐词比对钉在
+     * 字段名与 Python 闸门（`core.debug_steps.runtime_map`）逐词比对钉在
      * `tests/test_jvm_debug_contract.py::TestRuntimeParity`。
      */
     /** 页面**图片地址指纹**：只读，返回一个短串。用来判「JS 还在往里填东西吗」。

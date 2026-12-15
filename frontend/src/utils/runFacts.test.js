@@ -1,5 +1,5 @@
 // 运行事实的断言：一行 token 给哪几条、告警什么时候才有内容。
-// 只钉**可观察的行为**（没有事实就不出、没有异常就空、顺序与通道门），不重测
+// 只钉**可观察的行为**（没有事实就不出、没有异常就空、顺序与运行来源门），不重测
 // `debugMaterial` / `webviewCapability` 已经钉过的判据本身。
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -35,8 +35,8 @@ test("token 按 层 → 材料 → 渲染 → 登录态 排；登录态只有本
   assert.match(facts.tokens[1].hint, /可能与引擎看到的不同/);
   assert.equal(facts.tokens[2].hint, "");
 
-  // 设备通道读不到这份事实 ⇒ 不给这条，不能显示成「没带登录态」
-  assert.equal(runFacts({ run: { source: "app", cookie_len: 128 }, page }).tokens.length, 3);
+  // 非本机结果读不到这份事实 ⇒ 不给这条，不能显示成「没带登录态」
+  assert.equal(runFacts({ run: { source: "other", cookie_len: 128 }, page }).tokens.length, 3);
   // 本机引擎没带：说清后果（hint 兜底文案由后端 `cookie_note` 或这句承担）
   const bare = runFacts({ run: { source: "jvm" }, page });
   assert.equal(bare.tokens[3].text, "没带登录态");
@@ -67,8 +67,8 @@ test("告警只有真异常才出现：静态错配逐条出，WebView 边界才
   // 逐字文案归 `webviewCapability` 测；这里只钉 runFacts 的「聚成一条 + 每阶段一行」
   assert.equal(webview.alerts[0].hint.split("\n").length, 2);
   assert.match(webview.alerts[0].hint, /https:\/\/a\.test/);
-  // 设备通道不经侧车：那份边界不属于它，不能借用成告警
+  // 非本机结果不经侧车：那份边界不属于它，不能借用成告警
   assert.deepEqual(runFacts({
-    run: { source: "app", webview_unsupported: [{ code: "unsupported_is_rule", phase: "debug" }] },
+    run: { source: "other", webview_unsupported: [{ code: "unsupported_is_rule", phase: "debug" }] },
   }).alerts, []);
 });

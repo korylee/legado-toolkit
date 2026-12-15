@@ -2,7 +2,7 @@
 """详情页「一键填充」：**按字段以引擎实测值反推规则**，全程免费（不发模型请求）。
 
 它用的是**调试返回体里现成的东西**（页面整页 + 引擎实测值），所以编排成
-``attach_autofill``：``run_jvm_debug`` / ``run_app_debug`` 组装完 ``steps`` + ``pages``
+``attach_autofill``：``run_jvm_debug`` 组装完 ``steps`` + ``pages``
 顺手调它，建议直接挂在对应步上——不存在单独的请求与入参。复用的两块现成件：
   - ``core.candidates.find_candidates``：从已抓的详情页 HTML 猜候选（四类，带样本）；
   - ``core.repair.suggest.preselect``：拿**引擎实测值**当基准给候选打分（strong 精确
@@ -434,10 +434,10 @@ def _no_rule_reason(preselect_reason: str, has_basis: bool) -> str:
     """比不出来时的**一句话**原因（用户场景是「从零建源」，话要短）。
 
     两类：没有锚点（规则全空时引擎取到的就是空，正常现象）；有锚点但比不了
-    （沿用 preselect 的结论）。不再出现「连 App」——无锚点不是通道问题。
+    （沿用 preselect 的结论）。
     """
     if not has_basis:
-        return "还没有 App 实测值作基准（这一步的规则是空的）"
+        return "还没有引擎实测值作基准（这一步的规则是空的）"
     return preselect_reason or "这一页上比不出来"
 
 
@@ -510,7 +510,7 @@ def _head_text_candidates(html: str, limit: int = 3) -> List[Dict[str, Any]]:
 def attach_autofill(steps: List[Dict[str, Any]], pages: List[Dict[str, Any]]) -> None:
     """把详情组建议**内嵌**进调试结果（原地写 ``steps[].autofill``）。
 
-    材料（页面整页）与锚点（引擎实测值）都在手上，调用点在两通道组装完
+    材料（页面整页）与锚点（引擎实测值）都在手上，调用点在组装完
     ``steps`` + ``pages`` 之后。按 FILL_SPECS 表展开——表里有的步都自动带上
     建议（现在 bookUrl + search；表扩即扩）。**建议失败绝不带走判定**（同
     matched_html / network 的纪律）：整块 try，炸了只留一行附注。
@@ -629,7 +629,7 @@ def autofill_detail(
         elif ranked:
             # preselect 拒绝拍板（并列 / 低分 / 只有 weak）：**只有原因，没有规则**。
             # 这就是「仅参考」那一行的由来，也是要删掉的那一行：头名候选对不上
-            # 实测值的不比没有，直接落进输入框等于让用户先信一次假的。
+            # 引擎实测值的，不比没有强；直接落进输入框等于让用户先信一次假的。
             row["reason"] = pick.get("reason") or ""
             row["need_ai"] = True
         else:

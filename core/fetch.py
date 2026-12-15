@@ -16,7 +16,7 @@ from core.quality import rate_interval_ms
 
 # ------------------------------------------------------------------ 限速
 # 源可以声明 concurrentRate（就是「这么打我你会被封」）。它是对**站点**的承诺，不因
-# 我们这边是不是批量而变：本模块是全链路试跑、连 App 调试补抓页面、生成源的共同出口，
+# 我们这边是不是批量而变：本模块是全链路试跑、调试补抓页面、生成源的共同出口，
 # 漏了它就是在连打——而失效源里混着「其实可修」的站，连打容易把能修的打成真封。
 #
 # 模块级状态 + 锁：fetch 是同步函数，调用方可能在 worker 线程里跑（生成任务走
@@ -155,7 +155,7 @@ def merge_header_text(raw: Any, extra: Dict[str, str]) -> Tuple[str, str]:
 # ------------------------------------------------------------------ 页面缓存
 # 「改一次选择器试一次」的反馈环原来是**重新联网**：实测单页 p50 805ms、一条链
 # （搜索/详情/正文）2.4 秒上下，而**解析本身是毫秒级**。缓存只加在本模块唯一的
-# 同步抓取出口上，所以 analyzer / App 调试的补抓 / 快速新增源这几条链路**自动**受益，
+# 同步抓取出口上，所以 analyzer / 本机调试的补抓 / 快速新增源这几条链路**自动**受益，
 # 不必逐个改。
 #
 # **与「结论缓存」是两件事**，名字与量级都必须分得开，否则会让人以为调了它就能
@@ -296,7 +296,7 @@ def _decompress(raw: bytes, resp: Any) -> bytes:
     两条边界：
       - **头里没写、但字节以 gzip 魔数开头**也解：防的是回压缩变体却不说的站点
       - **解不开且字节确实是 gzip** 时**抛**（调用方各自的「抓取失败」路径接得住，
-        见 `core/app_debug.fetch_debug_pages` 与 `services/add_source` 的抓取口）；
+        见 `core.debug_steps.fetch_debug_pages` 与 `services/add_source` 的抓取口）；
         头里写了 gzip 但发的是普通正文（服务器配置错）按原样返回——那种情况退回
         原文比报失败有用
     """
@@ -398,7 +398,7 @@ def fetch_ex(
             # JSON / XML 开头的 body App 不补（按调用方声明发），这里同样不补
             h["Content-Type"] = "application/x-www-form-urlencoded"
 
-    # URL 里可能是**未编码的非 ASCII**（实测：连 App 调试时它给的搜索 URL 就是
+    # URL 里可能是**未编码的非 ASCII**（实测：引擎给出的搜索 URL 就是
     # `...?q=我` 这种原样形态），而 urllib 发送前会按 ascii 编码 → 抛
     # `'ascii' codec can't encode character`。必须在这里补一次编码。
     #

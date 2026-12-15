@@ -52,7 +52,7 @@ class TestTimeoutKindParity(unittest.TestCase):
 
     判定在 Kotlin（产出结论的一侧），权威词表在 ``core.jvm_health.TIMEOUT_KINDS``。
     漂了不会报错：``budget``（我们的每源预算用尽 → 重跑/调参数）与 ``app``（App 内部
-    请求超时 → 站点慢，换章或连 App 试）动作相反，说反了用户会照着错的下一步走。
+    请求超时 → 站点慢，换章重测）动作相反，说反了用户会照着错的下一步走。
     """
 
     def test_timeout_kinds_match_the_python_side(self):

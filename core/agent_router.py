@@ -2,7 +2,7 @@
 """Deterministic routing for the constrained Agent workflow.
 
 The router chooses a next action from an already normalized AgentContext. It never
-calls a model, network, App, debugger, or source store. A returned plan is guidance,
+calls a model, network, debugger, or source store. A returned plan is guidance,
 not a verified result and must still pass the AgentProposal protocol before a model
 proposal is accepted.
 """
@@ -35,12 +35,9 @@ def _target(context: Mapping[str, Any]) -> tuple[str, str]:
     return str(raw.get("step") or ""), str(raw.get("want") or "")
 
 
-def _engine_action(context: Mapping[str, Any], *, prefer_app: bool = False) -> tuple[str, str] | None:
-    capabilities = _capabilities(context)
-    order = ("app_debug", "jvm_debug") if prefer_app else ("jvm_debug", "app_debug")
-    for capability in order:
-        if capabilities.get(capability) is True:
-            return ("run_app_debug" if capability == "app_debug" else "run_jvm_debug", capability)
+def _engine_action(context: Mapping[str, Any]) -> tuple[str, str] | None:
+    if _capabilities(context).get("jvm_debug") is True:
+        return ("run_jvm_debug", "jvm_debug")
     return None
 
 
@@ -56,8 +53,8 @@ def _runtime_field(runtime: Mapping[str, Any]) -> str:
     return next((name for name in preferred if name in values), values[0] if values else "")
 
 
-def _verification_method(context: Mapping[str, Any], *, prefer_app: bool = False) -> str:
-    engine = _engine_action(context, prefer_app=prefer_app)
+def _verification_method(context: Mapping[str, Any]) -> str:
+    engine = _engine_action(context)
     return engine[1].removesuffix("_debug") if engine else "user"
 
 
@@ -86,7 +83,7 @@ def route_agent_context(context: Mapping[str, Any] | None,
 
     ``model_available`` only affects whether an unresolved candidate/API case may
     be handed to the Agent. It never changes the Layer verdict or executes work.
-    The plan deliberately exposes ``fallback`` when a preferred engine is absent,
+    The plan deliberately exposes ``fallback`` when the engine is absent,
     so callers can render a truthful manual next step instead of silently stopping.
     """
     context = context if isinstance(context, Mapping) else {}
@@ -98,12 +95,12 @@ def route_agent_context(context: Mapping[str, Any] | None,
     runtime = context.get("runtime")
     runtime = runtime if isinstance(runtime, Mapping) else {}
 
-    # 规则为空是**全局前置**（与层无关）：规则没写，换通道也读不出东西。
+    # 规则为空是**全局前置**（与层无关）：规则没写，跑调试也读不出东西。
     # 所以它排在层判定之前——不然 L3 上会给出「先取运行时材料」那种白费的动作。
     target_raw = context.get("target")
     if isinstance(target_raw, Mapping) and target_raw.get("rule_empty") is True:
         plan = _base(context, "edit_rule", "rule_missing",
-                     "这一步没有可用的取值规则，先补规则；换通道也读不出东西",
+                     "这一步没有可用的取值规则，先补规则；跑调试也读不出东西",
                      mode="deterministic", requires_model=False)
         plan["fallback"] = "补一条规则后重新调试"
         return plan
@@ -140,9 +137,9 @@ def route_agent_context(context: Mapping[str, Any] | None,
                          "页面有容器但缺少运行时内容，先用真实引擎取得页面材料",
                          mode="deterministic", requires_model=False, method=method.removesuffix("_debug"))
         plan = _base(context, "ask_user", "user_confirmation_required",
-                     "页面需要运行时材料，但当前没有可用的本机或 App 调试通道",
+                     "页面需要运行时材料，但当前没有可用的本机引擎调试",
                      mode="deterministic", requires_model=False)
-        plan["fallback"] = "选择本机调试或连 App 调试"
+        plan["fallback"] = "先到设置里的「本机引擎」检查环境"
         return plan
 
     if layer == "L3":
@@ -159,16 +156,16 @@ def route_agent_context(context: Mapping[str, Any] | None,
                          mode="deterministic", requires_model=False)
             plan["fallback"] = "指定要检查的运行时字段"
             return plan
-        engine = _engine_action(context, prefer_app=True)
+        engine = _engine_action(context)
         if engine:
             action, method = engine
-            return _base(context, action, "needs_app_debug" if method == "app_debug" else "needs_jvm_debug",
+            return _base(context, action, "needs_jvm_debug",
                          "页面存在动态或加密迹象，不能从密文猜算法，先取得运行时材料",
                          mode="deterministic", requires_model=False, method=method.removesuffix("_debug"))
         plan = _base(context, "ask_user", "user_confirmation_required",
-                     "页面存在动态或加密迹象，但当前没有可用的运行时调试通道",
+                     "页面存在动态或加密迹象，但当前没有可用的本机引擎调试",
                      mode="deterministic", requires_model=False)
-        plan["fallback"] = "选择本机调试或连 App 调试"
+        plan["fallback"] = "先到设置里的「本机引擎」检查环境"
         return plan
 
     if layer == "L4":
@@ -187,9 +184,9 @@ def route_agent_context(context: Mapping[str, Any] | None,
                          "页面疑似接口取数但还没有网络证据，先取得受控接口摘要",
                          mode="deterministic", requires_model=False, method=method.removesuffix("_debug"))
         plan = _base(context, "ask_user", "user_confirmation_required",
-                     "需要网络证据才能生成接口候选，但当前没有可用调试通道",
+                     "需要网络证据才能生成接口候选，但当前没有可用的本机引擎调试",
                      mode="deterministic", requires_model=False)
-        plan["fallback"] = "选择本机调试或连 App 调试"
+        plan["fallback"] = "先到设置里的「本机引擎」检查环境"
         return plan
 
     # L5 is a source/session fact, not something the model may infer.

@@ -18,10 +18,10 @@ const GAP_TEXT = {
   page_not_recorded: "引擎没为{step}记录页面：先把它跑起来",
   no_url: "引擎没请求{step}的页面，也没有可用的上游链接：先检查上一步",
   page_fetch_missing: "页面没取回来：调试{step}再试",
-  webview_unsupported: "这一段用到了本机没覆盖的页面能力：连 App 调试取证",
+  webview_unsupported: "这一段用到了本机没覆盖的页面能力：改规则绕开它，或在真机上人工核对",
   request_condition: "{step}的请求条件对不上：自动修复会换一种请求方式，引擎通过才写回",
   no_wanted_nodes: "这一页没有这类节点：改选择器没用，先看{step}该不该换取数方式",
-  runtime_missing: "内容在页面运行时里：先取运行时材料（本机渲染或连 App 调试）",
+  runtime_missing: "内容在页面运行时里：先用本机渲染取运行时材料",
   no_hit: "规则在这份页面上一条都没选中：改选择器，或让 AI 提议一条",
   fail_content: "取到了但判定不达标：改规则后调试{step}",
   stale: "规则改过，旧结论不作数：调试{step}",
@@ -66,7 +66,7 @@ export function planSnapshot({ source = null, step = null, page = null,
   const layerVerdict = (p && p.page_layer) || null;
   const target = { step: name };
   if (name === "content") {
-    // 「规则是不是空的」是全局前置：规则没写，换通道也读不出东西
+    // 「规则是不是空的」是全局前置：规则没写，跑调试也读不出东西
     target.rule_empty = !String(((source || {}).ruleContent || {}).content || "").trim();
   }
   const pageFacts = { present: !!p };

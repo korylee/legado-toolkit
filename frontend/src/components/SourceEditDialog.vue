@@ -55,19 +55,15 @@ const isMobile = useMobile();
 
 const {
     result: testResult,
-    channel: debugChannel,
     query: debugQuery,
     setResult,
     resetDebugState,
-    clearPreflight,
-    invalidatePreflight,
     //: 在途运行的四项：运行条要能说清在等什么、能不能取消、去哪看明细
     running,
     elapsedMs,
     runStatus,
     cancelRun,
     runId,
-    lastRunMs,
     //: 刷新后把**还在跑**的那次调试重新挂上（否则一次刷新就等于「那次调试消失了」）
     resumeRunning,
 } = useDebugSession();
@@ -141,7 +137,7 @@ function currentDetailTarget() {
     return [l.kind, l.id];
 }
 
-//: 有任务号才给「明细」（连 App 没有任务行，硬给一个点了不动的按钮是假线索）
+//: 有任务号才给「明细」（硬给一个点了不动的按钮是假线索）
 const canOpenDetail = computed(() => !!currentDetailTarget()[1]);
 
 function openRunningDetail() {
@@ -201,13 +197,7 @@ async function snapshotTerminal(kind, id) {
 }
 watch(running, (v, old) => {
     if (!old || v) return;
-    if (runId.value) {
-        void snapshotTerminal("jvm_debug", runId.value);
-    } else if (String((testResult.value || {}).source || "") === "app") {
-        // 连 App 没有任务行：留一行终态（明细打不开，但「已结束 · 用时」要有）
-        lastRun.value = { kind: "app_debug", id: "",
-                          status: "done", elapsed_ms: Number(lastRunMs.value || 0) };
-    }
+    if (runId.value) void snapshotTerminal("jvm_debug", runId.value);
 });
 watch(aiRunning, (v, old) => {
     if (old && !v && agent.jobId.value)
@@ -250,11 +240,10 @@ const isFresh = computed(
 );
 
 const quickVerify = ref(null);
-//: 这份结论是**谁给的**（结果来源，不是入口通道）：结果体的 `source` 是唯一判据。
-//: 通道只有两个词：「App 实测」/「本机引擎」；认不出就只说那句解释，不编第三个词
+//: 这份结论是**谁给的**（结果来源）：结果体的 `source` 是唯一判据。
+//: 只认本机引擎；认不出就只说那句解释，不编第三个词
 const quickVerifyFrom = computed(() => {
     const src = String((quickVerify.value || {}).source || "");
-    if (src === "app") return { tag: "App 实测", type: "success" };
     if (src === "jvm") return { tag: "本机引擎", type: "primary" };
     return { tag: "", type: "info" };
 });
@@ -714,22 +703,11 @@ watch(
     form,
     () => {
         if (seeding) return;
-        // 预检里的「已连接」= App 里那份与本地规则一致，规则一改这句话就不成立了。
-        // 其余三态（连不上 / App 里没有 / 是旧版本）与本地规则无关，留着仍然成立
-        invalidatePreflight();
         commitDraft();
         // 用户没动过文本域时保持快照新鲜——否则「应用到表单」会把表单改动全部回滚
         if (!rawDirty) rawJsonText.value = JSON.stringify(form.value, null, 2);
     },
     { deep: true },
-);
-
-// 源地址变了以后，missing/stale 也不再属于当前 App 源；不能沿用旧标签。
-watch(
-    () => String(form.value.bookSourceUrl || "").trim(),
-    (url, oldUrl) => {
-        if (oldUrl !== undefined && url !== oldUrl) clearPreflight();
-    },
 );
 
 //: 「配了发现，但不想让它在 App 里出现」。
@@ -795,7 +773,6 @@ async function applyGenerated(result) {
     commitDraft(); // 先落草稿：首屏证据对应的版次就是当前草稿
     if (generatedVerify)
         setResult(generatedVerify, workspace.state.draftRevision);
-    debugChannel.value = "jvm";
     debugQuery.value = String(result.keyword || "").trim();
     expandTestFailures(result.verify || null);
     // **不再自动跳到规则页签**：AI 生成的四段已由引擎逐段验收（`segment_usable`），
@@ -860,8 +837,7 @@ async function applyGenerated(result) {
                         <span v-else style="margin-left: 6px">
                             生成后的验证跑的是「阅读」App
                             的真源码（本机引擎）；差在环境——
-                            登录态要预热、网络出口是本机。要连真机确认，在顶栏「调试选项」里
-                            把通道切成「连 App」。
+                            登录态要预热、网络出口是本机。
                         </span>
                     </p>
                     <el-alert

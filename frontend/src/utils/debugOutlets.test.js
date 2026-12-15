@@ -11,13 +11,13 @@ test("本机 unknown 的动态层提供本机缺口诊断动作", () => {
   }
 });
 
-test("明确失败不自动改说成真机问题", () => {
+test("明确失败不自动改说成本机缺口", () => {
   assert.equal(debugOutletFor({ channel: "jvm", verdict: "fail", layer: "L2" }), null);
   assert.equal(debugOutletFor({ channel: "jvm", verdict: "fail", layer: "L1" }), null);
 });
 
-test("App 结果、L1 unknown 和未定层都不制造出口", () => {
-  assert.equal(debugOutletFor({ channel: "app", verdict: "unknown", layer: "L2" }), null);
+test("非本机结果、L1 unknown 和未定层都不制造出口", () => {
+  assert.equal(debugOutletFor({ channel: "other", verdict: "unknown", layer: "L2" }), null);
   assert.equal(debugOutletFor({ channel: "jvm", verdict: "unknown", layer: "L1" }), null);
   assert.equal(debugOutletFor({ channel: "jvm", verdict: "unknown", layer: "" }), null);
 });

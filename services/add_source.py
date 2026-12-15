@@ -17,7 +17,7 @@ from core.urls import abs_url as _abs_url
 from core.fetch import (fetch, extract_keyword, probe_search_endpoint,
                           _page_has_search_results, _too_small_to_be_a_page)
 from core.analyzer import analyze_search_page, analyze_detail_page
-from core.app_debug import want_of_page
+from core.debug_steps import want_of_page
 from core.build import build_source, load_sources, save_sources
 from core.jvm_debug import verify_generated
 
@@ -201,7 +201,7 @@ def _page_for_analysis(url: str, want: str, notes: List[str], timeout: int = 60,
         raise RuntimeError(
             "%s；引擎取回来的还是拦截页（%s），机器过不去那道验证。要人工过一次："
             "跑 scripts/jvm_login.py 在桥那个 profile 里把这一页过一遍（凭据会留在 profile 里，"
-            "之后就是通的），或者连 App / 用真机调试。这一段规则先不给" % (headline, left))
+            "之后就是通的），或者用真机人工核对。这一段规则先不给" % (headline, left))
     notes.append("%s，已改用本机引擎取回的那份 HTML（App 手上那份）" % headline)
     return got
 
@@ -286,7 +286,7 @@ def run_add(url, name="", source_type="novel", group="📖新增源",
             print("   ❌ 引擎取回来的还是拦截页（%s）——机器过不去那道验证" % left)
             return AddResult(1, "这一页要人工过一次验证（引擎取回来的是拦截页：%s）。"
                                 "跑 scripts/jvm_login.py 在桥那个 profile 里把这一页过一遍"
-                                "（凭据会留在 profile 里，之后就是通的），或连 App / 用真机调试。"
+                                "（凭据会留在 profile 里，之后就是通的）。"
                                 "这一段规则先不给" % left)
         print("   ✅ 已改用引擎取回的那份（%d 字节）" % len(engine_html))
         analysis_notes.append(
@@ -506,8 +506,7 @@ def run_add(url, name="", source_type="novel", group="📖新增源",
             if v.get("skipped"):
                 # **没验成不等于没生成**：源在这儿，把原因与下一步说清（AGENTS #4）
                 print(f"   ⚠️ 这次没验成：{v.get('error') or '引擎没交回结果'}")
-                print("      源已经生成了；要验先把本机引擎配好（设置 → JVM 校验），"
-                      "或连 App / 用真机调试")
+                print("      源已经生成了；要验先把本机引擎配好（设置 → JVM 校验）")
             else:
                 for s in v["steps"]:
                     mark = "✅" if s["ok"] else "❌"

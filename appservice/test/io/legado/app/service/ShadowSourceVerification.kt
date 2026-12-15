@@ -40,7 +40,7 @@ import java.util.concurrent.atomic.AtomicReference
  * - 浏览器不可用（本机没装 Edge/Chrome）→ 抛，带 `BrowserSession` 的原因；
  * - 渲染失败 / 空页 / 浏览器错误页 / 渲染完仍是挑战页 → 抛，带渲染原因。
  *
- * 抛出的原因会顺着规则求值变成结论里的 `reason`（用户据此走「连 App 调试」），
+ * 抛出的原因会顺着规则求值变成结论里的 `reason`（用户据此人工完成校验后重测），
  * 而不是变成一句语焉不详的「引擎对该源无响应」。
  *
  * ## 注册范围
@@ -77,8 +77,8 @@ class ShadowSourceVerification {
         const val MODE_RENDER_FAILED = "render_failed"
         const val MODE_CHALLENGE = "challenge"
 
-        const val VERIFY_PREFIX = "本机引擎要过该源的人机校验但没成功——请用「连 App 调试」："
-        const val CAPTCHA_REASON = "该源要人工图片验证码，本机引擎无人可认——请用「连 App 调试」"
+        const val VERIFY_PREFIX = "本机引擎要过该源的人机校验但没成功——请人工完成校验后重测："
+        const val CAPTCHA_REASON = "该源要人工图片验证码——请人工完成校验后重测"
 
         fun reset() {
             calls.set(0)

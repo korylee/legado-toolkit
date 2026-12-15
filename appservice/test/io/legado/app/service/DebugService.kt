@@ -23,26 +23,22 @@ import java.io.File
 /**
  * 调试服务：在 JVM 里跑一次 App 的调试链，把事件流落成 NDJSON。
  *
- * **它替代的是「连 App 调试」的前半条**——设备 WS（`core/app_debug.py`）与它跑的是
- * 同一段 App 代码（`Debug.startDebug` → `WebBook.*`），区别只有一个：
- * **我们手里握着事件流，不经过网络、不需要设备**。所以 NDJSON 必须与设备 WS
- * 推的**逐事件同构**，`core/app_debug.py` 的 `_split_segments` / `build_steps`
- * 一行不改就能吃。事件流的形状照抄的是 App 自己的 WS 处理
- * （`BookSourceDebugWebSocket.kt` 里那段 `startDebug` + `events.collect`）。
+ * 它跑的是同一段 App 代码（`Debug.startDebug` → `WebBook.*`）：
+ * **我们手里握着事件流，不经过网络、不需要设备**。事件流的形状照抄的是 App
+ * 自己的 WS 处理（`BookSourceDebugWebSocket.kt` 里那段 `startDebug` + `events.collect`），
+ * `core/debug_steps.py` 的 `_split_segments` / `build_steps` 直接消费。
  *
  * ## 两个「照抄 App」的决定，别随手改
  *
  * 1. **`isSourcePayload` 事件不落盘**（`SearchSource`/`InfoSource`/`TocSource`/
  *    `ContentSource`）。App 的 WS 就是这个过滤（`if (!event.kind.isSourcePayload)
- *    session.send(...)`），所以**设备 WS 里从来没有这几条**——那正是
- *    `matched_html` 恒空的原因。我们跟着丢掉，才谈得上「同构」；把原始 HTML
- *    塞进 NDJSON 会让 `values` 混进整页 HTML，还会与设备侧对不上。
- *    「看规则命中了什么」由**事件流跑完之后的命中回填**带回来（[collectMatched]）：
+ *    session.send(...)`），所以事件流里本来就没有这几条——那正是
+ *    `matched_html` 恒空的原因。把原始 HTML 塞进 NDJSON 会让 `values` 混进整页
+ *    HTML。「看规则命中了什么」由**事件流跑完之后的命中回填**带回来（[collectMatched]）：
  *    按事件里的 URL 自己再抓一遍、用 App 的解析器跑该页的规则——它是侧车里的
  *    `matched_html`，不进 NDJSON。
  * 2. **不注入合成事件行**。超时/零事件**只**通过退出码 + stderr 表达，
- *    不往 NDJSON 里塞一行假的 Error——否则同一件事在两个通道里长得不一样，
- *    而「同构」是不变量；超时这件事由退出码承担。
+ *    不往 NDJSON 里塞一行假的 Error；超时这件事由退出码承担。
  *
  * ## 退出码（调用方按它分派，**每一种的下一步动作都不同**）
  *
@@ -68,10 +64,10 @@ import java.io.File
  *
  * ## 产物有两个
  *
- * - `<out>`：NDJSON 事件流（与设备 WS 同构，只含非 payload 事件）
+ * - `<out>`：NDJSON 事件流（只含非 payload 事件）
  * - `<out>.meta.json`：**侧车诊断**（退出码含义、事件数、payload 数、是否收到终止、
  *   是否超时、webView 警告、错误原文）+ **`matched_html`**（`{url: {段名: 命中 DOM}}`，
- *   形状的闸门在 Python 侧 `core/app_debug.matched_map`）。存在的理由：Gradle 默认**只在测试失败时**
+ *   形状的闸门在 Python 侧 `core.debug_steps.matched_map`）。存在的理由：Gradle 默认**只在测试失败时**
  *   回显被测进程的 stdout/stderr，通过时全吞掉——调用方不能依赖 stderr 拿结论。
  */
 object DebugService {
@@ -493,7 +489,7 @@ object DebugService {
         //
         // 【键的分层】（加新键前先看这一段）：
         //   · 协议键 —— Python 侧有形状闸门在消费（jvm_debug 读 meta），改动键名/形状
-        //     必须同步 `core/app_debug.py` 与 `tests/test_jvm_debug_contract.py`；
+        //     必须同步 `core/debug_steps.py` 与 `tests/test_jvm_debug_contract.py`；
         //   · 排障键 —— 只服务人看侧车（stderr 也打一份摘要），删除/改名不影响判定，
         //     但删之前 grep 一遍 `data/app_probe` 里的对拍脚本。
         // 协议键在下面 map 里自标（各键带「Python 侧消费」注释），不另抄一份清单——
@@ -511,19 +507,19 @@ object DebugService {
             "cookie_len" to cookieInj.len,
             // L4 的材料：这一页**实际发过的接口请求**（XHR / Fetch，带响应体）。
             // 与 `engine_html` 一样是**证据**，不进 NDJSON（那要与设备 WS 同构）；
-            // 形状闸门在 Python 侧（`core/app_debug.network_entries`），坏了整块丢掉。
+            // 形状闸门在 Python 侧（`core.debug_steps.network_entries`），坏了整块丢掉。
             "network" to ShadowBackstageWebView.lastNetwork.orEmpty(),
             // 引擎取回来的**整页 HTML**（`{url: 整页}`）：payload 事件里带的 body，
             // 以前按「同构」丢掉——留着之后 Python 侧的 `pages[]` 优先用它（App 手上
             // 那一份，比我们另抓一遍真），我们只补引擎没给的页
             "engine_html" to engineHtml.result(),
-            // 命中回填（形状闸门在 Python 侧：`core/app_debug.matched_map`）
+            // 命中回填（形状闸门在 Python 侧：`core.debug_steps.matched_map`）
             "matched_html" to matched,
-            // 结构化结果（形状闸门在 Python 侧：`core/app_debug.structured_map`）。
+            // 结构化结果（形状闸门在 Python 侧：`core.debug_steps.structured_map`）。
             // `v` 是它的版本轴（AGENTS #5b）——字段集或口径一变要 bump。
             // steps/fails 都在这一个键里，不另抄一份计数（另一份必然漂，AGENTS #10）。
             "structured" to structured,
-            // L3 运行时形状（形状闸门在 Python 侧：`core/app_debug.runtime_map`）。
+            // L3 运行时形状（形状闸门在 Python 侧：`core.debug_steps.runtime_map`）。
             // 只有正文段武装过采集才非空；**只采形状不采值**——图片地址与密钥不进侧车。
             "runtime" to (ShadowBackstageWebView.lastRuntimeShape ?: emptyMap<String, Any?>()),
             "error" to failure.get(),
@@ -694,7 +690,7 @@ object DebugService {
         GOT_URL_RE.find(text)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
 
     /**
-     * 能记命中 DOM 的段名（= `core/app_debug.SEGMENT_NAMES` 的取值）。
+     * 能记命中 DOM 的段名（= `core.debug_steps.SEGMENT_NAMES` 的取值）。
      * **`bookUrl` 走字段表**：详情段是 `ruleBookInfo.*` 字段规则族，单条 DOM 装不下，
      * 按 `bookUrl.<字段>` 子键逐字段记（见 [MATCHED_INFO_FIELDS]）。
      *
@@ -705,7 +701,7 @@ object DebugService {
 
     /**
      * 详情段按字段记命中的**字段后缀表**：`bookUrl.<字段>` 的字段名与
-     * `StructuredResult` 的详情字段同名（snake_case）——Python 侧拼接（`core.app_debug`
+     * `StructuredResult` 的详情字段同名（snake_case）——Python 侧拼接（`core.debug_steps`
      * 的 `BOOKINFO_FIELD_LABELS`）与展示标签按它取，逐词比对钉在
      * `TestMatchedStepNameParity`。
      */

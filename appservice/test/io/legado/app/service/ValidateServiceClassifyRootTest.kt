@@ -51,7 +51,7 @@ class ValidateServiceClassifyRootTest {
     @Test fun browser_required_is_not_a_rule_error() {
         // 形态①（实测走的就是这条）：最深层的 cause 就是它，消息里没有类名
         assertEquals("browser", kind(BrowserRequiredException(
-            "该源要人工图片验证码，本机引擎无人可认——请用「连 App 调试」")))
+            "该源要人工图片验证码——请人工完成校验后重测")))
         // 形态②：被 Rhino 包成 ScriptException 后只剩消息里有类名
         assertEquals("browser", kind(ScriptException(
             "org.mozilla.javascript.WrappedException: Wrapped io.legado.app.service." +

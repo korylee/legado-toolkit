@@ -208,7 +208,7 @@ def rule_url(base_url: str, raw_value: str) -> str:
     `正文请求失败(status=404)`，读起来像**源坏了**，而其实是我们拼错了地址
     ——AGENTS #4 的同一类错：不能把我们的问题说成源的问题。
 
-    与 `core/app_debug.py` 里那条**保留选项尾巴**的用法不同：那边要把 URL 连同
+    与 `core/debug_steps.py` 里那条**保留选项尾巴**的用法不同：那边要把 URL 连同
     选项一起当身份存起来（`absolute + tail`），这里只要一个能发的地址。
     """
     pure = RuleCarrier.parse(str(raw_value or ""), strict=False).selector

@@ -72,8 +72,8 @@ PROXY_MODES = ("auto", "off")
 #: 原样下发（含 defaults），「恢复默认」直接用后端给的值，避免两处各存一份漂移
 #: （AGENTS.md 硬性约定 #7 记过系统标签枚举的同类事故）。
 #:
-#: 按 section 分区（当前只有 check）：后续加「App 连接」等平行设置时不用再动
-#: schema，也不会和已有键挤在同一层。
+#: 按 section 分区（network / jvm / debug）：后续加平行设置时不用再动 schema，
+#: 也不会和已有键挤在同一层。
 DEFAULTS: Dict[str, Dict[str, Any]] = {
     #: 这台机器**怎么出去**（环境类配置，不是「这次怎么跑」）。放全局是因为它同时被
     #: 两条引擎路（调试 / 批量校验）与生成后的验证读——按「这一次怎么跑」放弹框里，就会
@@ -422,8 +422,8 @@ def resolve_proxy() -> str:
 def debug_chain_timeout() -> int:
     """单次调试的**整链**墙钟预算（秒，``debug.chain_timeout``）。
 
-    **唯一入口**：本机引擎与连 App 两条调试路都读它（口径同 ``resolve_proxy``：
-    分散读会让两条通道的预算不一样而没人知道）。没指定具体步骤时吃这个值；
+    **唯一入口**：调试与批量校验都读它（口径同 ``resolve_proxy``：分散读会让
+    两边的预算不一样而没人知道）。没指定具体步骤时吃这个值；
     显式传值由路由按 ``LIMITS["debug_chain_timeout"]`` 拒收，不静默夹。CLI 的 argparse
     默认值是独立的另一条链路（AGENTS #8），不从这里统一。
     """

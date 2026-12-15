@@ -569,7 +569,7 @@ def _proposal_env(
     if isinstance(globals_, list) and globals_:
         # **降权不删**：按「像不像数据」排序取前 N，并把「还有几条没列」带出去——只列
         # 前 N 条不说剩下的，模型会把「没列出来」读成「不存在」（AGENTS #12）。
-        from core.app_debug import rank_globals
+        from core.debug_steps import rank_globals
 
         kept, dropped = rank_globals(globals_, RUNTIME_PROMPT_ITEMS)
         if kept:
@@ -652,7 +652,7 @@ async def _propose_group(
                 # 取样类型也要进提示词：`script` 那一族要写成页面脚本（判据在 FILL_SPECS），
                 # 只说字段名的话模型会给出取值规则
                 "kind": field_kind(step, r["field"]),
-                "app_values": _engine_values(structured, r["field"], step=step),
+                "engine_values": _engine_values(structured, r["field"], step=step),
             }
             for r in group
         ],

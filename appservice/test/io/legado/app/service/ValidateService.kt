@@ -230,7 +230,7 @@ object ValidateService {
             cls.contains("NoDefinitionFound") || cls.contains("ExceptionInInitializer") ||
                 cls == "OutOfMemoryError" || cls.contains("Koin") -> "self"
             // 源要人机校验而本机过不去（ShadowSourceVerification 抛的 BrowserRequiredException）
-            // →**不是规则错**，下一步是换通道。两种形态都要认：最深层的 cause 就是它（实测走这条），
+            // →**不是规则错**，下一步是取证补足。两种形态都要认：最深层的 cause 就是它（实测走这条），
             // 或者被 Rhino 包成 ScriptException 后只在**消息**里留下类名。这条必须排在
             // 下面那条规则判定**之前**（否则实测判成「源的规则有问题，下一步是修」）
             cls.contains("BrowserRequiredException") ||
@@ -435,7 +435,8 @@ object ValidateService {
         // profile 里预热登录留下的登录态，或 `--cookie` 手工给的那条）。拿不到**不是失败**：
         // 浏览器不可用 / 该域没 cookie 都照常往下跑，只把长度记进结论（`cookie_len`）——
         // 结论要能自证「这次带没带登录态」，否则「需登录」与「源坏了」分不开。
-        val cookieInj = injectSourceCookies(source, manualCookie)
+        val cookieInj = SourceCookies.inject(
+            source.bookSourceUrl.orEmpty(), manualCookie, BrowserSession.get().first)
 
         // 关键词：**源自带的 checkKeyWord 优先**（`BookSource.getCheckKeyword`：非空且
         // 不是 http/::/++/-- 这类地址形态才认，与 App 自己的校验同口径）。不用它，
@@ -516,7 +517,7 @@ object ValidateService {
                                         if (overBudget) TIMEOUT_BUDGET else TIMEOUT_APP
                                     row["cost_ms"] = spent
                                     // **两种超时的动作不同**：本次预算用尽 = 我们的参数，可以
-                                    // 重跑；App 内部请求超时 = 源慢，换章或连 App。App 的 okhttp
+                                    // 重跑；App 内部请求超时 = 源慢，换章重测。App 的 okhttp
                                     // 读超时是 **60s**（`HttpHelper` 的 `.readTimeout(60, SECONDS)`，
                                     // 符号名查证，行号会漂）。**校验的默认预算 25s 特意压在它
                                     // 下面**，于是「预算用尽」不会被 App 内部超时抢先——要分辨
@@ -665,18 +666,6 @@ object ValidateService {
                 "cookie_note" to cookieInj.note,
             )
         }
-    }
-
-    /**
-     * 把该源域上的 cookie 注入 App 的 cookie 通道。顺序：**手工给的优先**（`--cookie`
-     * 是用户明确指定的，不该被 profile 里的旧值盖过），否则从浏览器 profile 按源 URL 读。
-     */
-    private fun injectSourceCookies(source: BookSource, manualCookie: String): SourceCookies.Injected {
-        val tag = source.bookSourceUrl.orEmpty()
-        if (manualCookie.isNotBlank()) return SourceCookies.injectManual(tag, manualCookie)
-        val (session, _) = BrowserSession.get()
-        if (session == null) return SourceCookies.Injected(0, "browser_unavailable")
-        return SourceCookies.injectFromProfile(session, tag, tag)
     }
 
     /**

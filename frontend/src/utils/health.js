@@ -25,7 +25,6 @@ export const HEALTH_OPTIONS = computed(() =>
 //: 显示层副本（没有中文词表要对，只有取值要对齐）；新增取值时两处一起改。
 const ENGINE_LABELS = {
   jvm: "本机引擎",
-  device: "真机",
 };
 
 //: 认不出的取值原样返回：宁可显示 "xxx" 也不要显示 undefined

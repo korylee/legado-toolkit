@@ -80,7 +80,7 @@ const workspace = inject(SOURCE_WORKSPACE_KEY);
 watch(() => workspace?.state.savedAt, (next, previous) => {
   if (next && next !== previous) {
     load();
-    listTags().then((nextTags) => { tags.value = nextTags; }).catch(() => {});
+    listTags().then((nextTags) => { tags.value = nextTags; }).catch(() => { });
   }
 });
 const isMobile = useMobile();
@@ -182,11 +182,11 @@ const checkTipText = computed(() => {
   if (!c) return "";
   const bits = [
     "本次校验 " +
-      c.checked +
-      " 条：新校验 " +
-      c.fetched +
-      "、复用缓存 " +
-      c.cached,
+    c.checked +
+    " 条：新校验 " +
+    c.fetched +
+    "、复用缓存 " +
+    c.cached,
   ];
   if (c.changes.length) bits.push(c.changes.join("、"));
   else if (!c.firstChecked) bits.push("无状态变化");
@@ -293,14 +293,14 @@ async function runJvmBatch() {
       ? { urls: pendingCheckUrls.value, params }
       : scope === "filtered"
         ? {
-            filter: {
-              q: query.q,
-              type: query.type,
-              result: query.result,
-                        tag: query.tag,
-            },
-            params,
-          }
+          filter: {
+            q: query.q,
+            type: query.type,
+            result: query.result,
+            tag: query.tag,
+          },
+          params,
+        }
         : { params };
   jvmRunning.value = true;
   try {
@@ -320,11 +320,10 @@ async function runJvmBatch() {
     if (Array.isArray(r.missing_urls) && r.missing_urls.length) {
       ElMessage.warning(
         "已选 " +
-          (r.requested_urls || []).length +
-          " 条，实际校验 " +
-          (r.matched_urls || []).length +
-          " 条；未进入范围：" +
-          r.missing_urls.join("、"),
+        (r.requested_urls || []).length +
+        " 条，实际校验 " +
+        (r.matched_urls || []).length +
+        " 条；",
       );
     }
     // 任务的**条数**用预检算好的那个：界面上说"全量"而实际只跑了一部分，
@@ -364,12 +363,12 @@ async function runJvmBatch() {
         } else {
           ElMessage.success(
             "校验完成：" +
-              (res.count || 0) +
-              " 条结论已入库" +
-              (res.checks ? "（健康档位 " + res.checks + " 条）" : "") +
-              (res.skipped_rule_incomplete
-                ? "，另跳过 " + res.skipped_rule_incomplete + " 条规则不完整的源"
-                : ""),
+            (res.count || 0) +
+            " 条结论已入库" +
+            (res.checks ? "（健康档位 " + res.checks + " 条）" : "") +
+            (res.skipped_rule_incomplete
+              ? "，另跳过 " + res.skipped_rule_incomplete + " 条规则不完整的源"
+              : ""),
           );
         }
         // **把结论留在页面上**（复用单条校验那条结果条）：批量校验提交时弹的明细弹窗
@@ -713,12 +712,12 @@ async function applyBatchTags(mode) {
     try {
       await ElMessageBox.confirm(
         "将给 " +
-          selected.value.length +
-          " 条源" +
-          (mode === "add" ? "加" : "去") +
-          "标签" +
-          outOfFilterNote.value +
-          "。",
+        selected.value.length +
+        " 条源" +
+        (mode === "add" ? "加" : "去") +
+        "标签" +
+        outOfFilterNote.value +
+        "。",
         mode === "add" ? "批量加标签" : "批量去标签",
         { type: "warning", confirmButtonText: "确定", cancelButtonText: "取消" },
       );
@@ -801,7 +800,7 @@ async function checkOneSource(url) {
       checkingUrls.value = new Set();
       return ElMessage.warning(
         r.reason ||
-          "本机引擎不可用：先在「设置 → JVM 校验」里填 App 源码目录并检查环境",
+        "本机引擎不可用：先在「设置 → JVM 校验」里填 App 源码目录并检查环境",
       );
     }
     const jobId = r.job_id;
@@ -939,33 +938,19 @@ onUnmounted(() => {
     <!-- 统计条（替代已删掉的「诊断」页）：点 chip 直接下钻筛选，再点一次取消 -->
     <div class="stats-bar">
       <div class="chips">
-        <button
-          type="button"
-          class="chip"
-          :class="{ 'is-active': !filterCount }"
-          @click="reset"
-        >
+        <button type="button" class="chip" :class="{ 'is-active': !filterCount }" @click="reset">
           源 <b>{{ stats ? stats.sources : "—" }}</b>
         </button>
-        <button
-          v-for="h in activeHealthOptions"
-          :key="h.value"
-          type="button"
-          class="chip"
+        <button v-for="h in activeHealthOptions" :key="h.value" type="button" class="chip"
           :class="{ 'is-active': Array.isArray(query.result) && query.result.includes(h.value) }"
-          @click="onResultChip(h.value)"
-        >
+          @click="onResultChip(h.value)">
           {{ h.label }} <b>{{ resultCount(h.value) }}</b>
         </button>
         <!-- 「未校验」= 没有校验记录（health IS NULL），后端 _where 已支持值 "none"。
              与上面同一条规矩：0 条时不占位置（新导入一批源之后它会自己冒出来） -->
-        <button
-          v-if="resultCount('none') > 0"
-          type="button"
-          class="chip"
+        <button v-if="resultCount('none') > 0" type="button" class="chip"
           :class="{ 'is-active': Array.isArray(query.result) && query.result.includes('none') }"
-          @click="onResultChip('none')"
-        >
+          @click="onResultChip('none')">
           未校验 <b>{{ resultCount("none") }}</b>
         </button>
       </div>
@@ -974,37 +959,24 @@ onUnmounted(() => {
            这里本来就有一块撑开的空档 -->
       <template v-if="checking">
         <span class="muted">{{ checkStatusText }}</span>
-        <el-button link size="small" type="warning" @click="cancelCheck"
-          >取消</el-button
-        >
+        <el-button link size="small" type="warning" @click="cancelCheck">取消</el-button>
       </template>
       <!-- 批量校验/其他后台任务：原统计条只在单条校验时说话，批量校验期间一句提示都没有 -->
       <template v-else-if="activeJobs.length">
         <span class="muted">{{ runningJobsText }}</span>
-        <el-button link size="small" @click="openJobDetail(activeJobs[0].id)"
-          >看进度</el-button
-        >
+        <el-button link size="small" @click="openJobDetail(activeJobs[0].id)">看进度</el-button>
       </template>
       <el-badge :value="jobRunning" :hidden="!jobRunning" type="primary">
-        <el-button size="small" :icon="Monitor" @click="jobsVisible = true"
-          >任务</el-button
-        >
+        <el-button size="small" :icon="Monitor" @click="jobsVisible = true">任务</el-button>
       </el-badge>
-      <el-button link :icon="Setting" aria-label="设置" title="设置"
-                 @click="settingsVisible = true" />
+      <el-button link :icon="Setting" aria-label="设置" title="设置" @click="settingsVisible = true" />
     </div>
 
     <!-- 桌面：筛选一行、操作一行。显式分行，不靠 flex-wrap 决定断点 -->
     <div class="bar bar-rows page-toolbar desktop-only" v-if="!isMobile">
       <div class="bar-row">
         <!-- 六个筛选字段 + 查询/重置：与移动端底部抽屉**同一个组件**（那一处是 sheet） -->
-        <SourceFilterForm
-          variant="bar"
-          :query="query"
-          :tags="tags"
-          @search="search"
-          @reset="reset"
-        />
+        <SourceFilterForm variant="bar" :query="query" :tags="tags" @search="search" @reset="reset" />
       </div>
 
       <div class="bar-row">
@@ -1013,61 +985,33 @@ onUnmounted(() => {
              「校验这批勾选的」住在下面的批量条里——那里才有勾选这个前提。
              原来它按 selected 变脸并偷读 selected，一个按钮担两种范围，
              勾选状态一旦不在视野里（比如手机把它收进菜单）就说不清在测哪批 -->
-        <el-button
-          size="small"
-          :icon="Refresh"
-          :disabled="checking || jvmRunning"
-          @click="openCheckDialog([])"
-        >
+        <el-button size="small" :icon="Refresh" :disabled="checking || jvmRunning" @click="openCheckDialog([])">
           全量校验
         </el-button>
         <span class="grow" />
-        <el-button size="small" :icon="Upload" @click="exportVisible = true"
-          >导出/订阅</el-button
-        >
-        <el-button size="small" :icon="Download" @click="importVisible = true"
-          >导入</el-button
-        >
-        <el-button size="small" :icon="Delete" @click="trashVisible = true"
-          >回收站</el-button
-        >
-        <el-button size="small" @click="tagManagerVisible = true"
-          >标签管理</el-button
-        >
-        <el-button size="small" :icon="MagicStick" @click="tidyVisible = true"
-          >整理源</el-button
-        >
+        <el-button size="small" :icon="Upload" @click="exportVisible = true">导出/订阅</el-button>
+        <el-button size="small" :icon="Download" @click="importVisible = true">导入</el-button>
+        <el-button size="small" :icon="Delete" @click="trashVisible = true">回收站</el-button>
+        <el-button size="small" @click="tagManagerVisible = true">标签管理</el-button>
+        <el-button size="small" :icon="MagicStick" @click="tidyVisible = true">整理源</el-button>
       </div>
     </div>
 
     <!-- 移动端：搜索 + 筛选 + 工具，**一行**。工具行默认收起，点开才铺开 -->
     <div class="bar bar-rows page-toolbar" v-if="isMobile">
       <div class="bar-row">
-        <el-input
-          class="q-input"
-          v-model="query.q"
-          placeholder="搜索书源"
-          clearable
-          :prefix-icon="Search"
-          @keyup.enter="search"
-        />
+        <el-input class="q-input" v-model="query.q" placeholder="搜索书源" clearable :prefix-icon="Search"
+          @keyup.enter="search" />
         <el-badge :value="filterCount" :hidden="!filterCount" type="primary">
-          <el-button :icon="Filter" @click="filterVisible = true"
-            >筛选</el-button
-          >
+          <el-button :icon="Filter" @click="filterVisible = true">筛选</el-button>
         </el-badge>
         <!-- 工具**不是筛选**：它们跟「这批源」无关（新建/校验/导入/导出/回收站/标签/
              整理）。以前全塞在筛选抽屉里，是因为那时手机端没有别的地方可挂——抽屉因此
              成了「什么都往里放」的筐。现在给它们一行自己的位置，抽屉回到单一职责。
              校验也在这儿（不在抽屉里）：它的语义**跟着勾选变**（校验选中 / 全量校验），
              那是动作，不是筛选条件。用一次就收起——它是菜单，不是常驻面板 -->
-        <el-button
-          :icon="Operation"
-          :type="toolsOpen ? 'primary' : 'default'"
-          aria-label="工具"
-          @click="toolsOpen = !toolsOpen"
-          >工具</el-button
-        >
+        <el-button :icon="Operation" :type="toolsOpen ? 'primary' : 'default'" aria-label="工具"
+          @click="toolsOpen = !toolsOpen">工具</el-button>
       </div>
       <!-- 用 v-show 而不是 el-collapse-transition：实测**刷新后第一次展开不渲染**——
            按钮高亮成 primary 了、整行却还是 display:none（宽度量出来全是 0），
@@ -1079,74 +1023,46 @@ onUnmounted(() => {
              回收站 / 标签管理 / 整理源）；也同尺寸（size="small"）——手机上 7 个按钮
              本来就放不下，用 small 的一档内边距能把行数收少一档
              （高度仍是 36px：全局那条「触摸目标不用 small」的规则管着，别在这儿掀） -->
-        <el-button
-          size="small"
-          :icon="Plus"
-          @click="
-            toolsOpen = false;
-            openNew();
-          "
-        >
+        <el-button size="small" :icon="Plus" @click="
+          toolsOpen = false;
+        openNew();
+        ">
           新建源
         </el-button>
-        <el-button
-          size="small"
-          :icon="Refresh"
-          :loading="checking"
-          @click="
-            toolsOpen = false;
-            openCheckDialog([]);
-          "
-        >
+        <el-button size="small" :icon="Refresh" :loading="checking" @click="
+          toolsOpen = false;
+        openCheckDialog([]);
+        ">
           全量校验
         </el-button>
-        <el-button
-          size="small"
-          :icon="Upload"
-          @click="
-            toolsOpen = false;
-            exportVisible = true;
-          "
-        >
+        <el-button size="small" :icon="Upload" @click="
+          toolsOpen = false;
+        exportVisible = true;
+        ">
           导出/订阅
         </el-button>
-        <el-button
-          size="small"
-          :icon="Download"
-          @click="
-            toolsOpen = false;
-            importVisible = true;
-          "
-        >
+        <el-button size="small" :icon="Download" @click="
+          toolsOpen = false;
+        importVisible = true;
+        ">
           导入
         </el-button>
-        <el-button
-          size="small"
-          :icon="Delete"
-          @click="
-            toolsOpen = false;
-            trashVisible = true;
-          "
-        >
+        <el-button size="small" :icon="Delete" @click="
+          toolsOpen = false;
+        trashVisible = true;
+        ">
           回收站
         </el-button>
-        <el-button
-          size="small"
-          @click="
-            toolsOpen = false;
-            tagManagerVisible = true;
-          "
-        >
+        <el-button size="small" @click="
+          toolsOpen = false;
+        tagManagerVisible = true;
+        ">
           标签管理
         </el-button>
-        <el-button
-          size="small"
-          :icon="MagicStick"
-          @click="
-            toolsOpen = false;
-            tidyVisible = true;
-          "
-        >
+        <el-button size="small" :icon="MagicStick" @click="
+          toolsOpen = false;
+        tidyVisible = true;
+        ">
           整理源
         </el-button>
       </div>
@@ -1161,27 +1077,17 @@ onUnmounted(() => {
          手机上动作只留图标（文字在窄屏藏掉）：一行放得下五个元素，而且图标与桌面同款、
          aria-label 保命名不变，两种形态不会各写一套 -->
     <div class="batch-bar" v-if="selected.length">
-      <span class="batch-text"
-        >已选 <b>{{ selected.length }}</b> 条</span
-      >
-      <el-popover
-        v-if="outOfFilter"
-        trigger="click"
-        :width="250"
-        popper-class="batch-scope-pop"
-      >
+      <span class="batch-text">已选 <b>{{ selected.length }}</b> 条</span>
+      <el-popover v-if="outOfFilter" trigger="click" :width="250" popper-class="batch-scope-pop">
         <template #reference>
-          <el-icon class="batch-scope-icon"><WarningFilled /></el-icon>
+          <el-icon class="batch-scope-icon">
+            <WarningFilled />
+          </el-icon>
         </template>
         <div class="scope-pop-line">
           其中 <b>{{ outOfFilter }}</b> 条不在当前筛选内
         </div>
-        <el-button
-          size="small"
-          link
-          type="primary"
-          @click="keepVisibleSelection"
-        >
+        <el-button size="small" link type="primary" @click="keepVisibleSelection">
           只保留当前筛选内的
         </el-button>
       </el-popover>
@@ -1189,48 +1095,21 @@ onUnmounted(() => {
            跨页勾选做不了（表格只渲染当前页），所以这一步走显式 URL 列表。
            文案短：手机上一行要放五个元素，长文案（「选中全部 N 条筛选结果」）
            单独就占 147px，只这一条就把整行挤成两行 -->
-      <el-button
-        v-if="total > selected.length"
-        size="small"
-        link
-        type="primary"
-        @click="selectAllFiltered"
-      >
+      <el-button v-if="total > selected.length" size="small" link type="primary" @click="selectAllFiltered">
         全选 {{ total }} 条
       </el-button>
       <div class="flex-1"></div>
       <template v-if="!isMobile">
         <el-divider direction="vertical" />
-        <el-select
-          class="w-batch"
-          v-model="batchTags"
-          multiple
-          filterable
-          allow-create
-          default-first-option
-          :reserve-keyword="false"
-          placeholder="选择或输入标签"
-          size="small"
-        >
-          <el-option
-            v-for="t in tags.filter((x) => x.kind === 'user')"
-            :key="t.tag"
-            :value="t.tag"
-            :label="t.tag + ' (' + t.count + ')'"
-          />
+        <el-select class="w-batch" v-model="batchTags" multiple filterable allow-create default-first-option
+          :reserve-keyword="false" placeholder="选择或输入标签" size="small">
+          <el-option v-for="t in tags.filter((x) => x.kind === 'user')" :key="t.tag" :value="t.tag"
+            :label="t.tag + ' (' + t.count + ')'" />
         </el-select>
-        <el-button
-          size="small"
-          :disabled="!batchTags.length"
-          @click="applyBatchTags('add')"
-        >
+        <el-button size="small" :disabled="!batchTags.length" @click="applyBatchTags('add')">
           加标签
         </el-button>
-        <el-button
-          size="small"
-          :disabled="!batchTags.length"
-          @click="applyBatchTags('remove')"
-        >
+        <el-button size="small" :disabled="!batchTags.length" @click="applyBatchTags('remove')">
           去标签
         </el-button>
         <el-divider direction="vertical" />
@@ -1239,32 +1118,14 @@ onUnmounted(() => {
           （不再叠 `.desktop-only`：那是同一条 900px 断点的另一条链路，两套一起用
           只会在有人改断点时留下一个静默的第二种行为。）命名由 aria-label 保住——
           两种形态同名，读屏与将来的测试都认它 -->
-      <el-button
-        size="small"
-        :icon="Refresh"
-        :loading="checking"
-        aria-label="校验选中"
-        @click="openCheckDialog([...selected])"
-      >
+      <el-button size="small" :icon="Refresh" :loading="checking" aria-label="校验选中"
+        @click="openCheckDialog([...selected])">
         <template v-if="!isMobile" #default>校验选中</template>
       </el-button>
-      <el-button
-        size="small"
-        type="danger"
-        plain
-        :icon="Delete"
-        aria-label="移入回收站"
-        @click="removeSelected"
-      >
+      <el-button size="small" type="danger" plain :icon="Delete" aria-label="移入回收站" @click="removeSelected">
         <template v-if="!isMobile" #default>移入回收站</template>
       </el-button>
-      <el-button
-        size="small"
-        link
-        :icon="Close"
-        aria-label="取消选择"
-        @click="clearSelection"
-      >
+      <el-button size="small" link :icon="Close" aria-label="取消选择" @click="clearSelection">
         <template v-if="!isMobile" #default>取消选择</template>
       </el-button>
     </div>
@@ -1273,13 +1134,8 @@ onUnmounted(() => {
          是要看第二眼的数字，而 ElMessage 三秒就没了；错过之后列表莫名其妙不一样了，
          用户没有任何线索。「排序/筛选项过期」并进同一条：它是同一次校验的副产品，
          分成两条只是在加噪音 -->
-    <el-alert
-      v-if="checkResult"
-      class="result-tip"
-      show-icon
-      :type="checkResult.changes.length ? 'warning' : 'success'"
-      @close="checkResult = null"
-    >
+    <el-alert v-if="checkResult" class="result-tip" show-icon :type="checkResult.changes.length ? 'warning' : 'success'"
+      @close="checkResult = null">
       <!-- **整条只有一行**：数字多的时候会很长，交给省略号 + tooltip 兜住。
            换行的话高度会随内容变，把下面的列表挤来挤去 -->
       <template #title>
@@ -1288,20 +1144,11 @@ onUnmounted(() => {
             <span class="tip-text">{{ checkTipText }}</span>
           </el-tooltip>
           <span class="grow" />
-          <el-button link type="primary" size="small" @click="openJobDetail()"
-            >查看</el-button
-          >
-          <el-button
-            v-if="checkResult.stale"
-            link
-            type="primary"
-            size="small"
-            @click="
-              checkResult = null;
-              load();
-            "
-            >刷新列表</el-button
-          >
+          <el-button link type="primary" size="small" @click="openJobDetail()">查看</el-button>
+          <el-button v-if="checkResult.stale" link type="primary" size="small" @click="
+            checkResult = null;
+          load();
+          ">刷新列表</el-button>
         </div>
       </template>
     </el-alert>
@@ -1311,45 +1158,16 @@ onUnmounted(() => {
       <div v-if="isMobile" class="card-list" v-loading="loading">
         <!-- 卡片是纯展示组件（`components/SourceCard.vue`）：勾选与「正在校验」从这儿进，
              四个动作从它出来——手机上的布局调整都落在那个文件里，改它不必读这个 1200 行的 -->
-        <SourceCard
-          v-for="row in rows"
-          :key="row.source_url"
-          :row="row"
-          :selected="isSelected(row)"
-          :checking="isRowChecking(row.source_url)"
-          @toggle="toggleCard"
-          @check="checkOne"
-          @edit="openEdit"
-          @remove="removeOne"
-          @debug="openDebugRoute"
-        />
-        <el-empty
-          v-if="!loading && !rows.length"
-          description="没有匹配的书源"
-          :image-size="80"
-        />
+        <SourceCard v-for="row in rows" :key="row.source_url" :row="row" :selected="isSelected(row)"
+          :checking="isRowChecking(row.source_url)" @toggle="toggleCard" @check="checkOne" @edit="openEdit"
+          @remove="removeOne" @debug="openDebugRoute" />
+        <el-empty v-if="!loading && !rows.length" description="没有匹配的书源" :image-size="80" />
       </div>
 
-      <el-table
-        v-else
-        ref="tableRef"
-        :data="rows"
-        v-loading="loading"
-        border
-        stripe
-        size="small"
-        height="100%"
-        :row-class-name="rowClassName"
-        @select="onRowSelect"
-        @select-all="onSelectAll"
-      >
+      <el-table v-else ref="tableRef" :data="rows" v-loading="loading" border stripe size="small" height="100%"
+        :row-class-name="rowClassName" @select="onRowSelect" @select-all="onSelectAll">
         <el-table-column type="selection" width="42" />
-        <el-table-column
-          prop="name"
-          label="名称"
-          min-width="170"
-          show-overflow-tooltip
-        >
+        <el-table-column prop="name" label="名称" min-width="170" show-overflow-tooltip>
           <template #default="{ row }">
             <a href="#" @click.prevent="openEdit(row)">{{
               row.name || "（无名）"
@@ -1364,11 +1182,7 @@ onUnmounted(() => {
         </el-table-column>
         <el-table-column label="状态" min-width="170" align="center">
           <template #default="{ row }">
-            <el-tooltip
-              v-if="lockedStatus(row)"
-              placement="top"
-              :show-after="200"
-            >
+            <el-tooltip v-if="lockedStatus(row)" placement="top" :show-after="200">
               <template #content>
                 <div>手动锁定为「{{ lockedStatus(row) }}」</div>
                 <div>
@@ -1380,16 +1194,13 @@ onUnmounted(() => {
                 healthCell(row).label
               }}</el-tag>
             </el-tooltip>
-            <el-tag
-              v-else-if="healthCell(row)"
-              size="small"
-              :type="healthCell(row).type"
-            >
+            <el-tag v-else-if="healthCell(row)" size="small" :type="healthCell(row).type">
               {{ healthCell(row).label }}
             </el-tag>
             <span v-else class="muted">未校验</span>
-            <el-tag v-for="t in requirementCells(row)" :key="t.key" size="small"
-                    :type="t.type" class="req-tag">{{ t.label }}</el-tag>
+            <el-tag v-for="t in requirementCells(row)" :key="t.key" size="small" :type="t.type" class="req-tag">{{
+              t.label
+            }}</el-tag>
           </template>
         </el-table-column>
         <!-- 「验证」是**一列一结论**：引擎只剩一台，所以不再并排一列「JVM」。
@@ -1446,11 +1257,7 @@ onUnmounted(() => {
                 <template v-if="row.jvm_state">
                   <div>本机引擎：{{ jvmStateLabel(row.jvm_state) }}</div>
                   <!-- 逐段结果：跑到哪一段就显示哪几行（没跑的不显示"未验证"） -->
-                  <div
-                    v-for="s in jvmSteps(row)"
-                    :key="s.label"
-                    class="jvm-step"
-                  >
+                  <div v-for="s in jvmSteps(row)" :key="s.label" class="jvm-step">
                     {{ s.label }}：{{ s.text }}
                     <span v-if="s.ok === true">✓</span>
                     <span v-else-if="s.ok === false">✗</span>
@@ -1495,34 +1302,18 @@ onUnmounted(() => {
         </el-table-column>
         <el-table-column label="标签" min-width="210">
           <template #default="{ row }">
-            <el-tag
-              v-for="t in tagCellsOf(row)"
-              :key="t.key"
-              size="small"
-              :type="t.type"
-            >
+            <el-tag v-for="t in tagCellsOf(row)" :key="t.key" size="small" :type="t.type">
               {{ t.label }}
             </el-tag>
             <span v-if="!hasAnyTag(row)" class="muted">（无标签）</span>
           </template>
         </el-table-column>
-        <el-table-column
-          prop="source_url"
-          label="域名"
-          min-width="190"
-          show-overflow-tooltip
-        >
+        <el-table-column prop="source_url" label="域名" min-width="190" show-overflow-tooltip>
           <template #default="{ row }">
             <!-- 空 URL 不给 <a>：href="" 会重载当前页。点开的是显示的那个地址
                  （库里的 source_url 已归一化），不是只取域名 -->
-            <a
-              v-if="row.source_url"
-              class="mono"
-              :href="row.source_url"
-              target="_blank"
-              rel="noopener noreferrer"
-              >{{ row.source_url }}</a
-            >
+            <a v-if="row.source_url" class="mono" :href="row.source_url" target="_blank" rel="noopener noreferrer">{{
+              row.source_url }}</a>
           </template>
         </el-table-column>
         <el-table-column prop="checked_at" label="校验时间" width="146" />
@@ -1531,8 +1322,7 @@ onUnmounted(() => {
             <el-button link type="primary" size="small" @click.stop="openDebugRoute(row)">
               调试
             </el-button>
-            <el-button link size="small" :loading="isRowChecking(row.source_url)"
-                       @click="checkOne(row)">
+            <el-button link size="small" :loading="isRowChecking(row.source_url)" @click="checkOne(row)">
               校验
             </el-button>
             <el-button link type="danger" size="small" @click="removeOne(row)">
@@ -1543,64 +1333,37 @@ onUnmounted(() => {
       </el-table>
     </div>
 
-    <el-pagination
-      class="page-footer"
-      background
-      :layout="
-        isMobile
-          ? 'prev, pager, next'
-          : 'total, sizes, prev, pager, next, jumper'
-      "
-      :total="total"
-      :page-size="query.limit"
-      :pager-count="isMobile ? 5 : 7"
-      :page-sizes="[20, 50, 100, 200]"
-      @current-change="onPage"
-      @size-change="
+    <el-pagination class="page-footer" background :layout="isMobile
+      ? 'prev, pager, next'
+      : 'total, sizes, prev, pager, next, jumper'
+      " :total="total" :page-size="query.limit" :pager-count="isMobile ? 5 : 7" :page-sizes="[20, 50, 100, 200]"
+      @current-change="onPage" @size-change="
         (s) => {
           query.limit = s;
           search();
         }
-      "
-    />
+      " />
 
     <!-- 移动端筛选底部抽屉。**只管筛选**：条件 + 查询/重置（校验与其他工具都在
          工具行——校验的语义跟着勾选变，是动作不是筛选条件） -->
-    <el-drawer
-      v-model="filterVisible"
-      title="筛选"
-      direction="btt"
-      size="auto"
-      :with-header="true"
-    >
+    <el-drawer v-model="filterVisible" title="筛选" direction="btt" size="auto" :with-header="true">
       <div class="sheet">
         <!-- 同一份筛选表单（桌面工具条那处是 bar）。两处入口各写一遍时，加一个筛选项
              只改一处**不会报错**——表现是两个入口能筛出来的东西不一样 -->
-        <SourceFilterForm
-          variant="sheet"
-          :query="query"
-          :tags="tags"
-          @search="
-            search();
-            filterVisible = false;
-          "
-          @reset="
-            reset();
-            filterVisible = false;
-          "
-        />
+        <SourceFilterForm variant="sheet" :query="query" :tags="tags" @search="
+          search();
+        filterVisible = false;
+        " @reset="
+          reset();
+        filterVisible = false;
+        " />
       </div>
     </el-drawer>
 
     <GroupManagerDrawer v-model="tagManagerVisible" @changed="onTagsChanged" />
     <TrashDrawer v-model="trashVisible" @changed="load" />
     <TidyDrawer v-model="tidyVisible" :initial-query="query.q" @changed="load" />
-    <ExportDrawer
-      v-model="exportVisible"
-      :selected="selected"
-      :filter="query"
-      :filtered-total="total"
-    />
+    <ExportDrawer v-model="exportVisible" :selected="selected" :filter="query" :filtered-total="total" />
     <ImportDialog v-model="importVisible" @imported="load" />
     <!-- 任务明细弹窗：在跑时是进度条，结束后是结果。列表页的在跑条、结果条、
          批量校验提交后都走这一个，不再各弹一个只报进度的框 -->
@@ -1614,29 +1377,15 @@ onUnmounted(() => {
          （关键词 / 超时 / 并发 / 挡位）与「忽略缓存」，它们只作用于这一次、不写回设置。
          桌面与移动端共用（移动端宽度由 styles.css 的媒体查询压到 94vw）；
          单条校验不弹框，直接用全局设置。 -->
-    <el-dialog
-      v-model="checkDialog"
-      :title="checkDialogTitle"
-      width="460px"
-      top="4vh"
-      append-to-body
-      class="check-dialog"
-      modal-class="check-dialog-overlay"
-    >
+    <el-dialog v-model="checkDialog" :title="checkDialogTitle" width="460px" top="4vh" append-to-body
+      class="check-dialog" modal-class="check-dialog-overlay">
       <div class="muted" style="margin-bottom: 12px">{{ checkDialogHint }}</div>
 
-      <CheckJvmForm
-        ref="jvmFormRef"
-        @ready="jvmReady = $event"
-      />
+      <CheckJvmForm ref="jvmFormRef" @ready="jvmReady = $event" />
 
       <template #footer>
         <el-button @click="checkDialog = false">取消</el-button>
-        <el-button
-          type="primary"
-          :disabled="checking || jvmRunning || !jvmReady"
-          @click="startPendingCheck"
-        >
+        <el-button type="primary" :disabled="checking || jvmRunning || !jvmReady" @click="startPendingCheck">
           开始校验
         </el-button>
       </template>
@@ -1659,6 +1408,7 @@ onUnmounted(() => {
   flex-direction: column;
   align-items: stretch;
 }
+
 /* 工具条显式分两行（筛选 / 操作）与移动端的两行（搜索行 / 工具行）共用这一条。
    **不靠 flex-wrap 偶然决定断点**：1440px 下桌面那行本来就会换行，而 .grow 撑开的
    空档会自己占掉一行，把操作按钮挤到第三行——「校验参数」和「全量校验」因此分处
@@ -1670,6 +1420,7 @@ onUnmounted(() => {
   align-items: center;
   width: 100%;
 }
+
 /* 手机那一行（搜索 + 筛选 + 工具）**不写死宽度**：输入框 `flex: 1 1 0` 吃掉余量，
    按钮各按内容宽，整行自然落成一行。
    这里原来写的是 `flex: 1 1 140px`——那是在"猜一个基准宽"，加了「工具」之后差 2px
@@ -1679,6 +1430,7 @@ onUnmounted(() => {
   flex: 1 1 0;
   min-width: 0;
 }
+
 /* 手机工具行：7 个按钮在 390px 下放不下，靠上面那条 `.bar-row` 的 flex-wrap 换行；
    这里只需让按钮按内容排布，并去掉 Element Plus 相邻按钮的 margin——间距交给 gap，
    否则换行后的第一个按钮会多缩进 12px、两排左边缘对不齐 */
@@ -1694,11 +1446,13 @@ onUnmounted(() => {
   gap: 14px;
   padding: 4px 2px 8px;
 }
+
 .sheet .btns {
   display: flex;
   gap: 8px;
   padding-top: 4px;
 }
+
 .sheet .btns .el-button {
   flex: 1 1 0;
 }
@@ -1722,14 +1476,17 @@ onUnmounted(() => {
   border: 1px solid var(--el-color-primary-light-8);
   border-radius: 6px;
 }
+
 .batch-bar .batch-text {
   font-size: 13px;
   color: var(--app-primary);
 }
+
 .batch-bar .batch-text b {
   font-size: 15px;
   margin: 0 2px;
 }
+
 /* 域外条数的入口：只在有域外选中时出现的警示图标（全文在浮层里，见模板注释）。
    刻意做得小：bar 是 nowrap + 横滑，长了会把「移入回收站」推进滚动区 */
 .batch-bar .batch-scope-icon {
@@ -1737,13 +1494,16 @@ onUnmounted(() => {
   color: var(--el-color-warning);
   cursor: pointer;
 }
+
 .scope-pop-line {
   font-size: 13px;
   margin-bottom: 6px;
 }
+
 .w-batch {
   width: 240px;
 }
+
 .flex-1 {
   flex: 1;
 }
@@ -1771,28 +1531,34 @@ onUnmounted(() => {
   flex: 0 0 auto;
   margin: 0 0 8px;
 }
+
 /* 给 el-alert 绝对定位的关闭按钮留出位置，免得它压住右边的按钮 */
 .result-tip :deep(.el-alert__title) {
   padding-right: 6px;
 }
+
 .tip-line {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
 }
+
 /* 验证深度列的结果着色：绿=验过且通过、红=验了没过、不着色=还没验到那一步 */
 .v-ok {
   color: var(--el-color-success);
 }
+
 .v-bad {
   color: var(--el-color-danger);
 }
+
 .tip-text {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
 .tip-line .grow {
   flex: 1 1 auto;
 }
@@ -1808,9 +1574,11 @@ onUnmounted(() => {
   border: 1px solid var(--app-border-light);
   border-radius: 6px;
 }
+
 .stats-bar .grow {
   flex: 1 1 auto;
 }
+
 .stats-bar .chips {
   display: flex;
   flex-wrap: wrap;
@@ -1818,6 +1586,7 @@ onUnmounted(() => {
   align-items: center;
   min-width: 0;
 }
+
 /* 胶囊的骨架视觉在全局 `.chip`（任务抽屉/明细/执行方式也用它）；这里只留筛选
    按钮自己的：可点、单行不折，以及命中态的加强——同族的东西不该有两种样子。 */
 .stats-bar .chip {
@@ -1826,10 +1595,12 @@ onUnmounted(() => {
   line-height: 20px;
   cursor: pointer;
 }
+
 .stats-bar .chip:hover {
   border-color: var(--app-primary);
   color: var(--app-primary);
 }
+
 /* 当前生效的 chip：与 query.result 同步高亮（字与边由全局的 is-active 给） */
 .stats-bar .chip.is-active {
   background: var(--el-color-primary-light-9);
@@ -1837,21 +1608,25 @@ onUnmounted(() => {
 }
 
 @media (max-width: 900px) {
+
   /* 移动端：chips 单行横滑，「任务」按钮钉在右侧不被挤出去 */
   .stats-bar {
     gap: 6px;
     padding: 6px 10px;
   }
+
   .stats-bar .chips {
     flex-wrap: nowrap;
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
   }
 }
+
 /* 停用的源：整行压暗 + 名称后跟一行小字说明原因（行类名见 rowClassName） */
 :deep(.row-disabled) {
   opacity: 0.55;
 }
+
 .disabled-note {
   margin-left: 6px;
   font-size: 12px;
@@ -1865,6 +1640,7 @@ onUnmounted(() => {
 .check-dialog-overlay .el-overlay-dialog {
   overflow: hidden;
 }
+
 .el-dialog.check-dialog {
   display: flex;
   flex-direction: column;
@@ -1872,10 +1648,12 @@ onUnmounted(() => {
   margin-bottom: 0;
   overflow: hidden;
 }
+
 .check-dialog .el-dialog__header,
 .check-dialog .el-dialog__footer {
   flex: 0 0 auto;
 }
+
 .check-dialog .el-dialog__body {
   flex: 1 1 auto;
   min-height: 0;

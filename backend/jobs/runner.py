@@ -202,7 +202,7 @@ async def run_in_lane(name: str, kind: str, fn: Callable, *args, **kwargs):
 
     客户端断开（刷新/关页）会取消 HTTP 协程；这里用 shield 顶住第一次取消、
     把工作**等完**才放 lane——引擎调用不许被半路掐死（没有可恢复的中间态），
-    lane 也只能跟着真正跑完的那次调用走。连 App 调试与「生成后验证」共用这一段。
+    lane 也只能跟着真正跑完的那次调用走。「生成后验证」等同步路径共用这一段。
 
     **本机调试不走它了**：调试现在是一个任务（``kind="jvm_debug"``，见
     ``backend/jobs/jvm_debug_job``），lane 由 ``_run`` 按档位持有，等待观测也从

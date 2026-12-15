@@ -124,7 +124,7 @@ def material_verdict(page_layer: Any, material_kind: str = "") -> str:
 
     if not isinstance(page_layer, dict) or not page_layer:
         return VERDICT_UNKNOWN
-    # 拦截页 / 错误页：层是空的并带 `unsure`（见 `core.app_debug` 判层处）
+    # 拦截页 / 错误页：层是空的并带 `unsure`（见 `core.debug_steps.fetch_debug_pages` 判层处）
     if not str(page_layer.get("layer") or "") and page_layer.get("unsure"):
         return VERDICT_BLOCKED
     if is_post_render(material_kind):
@@ -178,8 +178,8 @@ def annotate_material_verdict(pages: Any) -> Any:
     """给每一页写上「这份材料能回答什么」（`material_verdict`）。
 
     **调用点必须是页面渲染事实已定的地方**：页在构建时还没有 `rendered/render_js`，
-    过早算会把渲染后的页判成 `needs_render`（界面于是反复提示渲染）。两个产出页面的
-    入口（本机调试、App 调试）在各自 finalize 处各调一次；别在页面构建时先算一份。
+    过早算会把渲染后的页判成 `needs_render`（界面于是反复提示渲染）。调用方须在
+    页面渲染事实已定的 finalize 处调它（`core.jvm_debug`）；别在页面构建时先算一份。
     """
     from core.jvm_debug import material_kind
 

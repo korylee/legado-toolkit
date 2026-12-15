@@ -128,7 +128,7 @@ export function createSourceWorkspace() {
     state.debug = {
       jobId: String(jobId || ""),
       at: String(at || ""),
-      // 连 App 没有任务行：source 标明这些材料来自哪条通道（本机引擎带 jobId，App 带空）
+      // source 标明这些材料的运行来源（本机引擎为 jvm）
       source: String(source || ""),
       pages: Array.isArray(pages) ? pages : [],
       steps: Array.isArray(steps) ? steps : [],

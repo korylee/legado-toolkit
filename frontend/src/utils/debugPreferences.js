@@ -22,8 +22,9 @@ function readAll() {
 export function readDebugPreferences(url) {
   const key = normalizePreferenceUrl(url);
   if (!key) return null;
-  const all = readAll();
-  return all[key] && typeof all[key] === "object" ? all[key] : null;
+  const prefs = readAll()[key];
+  if (!prefs || typeof prefs !== "object") return null;
+  return prefs.query === undefined ? {} : { query: prefs.query };
 }
 
 export function writeDebugPreferences(url, prefs) {
@@ -31,10 +32,7 @@ export function writeDebugPreferences(url, prefs) {
   if (!key) return;
   try {
     const all = readAll();
-    all[key] = {
-      query: String(prefs.query || ""),
-      channel: String(prefs.channel || "jvm"),
-    };
+    all[key] = { query: String(prefs.query || "") };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
   } catch (e) { /* 隐私模式或存储不可用时不影响调试 */ }
 }

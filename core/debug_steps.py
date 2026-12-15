@@ -1,49 +1,14 @@
 # -*- coding: utf-8 -*-
-"""连 App 调试：借「阅读」App 内建的调试 WebSocket 跑一次完整链路。
+"""调试事件结果构造（共用层）。
 
-为什么需要它
-------------
-本项目是给「阅读」App 产源的**离线**工具，但实测 56.5% 的源含 JS 规则
-（``<js>`` / ``@js:``），静态解析拿不到值——那不是源坏了，是同一段规则必须由
-App 自己的引擎执行。而 App 内建了一个**给 PC 用的调试 WebSocket**：Rhino JS、cookie、
-webView、正文分页全都在。我们只当客户端——**App 一行源码都不用改**。
-
-协议（已实测）
----------------------------------------------------
-- 连接 ``ws://<手机IP>:1123/bookSourceDebug``（**WS 端口 = App 的 HTTP 端口 + 1**）
-- 请求 ``{"tag": <书源导入原文>, "key": <调试目标>}``
-- **``tag`` 必须用 ``raw_json.bookSourceUrl``（导入原文）**：我们库里的
-  ``source_url`` 是规范化过的（``strip().rstrip("/").lower()``，见
-  core/loader.py），实测与原文有 20.7% 不一致（主要是尾部斜杠）。用错时 App 的
-  ``getBookSource(tag)?.let{}`` 查不到源就**什么都不做**——表现为静默无响应，
-  极难排查。所以本模块的任何调用方都必须传原文，别图省事传库里的键。
-- ``key`` 四种格式：``关键字`` 从搜索开始 / ``发现::<URL>`` 从发现页开始 /
-  ``++<URL>`` 从目录页开始 / ``--<URL>`` 从正文页开始（拼装在 `core/debug_keys`，
-  那里是唯一一份；本模块只消费拼好的 key）
-- 响应是一串带 ``[mm:ss.SSS]`` 相对耗时前缀的文本消息，对端跑完主动关闭
-  （``CloseReason`` "调试结束"）
-
-本模块做两件事：
-
-1. **调试 WS**：收事件 → 聚合成 steps[] → 抓页面补 pages[]，产出与
-   ``core/jvm_debug`` 那条链的结果，供前端抽屉直接消费。
-2. **App 的 HTTP 接口**（见下方「HTTP 接口」一节）：问 App 有没有某个源、
-   把源推过去。用来把「调试 WS 对未知 tag 静默无响应」这个坑变成可判定的状态。
+把事件流聚合成 ``steps[]``、按步骤补抓页面，以及把本机引擎侧车里的
+``matched_html`` / ``structured`` / ``runtime`` 收敛成结果体。
 """
 
 from __future__ import annotations
 
-import base64
-import json
-import os
 import re
-import socket
-import struct
 import sys
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from core import js_hints, page_layer
@@ -51,16 +16,6 @@ from core import quality as Q
 from core.fetch import fetch_ex, parse_source_header
 from core.urls import RuleCarrier, abs_url
 
-# ------------------------------------------------------------------ 常量
-
-#: 调试 WebSocket 的路径（App 的 ``BookSourceDebug`` 固定路由）
-WS_PATH = "/bookSourceDebug"
-#: App 的 HTTP 端口(1122) + 1。App 通知栏里显示的是 HTTP 地址，别拿它当 WS 端口
-DEFAULT_DEBUG_PORT = 1123
-#: 建立 TCP 连接的等待上限（秒）。局域网内连不上会很快拒连，不用等太久
-CONNECT_TIMEOUT = 10
-#: 单帧等待上限（秒）。对端跑完会主动 close，这里只是兜底
-RECV_TIMEOUT = 20
 #: 最多抓几个页面。**这个上限是按「去重后的 page_id 个数」算的，不是按段数**：
 #:   - 关键字模式：搜索 / 详情 / 正文 → 3 个 id（目录页与详情页共用 detail，见下）
 #:   - 发现模式：发现 / 详情 / 正文 → 3 个 id（同样是 3，正文页不会被挤掉。
@@ -68,7 +23,7 @@ RECV_TIMEOUT = 20
 #: 但**余量为零**：若将来有人把 ``PAGE_IDS["toc"]`` 拆成独立 id，发现模式就会
 #: 出现第 4 个 id，而 ``fetch_debug_pages`` 的上限判断在循环**开头**——被丢掉的
 #: 恰恰是排在最后的正文页（最不该丢的一页）。改 ``PAGE_IDS`` 前先看
-#: ``tests/test_app_debug.py:TestFetchPages`` 里的两条页面数用例。
+#: ``tests/test_debug_steps.py:TestFetchPages`` 里的两条页面数用例。
 MAX_PAGES = 3
 
 #: App 的段名 → ``steps[].name``。抽屉的 STEP_LABELS 认的就是这 5 个名字
@@ -284,344 +239,6 @@ ERROR_PREFIXES = (
     "io.legado.app.",
 )
 
-#: 空事件流的提示。零事件几乎只有两种原因，直接写清楚，省得下一个人重新踩
-_ZERO_EVENT_HINT = (
-    "App 没有推出任何事件。最常见的原因是 tag 与 App 里的书源对不上——"
-    "tag 必须用导入原文 bookSourceUrl（规范化过的 URL 对不上时会静默无响应）；"
-    "其次是 key 格式不合法。"
-)
-
-# ------------------------------------------------------------------ HTTP 接口
-# App 的 Web 服务（同一个 KtorServer）除了调试 WS，还开着一组 HTTP 接口，
-# 端口 = WS 端口 - 1（WebService.kt:166 起 WS 用的就是 webPort + 1）。
-#
-# 为什么需要它们：调试 WS 的 tag 是拿去 App 库里**精确匹配** bookSourceUrl
-# （BookSourceDao.kt:277），App 里没有这个源时 `getBookSource(tag)?.let{}`
-# 什么都不做——表现为静默无响应。有了 HTTP 侧，「App 里有没有这个源」就能
-# 明确问出来，也能把源直接推进去，省掉
-# 「保存 → 导出 → 扫码 → App 导入 → 才轮到调试」的整圈往返。
-#
-# 依据 legado-with-MD3：
-#   KtorServer.kt:57            POST /saveBookSource   body = 单个书源裸 JSON
-#   KtorServer.kt:121           GET  /getBookSource?url=<bookSourceUrl>
-#   BookSourceController.kt:33  @Insert(onConflict = REPLACE) → 推送是幂等的
-#   ReturnData.kt               {isSuccess, errorMsg, data}
-#: App 的 HTTP 端口（= 默认 WS 端口 1123 - 1）
-DEFAULT_HTTP_PORT = 1122
-#: HTTP 侧的等待上限（秒）。局域网内不通会很快拒连
-HTTP_TIMEOUT = 8
-
-
-def http_port_for(ws_port: Optional[int]) -> int:
-    """WS 端口 → HTTP 端口。传 0/None 时按默认值推。"""
-    port = int(ws_port or 0)
-    return (port - 1) if port > 1 else DEFAULT_HTTP_PORT
-
-
-def _app_http(
-    host: str,
-    path_and_query: str,
-    ws_port: Optional[int],
-    data: Optional[bytes] = None,
-    timeout: int = HTTP_TIMEOUT,
-) -> dict:
-    """调一次 App 的 HTTP 接口，返回解析后的 ReturnData。
-
-    连不上/超时/返回不是 JSON 都会抛——调用方决定怎么翻译成给用户的话。
-    """
-    base = "http://%s:%d" % (str(host or "").strip(), http_port_for(ws_port))
-    req = urllib.request.Request(
-        base + path_and_query,
-        data=data,
-        headers={"Content-Type": "application/json"},
-        method="POST" if data is not None else "GET",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", "replace")
-    parsed = json.loads(raw) if raw.strip() else {}
-    if not isinstance(parsed, dict):
-        raise ValueError("App 返回的不是预期结构: %s" % raw[:200])
-    return parsed
-
-
-def push_source(
-    host: str, source: Dict[str, Any], ws_port: Optional[int] = None, timeout: int = 15
-) -> Tuple[bool, str]:
-    """把书源推进 App 的库（幂等：App 侧 insert 是 REPLACE）。
-
-    返回 ``(是否成功, 错误信息)``。名字或 URL 为空时 App 会拒绝，这里先拦一道，
-    省得把「转换源失败」这种模糊报错丢给用户。
-
-    **这会改动用户 App 里的数据**。边界是：只能在**用户主动发起调试、且明确确认
-    之后**、由预检结论（App 里没有 / 是旧版本）决定要不要推；不得有后台的、没人
-    触发或没问过用户的推送。「调试」和「往 App 里写」是两件事，别把后者做成
-    前者的隐式副作用。
-    """
-    name = str((source or {}).get("bookSourceName", "") or "").strip()
-    url = str((source or {}).get("bookSourceUrl", "") or "").strip()
-    if not name or not url:
-        return False, "源名称和 URL 不能为空"
-    body = json.dumps(source, ensure_ascii=False).encode("utf-8")
-    try:
-        d = _app_http(host, "/saveBookSource", ws_port, data=body, timeout=timeout)
-    except Exception as e:
-        return False, "推送失败（%s: %s）" % (type(e).__name__, e)
-    ok = bool(d.get("isSuccess"))
-    return ok, "" if ok else str(d.get("errorMsg") or "App 未接受该源")
-
-
-def app_get_source(
-    host: str,
-    source_url: str,
-    ws_port: Optional[int] = None,
-    timeout: int = HTTP_TIMEOUT,
-) -> Optional[Dict[str, Any]]:
-    """取 App 里那个源（按 ``bookSourceUrl`` 精确匹配）。没有则返回 None。
-
-    连不上会抛异常——「连不上」和「连上了但没有这个源」是两件事，别合并。
-    """
-    q = urllib.parse.urlencode({"url": source_url or ""})
-    d = _app_http(host, "/getBookSource?" + q, ws_port, timeout=timeout)
-    if not d.get("isSuccess"):
-        return None
-    data = d.get("data")
-    return data if isinstance(data, dict) else None
-
-
-def app_has_source(
-    host: str,
-    source_url: str,
-    ws_port: Optional[int] = None,
-    timeout: int = HTTP_TIMEOUT,
-) -> bool:
-    """问 App 里有没有这个源。"""
-    return app_get_source(host, source_url, ws_port, timeout=timeout) is not None
-
-
-#: 比对 App 那份与本地这份时看哪些字段。
-#:
-#: **故意不用 ``loader.fingerprint()``**：它把整个 ``ruleSearch`` / ``ruleToc`` /
-#: ``ruleContent`` 字典都算进哈希，而 App 存的是它自己的实体——Gson 会丢掉我们多给
-#: 的键、补上它自己的默认值，字段集合本就不同，拿指纹比必然每次都判成「不同」。
-#: 这里只比调试真正会跑到的、且双方都一定有的那几个字符串字段。
-_COMPARE_FIELDS = (
-    ("bookSourceName",),
-    ("searchUrl",),
-    ("exploreUrl",),
-    ("ruleSearch", "bookList"),
-    ("ruleSearch", "bookUrl"),
-    ("ruleToc", "chapterList"),
-    ("ruleToc", "chapterUrl"),
-    ("ruleContent", "content"),
-)
-
-
-def _field_of(source: Any, path: Sequence[str]) -> str:
-    """按路径取字段，统一成 ``strip`` 过的字符串。
-
-    缺字段、``None``、空串三者等价（App 那边没设过的字段可能直接不出现）。
-    非字符串要兜住：这些字段来自外部 JSON，脏值不能让它抛。
-    """
-    cur: Any = source
-    for key in path:
-        if not isinstance(cur, dict):
-            return ""
-        cur = cur.get(key)
-    return "" if cur is None else str(cur).strip()
-
-
-def _rules_equal(ours: Any, theirs: Any) -> bool:
-    """两边的规则字段是否一致。**误判方向偏保守**（见 preflight 的注释）。"""
-    if not isinstance(ours, dict) or not isinstance(theirs, dict):
-        return False
-    return all(_field_of(ours, p) == _field_of(theirs, p) for p in _COMPARE_FIELDS)
-
-
-def preflight(
-    host: str, source: Any, ws_port: Optional[int] = None, timeout: int = HTTP_TIMEOUT
-) -> Dict[str, Any]:
-    """连 App 调试前的预检：把「静默无响应」拆成能对症下药的状态。
-
-    ``source`` 传**完整书源 dict**（不只是 URL）——要比对 App 里那份的规则，
-    好判断「App 里有，但是旧版本」这种情况。只传 URL 的话退化成 presence 检查。
-
-    返回 ``{"state": ..., "error": "", "pushed_needed": bool}``，state 取值：
-
-      - ``unreachable``：HTTP 侧就连不上。App 的「Web 服务」没开、IP 不对、
-        或手机不在同一局域网。
-      - ``missing``：连上了，但 App 库里没有这个源（调试 WS 会静默不响应）。
-      - ``stale``：App 里有，但规则与本地这份不一致——**这条最坑**：直接调试跑的
-        是 App 里的旧规则，结果看着正常、答的却不是你在改的东西。
-      - ``ready``：连上了且规则一致，直接调试即可。
-
-    ``error`` 为空串是常态（这三种都不是错误，是待处理的状态）；UI 只拿 state
-    去决定动作，不要去讲 ``error`` 里那些机制——那是开发者视角。
-    """
-    if not str(host or "").strip():
-        return {"state": "unreachable", "error": "没有填 App 的 IP", "detail": ""}
-    source_url = (
-        str((source or {}).get("bookSourceUrl", "") or "").strip()
-        if isinstance(source, dict)
-        else ""
-    )
-    if not source_url:
-        return {
-            "state": "unreachable",
-            "error": "源没有 bookSourceUrl，无法调试",
-            "detail": "",
-        }
-    try:
-        theirs = app_get_source(host, source_url, ws_port, timeout=timeout)
-    except Exception as e:
-        # error 是给用户看的动作指引，detail 是原始异常。**别把异常类名混进
-        # error**：那是开发者视角，前端只该展示「接下来做什么」。detail 留给
-        # 前端记 console，异常不能无声无息地过去
-        return {
-            "state": "unreachable",
-            "detail": "%s: %s" % (type(e).__name__, e),
-            "error": "连不上 App。确认「Web 服务」已打开、手机与电脑在同一"
-            "局域网、端口填的是 App 显示的 HTTP 端口。",
-        }
-    if theirs is None:
-        return {"state": "missing", "error": "", "detail": ""}
-    if not _rules_equal(source, theirs):
-        return {"state": "stale", "error": "", "detail": ""}
-    return {"state": "ready", "error": "", "detail": ""}
-
-
-# ------------------------------------------------------------------ WS 客户端
-# 它们对上的是 App 里那个 WebSocket 服务端，改错了本地验证不出来。
-
-
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
-    """读满 n 字节。对端关闭（读回空）时抛 ConnectionError。"""
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
-        if not chunk:
-            raise ConnectionError("连接被对端关闭")
-        buf += chunk
-    return buf
-
-
-def _handshake(sock: socket.socket, host: str, port: int, path: str) -> None:
-    """RFC6455 握手。响应首行不是 101 即抛 ConnectionError。"""
-    key = base64.b64encode(os.urandom(16)).decode()
-    req = (
-        "GET %s HTTP/1.1\r\n"
-        "Host: %s:%d\r\n"
-        "Upgrade: websocket\r\n"
-        "Connection: Upgrade\r\n"
-        "Sec-WebSocket-Key: %s\r\n"
-        "Sec-WebSocket-Version: 13\r\n\r\n" % (path, host, port, key)
-    )
-    sock.sendall(req.encode())
-    # 读响应头（到 \r\n\r\n）
-    head = b""
-    while b"\r\n\r\n" not in head:
-        head += sock.recv(1)
-    text = head.decode("latin-1")
-    if "101" not in text.split("\r\n")[0]:
-        raise ConnectionError("握手失败：%s" % text.split("\r\n")[0])
-
-
-def _send_text(sock: socket.socket, payload: str) -> None:
-    """发包。客户端帧必须掩码（RFC6455 5.3），否则对端会直接断连。"""
-    data = payload.encode("utf-8")
-    mask = os.urandom(4)
-    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
-    n = len(data)
-    if n < 126:
-        header = struct.pack("!BB", 0x81, 0x80 | n)
-    elif n < 65536:
-        header = struct.pack("!BBH", 0x81, 0x80 | 126, n)
-    else:
-        header = struct.pack("!BBQ", 0x81, 0x80 | 127, n)
-    sock.sendall(header + mask + masked)
-
-
-def _recv_frame(sock: socket.socket):
-    """收一帧，返回 ``(opcode, payload_bytes)``。"""
-    h = _recv_exact(sock, 2)
-    opcode = h[0] & 0x0F
-    masked = h[1] & 0x80
-    n = h[1] & 0x7F
-    if n == 126:
-        n = struct.unpack("!H", _recv_exact(sock, 2))[0]
-    elif n == 127:
-        n = struct.unpack("!Q", _recv_exact(sock, 8))[0]
-    mkey = _recv_exact(sock, 4) if masked else b""
-    data = _recv_exact(sock, n) if n else b""
-    if masked:
-        data = bytes(b ^ mkey[i % 4] for i, b in enumerate(data))
-    return opcode, data
-
-
-def collect_debug_events(
-    host: str, tag: str, key: str, port: Optional[int] = None, timeout: int = 60
-) -> List[Dict[str, Any]]:
-    """连上 App 跑一次调试，返回事件列表 ``[{"t": 秒, "text": 原文}, ...]``。
-
-    ``t`` 取 App 前缀里的相对耗时（与 App 日志时间轴一致）；没有前缀时退回本地
-    计时。``text`` 是**收到的原文**（含前缀）——聚合时再剥，这样 events 保留
-    完整证据，values 又能按前端习惯去掉噪音。
-
-    连不上 / 握手失败会抛异常（带原因），由调用方 decide 怎么呈现；
-    正常结束（对端 close 或一段时间无新帧）返回已收到的事件。
-    """
-    host = str(host or "").strip()
-    if not host:
-        raise ValueError("缺少 App 的 IP")
-    port = int(port or DEFAULT_DEBUG_PORT)
-    if not 0 < port < 65536:
-        raise ValueError("端口不合法：%s" % port)
-
-    key = str(key or "").strip() or "我"
-    events: List[Dict[str, Any]] = []
-    # 连接超时单独给：局域网拒连/不可达时能快速失败，而不是让用户等满 timeout
-    sock = socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
-    try:
-        sock.settimeout(min(timeout, RECV_TIMEOUT))
-        _handshake(sock, host, port, WS_PATH)
-        _send_text(
-            sock, json.dumps({"tag": str(tag or ""), "key": key}, ensure_ascii=False)
-        )
-        t0 = time.time()
-        while time.time() - t0 < timeout:
-            try:
-                opcode, data = _recv_frame(sock)
-            except socket.timeout:
-                break  # 一段时间没动静：当作结束（正常是收到 close 帧）
-            except (ConnectionError, OSError):
-                break  # 对端硬关闭（没发 close 帧）
-            if opcode == 0x8:  # close：App 跑完主动关，正常路径
-                break
-            if opcode == 0x9:  # ping → 必须回 pong，否则对端会判死
-                sock.sendall(struct.pack("!BB", 0x8A, 0x80) + os.urandom(4))
-                continue
-            if opcode == 0xA:  # pong
-                continue
-            text = data.decode("utf-8", "replace")
-            events.append(_make_event(text, time.time() - t0))
-    finally:
-        sock.close()
-    return events
-
-
-def _prefix_seconds(match: "re.Match") -> float:
-    """把 ``[mm:ss.SSS]`` 的匹配结果换成秒。"""
-    minutes = int(match.group(1))
-    seconds = int(match.group(2))
-    milli = match.group(3) or "0"
-    # 只取 3 位小数：``[00:01.5]`` 是 0.5 秒而不是 0.005 秒
-    return minutes * 60 + seconds + int(milli.ljust(3, "0")[:3]) / 1000.0
-
-
-def _make_event(text: str, fallback_t: float = 0.0) -> Dict[str, Any]:
-    """组装一条事件（原文 + 相对耗时）。"""
-    m = _PREFIX_RE.match(text)
-    t = _prefix_seconds(m) if m else float(fallback_t)
-    return {"t": round(t, 3), "text": text}
 
 
 def _strip_prefix(text: str) -> str:
@@ -634,7 +251,7 @@ def is_error_line(text: str) -> bool:
 
     公共的理由：事件线（``backend/api/job_timeline``）要知道该红哪一行，而这条判据
     **不许在前端抄第二份**（AGENTS #7 / #10）——两处各写一遍的后果不是报错，是同一个
-    页面在两个通道判出不同结论。
+    页面在前后端判出不同结论。
 
     收**带 ``[mm:ss.SSS]`` 前缀的原文**：先剥前缀再比行首，所以段内已剥过前缀的行与
     账本里的引擎原文同结论（``_strip_prefix`` 对无前缀文本是恒等的）。
@@ -697,8 +314,7 @@ def _split_segments(texts: Sequence[str]) -> List[Dict[str, Any]]:
             pending.append(text)
 
     if not segments:
-        # 空事件流不产段：凭空造一个空的「正文」步会让抽屉显示一个假的正文步，
-        # 调用方（run_app_debug）对零事件本来就有专门的提示
+        # 空事件流不产段：凭空造一个空的「正文」步会让抽屉显示一个假的正文步
         if not pending:
             return []
         name = _infer_entry_name(pending) or "content"
@@ -731,7 +347,7 @@ def engine_pages(raw: Any) -> Dict[str, str]:
     if not isinstance(raw, dict):
         if raw:
             print(
-                "[app_debug] engine_html 形状不对（期望 {url: html}，实测 %s），已忽略"
+                "[debug_steps] engine_html 形状不对（期望 {url: html}，实测 %s），已忽略"
                 % type(raw).__name__,
                 file=sys.stderr,
             )
@@ -810,7 +426,7 @@ def network_entries(raw: Any) -> List[Dict[str, Any]]:
     if not isinstance(raw, list):
         if raw:
             print(
-                "[app_debug] network 形状不对（期望数组，实测 %s），已忽略"
+                "[debug_steps] network 形状不对（期望数组，实测 %s），已忽略"
                 % type(raw).__name__,
                 file=sys.stderr,
             )
@@ -849,7 +465,7 @@ def matched_map(raw: Any) -> Dict[str, Dict[str, str]]:
     if not isinstance(raw, dict):
         if raw:
             print(
-                "[app_debug] matched_html 形状不对（期望 {url: {step: html}}，实测 %s），"
+                "[debug_steps] matched_html 形状不对（期望 {url: {step: html}}，实测 %s），"
                 "已忽略" % type(raw).__name__,
                 file=sys.stderr,
             )
@@ -914,8 +530,8 @@ def build_steps(
     ``runtime``：L3 运行时形状（形状闸门 :func:`runtime_map`）——只对正文页武装采集，
     挂在正文步上（L3 源「看运行时形状 → 生成正文图片规则草稿」的材料）。
 
-    ``events`` 可以是 ``collect_debug_events`` 的返回值（``{"t","text"}``），
-    也可以是裸文本列表——聚合只用到文本，这样测试不必构造事件字典。
+    ``events`` 可以是事件记录（``{"t","text"}``），也可以是裸文本列表——
+    聚合只用到文本，这样测试不必构造事件字典。
 
     每段产出与调试那条链完全同形的 step（经
     ``quality.Judgement.as_step_dict`` 摊平，**不在这里抄一份字典字面量**）：
@@ -924,8 +540,8 @@ def build_steps(
       - ``verdict``：段内有错误行 → fail；有 ``︽X页解析完成`` → pass；否则 unknown
       - ``values``：该段内所有事件原文（已去耗时前缀，保留 ┌/└ 成对结构）
       - ``url``：段内 ``≡获取成功:<URL>`` 的 URL（没有则空）
-      - ``matched_html``：本机引擎那一路带回来的命中 DOM（没有则空串——设备 WS 只推文本）
-      - ``structured``：本机引擎的结构化字段结果（没有则缺省——设备通道没有）
+      - ``matched_html``：本机引擎带回来的命中 DOM（没有则空串）
+      - ``structured``：本机引擎的结构化字段结果（没有则缺省）
       - ``notes``：该段里的 ``◇`` 统计行
     """
     texts = [(_event_text(e)) for e in (events or [])]
@@ -1053,7 +669,7 @@ def build_steps(
                 url=url,
                 page_id=PAGE_IDS.get(name, ""),
                 values=values,
-                # 取不到就是空（设备通道、或引擎没回填）
+                # 取不到就是空（引擎没回填）
                 matched_html=step_matched,
                 detail=detail,
             )
@@ -1066,7 +682,7 @@ def build_steps(
             steps[-1]["detail"] = ""
             steps[-1]["reason"] = ""
         # 结构化结果按**段名**直接取（Kotlin 采集时就按段记）；没有就不设键——
-        # 设备通道没有这份材料，消费方用 `step.get("structured")` 判存在，别信默认值
+        # 不是每份结果都有这份材料，消费方用 `step.get("structured")` 判存在，别信默认值
         step_structured = (structured or {}).get(name)
         if step_structured:
             steps[-1]["structured"] = step_structured
@@ -1090,7 +706,7 @@ def build_steps(
                 ]
                 steps[-1]["has_notes"] = True
         # L3 运行时形状挂在**正文步**（采集只对正文页武装——形状是这次正文页上的
-        # params 观测）。没有就不设键：设备通道没有这份材料，消费方用键存在性判断。
+        # params 观测）。没有就不设键：消费方用键存在性判断。
         if name == "content" and runtime:
             steps[-1]["runtime"] = runtime
     return steps
@@ -1116,7 +732,7 @@ def structured_map(raw: Any) -> Dict[str, Dict[str, Any]]:
     if not isinstance(raw, dict):
         if raw:
             print(
-                "[app_debug] structured 形状不对（期望 {steps, v, fails}，实测 %s），已忽略"
+                "[debug_steps] structured 形状不对（期望 {steps, v, fails}，实测 %s），已忽略"
                 % type(raw).__name__,
                 file=sys.stderr,
             )
@@ -1125,7 +741,7 @@ def structured_map(raw: Any) -> Dict[str, Dict[str, Any]]:
     if not isinstance(steps, dict):
         if steps:
             print(
-                "[app_debug] structured.steps 形状不对（期望 {段名：{字段：值}}，实测 %s），"
+                "[debug_steps] structured.steps 形状不对（期望 {段名：{字段：值}}，实测 %s），"
                 "已忽略" % type(steps).__name__,
                 file=sys.stderr,
             )
@@ -1211,7 +827,7 @@ def runtime_map(raw: Any) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         if raw:
             print(
-                "[app_debug] runtime 形状不对（期望 {params_type, keys, chapter_images}，"
+                "[debug_steps] runtime 形状不对（期望 {params_type, keys, chapter_images}，"
                 "实测 %s），已忽略" % type(raw).__name__,
                 file=sys.stderr,
             )
@@ -1457,7 +1073,7 @@ def fetch_debug_pages(
             continue
         # URL 可能自带 ``,{...}`` 请求选项（method/headers/body）——与 App 同一
         # 套语法，抓取前拆出来应用，否则带选项的链接会被当成 GET 发出去，
-        # 抓回来的往往不是 App 看到的那份
+        # 抓回来的往往不是引擎看到的那份
         _carrier = RuleCarrier.parse(url, strict=False)
         fetch_url, opts = _carrier.selector, _carrier.options
         req_headers = dict(headers)
@@ -1469,10 +1085,10 @@ def fetch_debug_pages(
         body = str(opts.get("body", "") or "")
         if method == "POST" and ("{{" in body or "<js>" in body or "@js:" in body):
             # body 里的模板/JS 只有 App（Rhino）求得了值：本地硬抓发出去的是
-            # 字面量，拿回来的多半是参数错误页——不如明说，让用户连 App 看
+            # 字面量，拿回来的多半是参数错误页——不如明说，不拿假页面冒充
             _note(
                 step,
-                "正文链接的 body 带未求值的模板/JS，本地抓不了这一页，请连 App 调试",
+                "正文链接的 body 带未求值的模板/JS，本地抓不了这一页：换一条规则或人工检查",
             )
             continue
         try:
@@ -1505,7 +1121,7 @@ def fetch_debug_pages(
     #
     # **判到 L2 / 判不了时会再看页面引用的那几份脚本**（`core/js_hints`）：站点把取数 /
     # 解密逻辑放 bundle 里时页面 HTML 上一个痕迹都没有——实测小爱漫画章节页就这么被判低
-    # 了一档（2026-09-21）。**两条通道走同一个函数**，否则同一页会在抽屉与生成链里被判成
+    # 了一档（2026-09-21）。**两条路径走同一个函数**，否则同一页会在抽屉与生成链里被判成
     # 两层；它只在轻判落在 L2 / 判不了时发生，L1 的页一次额外请求都不发。取脚本用
     # `fetch_ex`：**只读缓存模式照旧生效**（缓存里没有就跳过，并在证据里留一行原因）。
     src_type = Q.safe_int((source or {}).get("bookSourceType", 0))
@@ -1542,74 +1158,3 @@ def fetch_debug_pages(
         page["page_layer"] = deep["verdict"]
 
     return list(pages.values())
-
-
-# ------------------------------------------------------------------ 对外入口
-def run_app_debug(
-    host: str,
-    source_url_raw: str,
-    key: str,
-    port: Optional[int] = None,
-    timeout: int = 60,
-    source: Optional[Dict[str, Any]] = None,
-    proxy: str = "",
-) -> Dict[str, Any]:
-    """连 App 跑一次调试，返回与设备通道同形状的结果，供前端抽屉直接消费。
-
-    返回 ``{"source": "app", "steps": [...], "pages": [...], "all_ok": bool,
-    "events": [{"t": 秒, "text": 原文}], "error": ""}``。
-
-    ``source_url_raw`` 必须是**导入原文** ``bookSourceUrl``（理由见模块头注释）；
-    ``source`` 传完整书源 dict 时才会用上它自己的 header / charset 抓页面，
-    不传也能跑（页面用默认头抓，可能与 App 看到的略有差异）。
-    """
-    out: Dict[str, Any] = {
-        "source": "app",
-        "steps": [],
-        "pages": [],
-        "all_ok": True,
-        "events": [],
-        "error": "",
-    }
-    host = str(host or "").strip()
-    try:
-        events = collect_debug_events(
-            host, source_url_raw, key, port=port, timeout=timeout
-        )
-    except Exception as e:
-        # 连不上/超时**不是 500**：端口、局域网、App 的「Web 服务」开关都是
-        # 用户侧能自己修的事，错误信息里要把排查方向说清楚
-        out["error"] = (
-            "连不上 App 的调试端口 ws://%s:%s%s（%s: %s）。"
-            "请确认：App 里已打开「Web 服务」、手机与电脑在同一局域网、"
-            "端口填的是 App 显示的 HTTP 端口 + 1。"
-            % (host or "?", port or DEFAULT_DEBUG_PORT, WS_PATH, type(e).__name__, e)
-        )
-        return out
-
-    out["events"] = events
-    if not events:
-        out["error"] = _ZERO_EVENT_HINT
-        return out
-
-    steps = build_steps(events)
-    try:
-        pages = fetch_debug_pages(steps, source, proxy=proxy)
-    except Exception as e:
-        # 抓页面本就被设计成不抛（逐页 try）；这里是最后一道保险——
-        # 绝不能因为「补证据」失败而把已经拿到的判定结果丢掉
-        pages = []
-        if steps:
-            steps[0]["notes"] = list(steps[0]["notes"]) + ["页面抓取整体失败：%s" % e]
-            steps[0]["has_notes"] = True
-    out["steps"] = steps
-    out["pages"] = pages
-    # 页面渲染事实到这里才定：此刻写「这份材料能回答什么」（唯一判据在 page_layer）。
-    page_layer.annotate_material_verdict(pages)
-    # 同一口径：只有 fail 会让 all_ok 变 False（unknown 不算坏）
-    out["all_ok"] = all(s["ok"] for s in steps)
-    # 详情组一键填充建议内嵌进结果（与本机引擎同一条纪律，core.autofill.attach_autofill）
-    from core.autofill import attach_autofill
-
-    attach_autofill(steps, pages)
-    return out

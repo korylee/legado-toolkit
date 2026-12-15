@@ -17,7 +17,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from core.app_debug import fetch_debug_pages
+from core.debug_steps import fetch_debug_pages
 from core.quality import interstitial_marker
 from services.add_source import _page_for_analysis
 
@@ -52,7 +52,7 @@ class DrawerMaterialTests(unittest.TestCase):
         return [{"name": "search", "url": "https://a.com/s", "page_id": "search"}]
 
     def test_interstitial_page_is_kept_but_not_judged_as_a_site(self):
-        with mock.patch("core.app_debug.fetch_ex",
+        with mock.patch("core.debug_steps.fetch_ex",
                         return_value=mock.Mock(html=CHALLENGE, cached=False,
                                                fetched_at="", charset="")):
             pages = fetch_debug_pages(self._steps(), {})
@@ -198,7 +198,7 @@ class BrowserErrorPageTests(unittest.TestCase):
         self.assertEqual(browser_error_marker(NORMAL), "")
 
     def test_the_drawer_keeps_it_but_says_which_kind_it_is(self):
-        with mock.patch("core.app_debug.fetch_ex",
+        with mock.patch("core.debug_steps.fetch_ex",
                         return_value=mock.Mock(html=self.ERROR_PAGE, cached=False,
                                                fetched_at="", charset="")):
             pages = fetch_debug_pages(self._steps(), {})

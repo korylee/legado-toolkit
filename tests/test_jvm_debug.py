@@ -319,7 +319,7 @@ class MaterialKindTests(unittest.TestCase):
     def test_unknown_when_render_facts_are_missing(self):
         """读不到渲染事实时不许说它是静态页（AGENTS #12）。
 
-        三种「读不到」：整份侧车没有渲染键（老侧车 / 设备通道）、`rendered` 为空、
+        三种「读不到」：整份侧车没有渲染键（老侧车 / 老结果）、`rendered` 为空、
         以及渲染成功但老侧车没说这次传没传 JS（`render_js` 缺席）。
         """
         self.assertEqual(jvm_debug.material_kind({}), jvm_debug.MATERIAL_UNKNOWN)
@@ -391,7 +391,7 @@ class RunJvmDebugTests(_RunCase):
         self.assertEqual(self.launcher_calls, [])
 
     def test_assembles_steps_events_and_reports_cookie_len(self) -> None:
-        """真 fixture 走一遍：形状必须与设备通道同形（前端零改动接得上）。"""
+        """真 fixture 走一遍：结果形状要能直接喂前端调试抽屉。"""
         self._patch("_run_launcher", self._fake_launcher(
             events=self._fixture_events(),
             meta={"code": 0, "cookie_len": 11, "cookie_note": "no_cookie_for_domain",
@@ -412,7 +412,7 @@ class RunJvmDebugTests(_RunCase):
         self.assertTrue(all({"name"} <= set(s) for s in r["steps"]))
         self.assertTrue(r["events"], "事件流要带上（抽屉的事件页签要用）")
         self.assertTrue(all({"t", "text"} <= set(e) for e in r["events"]),
-                        "事件形状要与设备通道一致：[{t: 秒, text: 原文}]")
+                        "事件形状要是 [{t: 秒, text: 原文}]")
         self.assertEqual(len(r["pages"]), 1, "补抓要接上（抽屉靠它看源码）")
 
     def test_render_facts_are_surfaced_and_absence_stays_empty(self) -> None:
@@ -451,7 +451,7 @@ class RunJvmDebugTests(_RunCase):
     def test_matched_html_from_the_sidecar_reaches_the_right_step(self) -> None:
         """第三期：侧车里的 `matched_html` 按**每段自己的 url + 段名**落到 steps 上。
 
-        形状不对整块丢掉的闸门由 `test_app_debug.MatchedHtmlTests` 管，这里只钉跨模块那
+        形状不对整块丢掉的闸门由 `test_debug_steps.MatchedHtmlTests` 管，这里只钉跨模块那
         一段（Kotlin 写侧车 → 这里读 → `build_steps`）。fixture 里**详情页与目录页是同一个
         URL**（真实产出就是这样）：两条段各取自己那段名，不许互相串。
         """

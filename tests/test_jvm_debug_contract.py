@@ -18,7 +18,7 @@ import pathlib
 import re
 import unittest
 
-from core.app_debug import build_steps, _split_segments, _strip_prefix, _PREFIX_RE
+from core.debug_steps import build_steps, _split_segments, _strip_prefix, _PREFIX_RE
 
 FIXTURE = pathlib.Path(__file__).parent / "fixtures" / "appservice_debug_52shuku.ndjson"
 
@@ -178,7 +178,7 @@ class TestLoginMarkerParity(unittest.TestCase):
 
     为什么要有这条：判定发生在 JVM 里（`SourceCookies.loginMarkerOf`，那是产生结论的地方），
     而权威那份在 `core/models.py: LOGIN_MARKERS`（本地回放用的）——跨语言没法共享代码，
-    只能靠这条测试把「两边各改一边」拦住。漂了的后果不是报错，是**同一个页面在两个通道
+    只能靠这条测试把「两边各改一边」拦住。漂了的后果不是报错，是**同一个页面在两侧
     判出不同结论**（一个说需登录、一个说没结果），而那正是 AGENTS #4 那类静默错。
 
     对照的是**源码字面量**（不跑 Kotlin）：读 `SourceCookies.kt` 里的那串词，与
@@ -226,7 +226,7 @@ class TestMatchedStepNameParity(unittest.TestCase):
     """命中回填（第三期）的**词汇与上限**两侧必须一致。
 
     为什么要有这条：`matched_html` 的形状是 `{url: {段名: DOM}}`，**段名由 Kotlin 写、
-    由 Python 取**（`core/app_debug.build_steps` 按每段自己的 url + 段名查）。跨语言没法
+    由 Python 取**（`core/debug_steps.build_steps` 按每段自己的 url + 段名查）。跨语言没法
     共享代码，两边各改一边的后果不是报错，是**那块证据永远空着**——抽屉里显示成「这条
     规则没有选中任何 DOM」，而其实是没人去取（AGENTS #4 / #22⑤ 那一类）。
 
@@ -245,7 +245,7 @@ class TestMatchedStepNameParity(unittest.TestCase):
 
     def test_step_names_are_names_python_actually_asks_for(self):
         """本机侧记的每个段名，Python 都得真的会去取（权威词表在 SEGMENT_NAMES）。"""
-        from core.app_debug import SEGMENT_NAMES
+        from core.debug_steps import SEGMENT_NAMES
         names, _ = self._names_and_text()
         self.assertTrue(names, "MATCHED_STEP_NAMES 不该是空的")
         unknown = [n for n in names if n not in set(SEGMENT_NAMES.values())]
@@ -274,11 +274,11 @@ class TestMatchedStepNameParity(unittest.TestCase):
     def test_bookinfo_field_suffixes_match_python(self):
         """详情段字段子键两侧逐词比对：字段名与顺序都要一致。
 
-        Kotlin 写 `bookUrl.<字段>` 子键，Python 按 `core.app_debug.BOOKINFO_FIELD_LABELS`
+        Kotlin 写 `bookUrl.<字段>` 子键，Python 按 `core.debug_steps.BOOKINFO_FIELD_LABELS`
         展开——两边各改一边的后果不是报错，是那个字段的命中 DOM 永远不显示
         （AGENTS #22⑤）。字段名单独从 Kotlin 源码字面量里读。
         """
-        from core.app_debug import BOOKINFO_FIELD_LABELS
+        from core.debug_steps import BOOKINFO_FIELD_LABELS
         text = self.KOTLIN.read_text(encoding="utf-8")
         block = text.split("internal val MATCHED_INFO_FIELDS = listOf(", 1)
         self.assertEqual(len(block), 2, "DebugService.kt 里找不到 MATCHED_INFO_FIELDS")
@@ -339,7 +339,7 @@ class TestStructuredParity(unittest.TestCase):
         self.assertEqual(unknown, [], "前端消费了引擎不产出的字段：%s" % unknown)
 
     def test_step_names_are_names_python_actually_asks_for(self):
-        from core.app_debug import SEGMENT_NAMES
+        from core.debug_steps import SEGMENT_NAMES
         text = self.DEBUG.read_text(encoding="utf-8")
         block = text.split("val stepKey = when (event.kind)", 1)
         self.assertEqual(len(block), 2, "DebugService.kt 里找不到 stepKey 的 when 分派")
@@ -368,7 +368,7 @@ class TestStructuredParity(unittest.TestCase):
     def test_limits_match_the_python_side(self):
         """条数/字段长度上限两侧一致：Kotlin 产材料、Python 闸门兜底——
         上限各改一边的话，Python 的截断永远不生效或白白截断。"""
-        from core.app_debug import STRUCTURED_STR_MAX
+        from core.debug_steps import STRUCTURED_STR_MAX
         kt = self.KOTLIN.read_text(encoding="utf-8")
         block = kt.split("const val VALUE_MAX = ", 1)
         self.assertEqual(len(block), 2, "StructuredResult.kt 里找不到 VALUE_MAX")
@@ -533,7 +533,7 @@ class TestRuntimeParity(unittest.TestCase):
     """L3 运行时形状采集：**表达式字段、侧车键、闸门消费键**两侧必须一致。
 
     为什么要有这条：形状是 Kotlin 在页面上 evaluate 出来、写进侧车 `runtime` 键、
-    Python 按 `core.app_debug.runtime_map` 消费的。跨语言没法共享常量，两边各改一边的
+    Python 按 `core.debug_steps.runtime_map` 消费的。跨语言没法共享常量，两边各改一边的
     后果不是报错，是**那个字段永远空着**——「params 是不是对象 / 图片有几张」在界面上
     没人答得出来，而看起来像「这个源没有运行时数据」（AGENTS #4 / #22⑤ 那一类）。
 
@@ -547,7 +547,7 @@ class TestRuntimeParity(unittest.TestCase):
 
     def test_the_shape_expression_produces_the_fields_python_consumes(self):
         """表达式里的字段名 ⊇ 闸门认的字段名（全局候选 + params 兼容段）。"""
-        from core.app_debug import RUNTIME_GLOBALS_MAX, RUNTIME_KEYS_MAX
+        from core.debug_steps import RUNTIME_GLOBALS_MAX, RUNTIME_KEYS_MAX
         expr = self.BRIDGE.read_text(encoding="utf-8")
         block = expr.split("internal val RUNTIME_SHAPE_EXPR", 1)
         self.assertEqual(len(block), 2, "BrowserBridge.kt 里找不到 RUNTIME_SHAPE_EXPR")
@@ -565,12 +565,12 @@ class TestRuntimeParity(unittest.TestCase):
         self.assertNotIn("rec.value", body, "全局候选在采元素值而不是形状")
         # 键名上限两侧一致
         self.assertIn("slice(0, KEY_MAX)", body,
-                      "Kotlin 的键名上限变量名变了，与 core.app_debug 的对齐要重写")
+                      "Kotlin 的键名上限变量名变了，与 core.debug_steps 的对齐要重写")
         self.assertIn("KEY_MAX = %d" % RUNTIME_KEYS_MAX, body,
-                      "Kotlin 的键名上限与 core.app_debug.RUNTIME_KEYS_MAX 漂了")
+                      "Kotlin 的键名上限与 core.debug_steps.RUNTIME_KEYS_MAX 漂了")
         # 候选数量上限两侧一致（多了会静默截断，看不见「还有 N 个」）
         self.assertIn("globals = cands.slice(0, %d)" % RUNTIME_GLOBALS_MAX, body,
-                      "Kotlin 的候选上限与 core.app_debug.RUNTIME_GLOBALS_MAX 漂了")
+                      "Kotlin 的候选上限与 core.debug_steps.RUNTIME_GLOBALS_MAX 漂了")
 
     def test_the_sidecar_key_and_gate_are_wired(self):
         """侧车写 `runtime`、jvm_debug 读 `runtime`——键名两边一样（同 TestEngineHtmlKeyParity）。"""
@@ -803,7 +803,7 @@ class TestPageVarsShapeParity(unittest.TestCase):
     """`page_vars` / `functions`：侧车采、Python 读的两个新键（AGENTS #22③）。
 
     两侧各解析一遍（Kotlin 在 `BrowserBridge` 造 JSON，Python 在
-    `core.app_debug.runtime_map` 收），对端改键名或改类型时 Python 侧**静默丢弃**
+    `core.debug_steps.runtime_map` 收），对端改键名或改类型时 Python 侧**静默丢弃**
     ——「读不到 ≠ 没有」（AGENTS #12）。所以钉两件事：生产侧确实写了这几个键、
     消费侧确实把它们读出来。
     """
@@ -817,7 +817,7 @@ class TestPageVarsShapeParity(unittest.TestCase):
             self.assertIn(key, kt, "侧车没写 %s——Python 侧会静默读不到" % key)
 
     def test_runtime_map_keeps_the_shape(self):
-        from core.app_debug import runtime_map
+        from core.debug_steps import runtime_map
 
         out = runtime_map({
             "globals": [{"name": "chapter_images", "type": "[object Array]", "count": 131,

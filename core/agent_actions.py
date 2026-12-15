@@ -3,7 +3,7 @@
 
 This is a protocol boundary, not an executor. A validated proposal is still only a
 suggestion: callers must perform the requested verification before applying any rule
-or strategy, and this module never calls the network, App, model, or source store.
+or strategy, and this module never calls the network, model, or source store.
 """
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ ACTIONS = (
     "suggest_rule",
     "edit_rule",
     "run_jvm_debug",
-    "run_app_debug",
     "inspect_runtime",
     "suggest_api_rule",
     "ask_user",
@@ -37,7 +36,6 @@ ACTION_BUDGET = {
     "suggest_rule": "model_call",
     "edit_rule": "free",
     "run_jvm_debug": "evidence",
-    "run_app_debug": "evidence",
     "inspect_runtime": "evidence",
     "suggest_api_rule": "model_call",
     "ask_user": "free",
@@ -85,13 +83,13 @@ def model_calls_budget(field_kinds: Any) -> int:
     return max(MODEL_CALLS_PER_TURN, len(groups))
 
 def _steps() -> tuple:
-    """调试**步骤名**的白名单：派生自 `core.app_debug.SEGMENT_NAMES` 的取值
+    """调试**步骤名**的白名单：派生自 `core.debug_steps.SEGMENT_NAMES` 的取值
     （= 前端 STEP_LABELS 的键），**不另抄一份**——两份清单一改一边不报错，
     只会在某条提案上突然「step 不受支持」。
     与 `core.debug_keys.TARGETS` 不是同一套词表：那边是「调试入口目标」
     （有 info、没有 bookUrl）；惰性导入，agent_actions 本身是叶子模块。
     """
-    from core.app_debug import SEGMENT_NAMES
+    from core.debug_steps import SEGMENT_NAMES
     return tuple(SEGMENT_NAMES.values())
 
 
@@ -103,7 +101,6 @@ def _steps() -> tuple:
 EXECUTION_ACTIONS = {
     "edit_rule": ("edit_rule",),
     "run_jvm_debug": ("run_debug",),
-    "run_app_debug": ("run_debug",),
     "inspect_runtime": (),
     "suggest_rule": ("apply_candidate", "apply_and_rerun"),
     "suggest_api_rule": ("apply_candidate",),
@@ -117,7 +114,6 @@ REASON_CODES = (
     "rule_missing",
     "needs_runtime",
     "needs_jvm_debug",
-    "needs_app_debug",
     "needs_network_evidence",
     "needs_login",
     "insufficient_evidence",
@@ -125,14 +121,13 @@ REASON_CODES = (
     "unsupported_layer",
     "user_confirmation_required",
 )
-_VERIFICATION_METHODS = ("jvm", "app", "user")
+_VERIFICATION_METHODS = ("jvm", "user")
 _TOP_LEVEL = {"action", "layer", "reason_code", "proposal", "verification", "evidence_refs"}
 _VERIFICATION_FIELDS = {"required", "method"}
 _ACTION_FIELDS = {
     "suggest_rule": {"field", "rule", "strategy"},
     "edit_rule": {"field"},
     "run_jvm_debug": {"target", "query"},
-    "run_app_debug": {"target", "query"},
     "inspect_runtime": {"runtime_field", "scope"},
     "suggest_api_rule": {"field", "method", "path", "json_path", "rule", "strategy"},
     "ask_user": {"question", "options"},
@@ -228,7 +223,7 @@ def _validate_proposal(action: str, value: Any) -> dict[str, Any]:
             out["path"] = _strict_text(value["path"], "path", limit=240)
         if "json_path" in value:
             out["json_path"] = _strict_text(value["json_path"], "json_path", limit=240)
-    if action in ("run_jvm_debug", "run_app_debug"):
+    if action == "run_jvm_debug":
         if "target" not in value:
             _fail("invalid_proposal", "%s 必须提供 target" % action)
         target = _strict_text(value["target"], "target", limit=20)
@@ -362,7 +357,7 @@ def fix_kinds() -> tuple:
     由这层映射钉住。
     """
     out: list[str] = []
-    for action in ("edit_rule", "run_jvm_debug", "run_app_debug"):
+    for action in ("edit_rule", "run_jvm_debug"):
         for kind in EXECUTION_ACTIONS.get(action, ()):
             if kind not in out:
                 out.append(kind)
@@ -376,5 +371,5 @@ def fix_kinds() -> tuple:
 
 
 def probe_kinds() -> tuple:
-    """取证类动作——``agent_plan.PROBE_KINDS`` 的权威来源（换通道观测的通道词表）。"""
-    return ("app", "jvm")
+    """取证类动作——``agent_plan.PROBE_KINDS`` 的权威来源（取证通道词表）。"""
+    return ("jvm",)

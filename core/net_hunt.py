@@ -282,7 +282,7 @@ def search_api_via_engine(url: str, keyword: str, timeout: int = 120) -> Optiona
     才返回 None。这样「没有候选」与「没有材料」不会再混成一句话。
     """
     from core.jvm_debug import page_from_engine
-    from core.app_debug import network_entries
+    from core.debug_steps import network_entries
     try:
         captured = page_from_engine(url, timeout=timeout, with_requests=True)
     except Exception:

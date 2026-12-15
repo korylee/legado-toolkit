@@ -31,7 +31,7 @@ internal object StructuredResult {
      *  在 Python prompt 层统一处理。 */
     const val VALUE_MAX = 50000
 
-    /** 段名 = `core/app_debug.SEGMENT_NAMES` 的取值（逐词比对钉在 TestStructuredParity）。 */
+    /** 段名 = `core/debug_steps.SEGMENT_NAMES` 的取值（逐词比对钉在 TestStructuredParity）。 */
     val STEP_NAMES = listOf("search", "explore", "bookUrl", "toc", "content")
 
     fun collect(

@@ -27,7 +27,7 @@ from fastapi.responses import StreamingResponse
 from backend.api.jobs import _job_row
 from backend.deps import get_store
 from backend.jobs import run_events, runner
-from core import app_debug
+from core import debug_steps
 from core.store import Store, TERMINAL_JOB_STATUSES
 
 router = APIRouter()
@@ -89,7 +89,7 @@ def _events_after(run_dir: pathlib.Path, after: int) -> Tuple[List[Dict[str, Any
     """事件增量：行号即 seq（读到的第几行就是第几号）。
 
     调试原文行（``entity=debug/to=line``）在 ``data.tone`` 上带 error / info：
-    哪一行是引擎原话里的错误行只在 ``core/app_debug.is_error_line`` 判一次。
+    哪一行是引擎原话里的错误行只在 ``core.debug_steps.is_error_line`` 判一次。
     """
     got, cursor = _lines_after(run_dir / run_events.EVENTS_NAME, after, _EVENT_PAGE_CAP)
     events: List[Dict[str, Any]] = []
@@ -105,7 +105,7 @@ def _events_after(run_dir: pathlib.Path, after: int) -> Tuple[List[Dict[str, Any
                 if not isinstance(data, dict):
                     data = {}
                 text = str(data.get("text") or "")
-                data["tone"] = ("error" if app_debug.is_error_line(text) else "info")
+                data["tone"] = ("error" if debug_steps.is_error_line(text) else "info")
                 ev["data"] = data
             events.append(ev)
     return events, cursor

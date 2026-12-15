@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
-"""JVM 调试通道：把「跑一次 App 调试链」收成可复用的模块。
+"""JVM 调试：把「跑一次本机引擎调试链」收成可复用的模块。
 
 **为什么单开一个模块**：这条链有两个消费方——CLI（`scripts/jvm_debug_run.py`）与后端
 `POST /api/rules/jvm-debug`。参数拼装与产物解析各写一份就会漂，而漂的表现是「界面上跑
 出来的和命令行跑出来的不一样」——排查时根本想不到是两份实现。
 
-**返回体与设备通道（`core/app_debug.run_app_debug`）同形状**
-（`source/steps/pages/all_ok/events/error`），且事件流与设备 WS **逐事件同构**——
-前端抽屉与卡片零改动就能吃（`build_steps` 一行不改）。
+**返回体**（与前端结果契约同形）：`source/steps/pages/all_ok/events/error`（`source`
+恒为 `"jvm"`）——前端抽屉与卡片直接消费（`core.debug_steps.build_steps`）。
 
 **两条边界**：① `pages` 是 `fetch_debug_pages` **补抓**的（抽屉的「整页源码」需要整页 HTML；
 而**规则命中的那块 DOM** 现在由本机引擎自己带回来——侧车里的 `matched_html`，见
@@ -31,8 +30,8 @@ from uuid import uuid4
 
 from core.debug_result import page_map
 
-from core.app_debug import (build_steps, engine_pages, fetch_debug_pages, matched_map,
-                            network_entries, runtime_map, structured_map)
+from core.debug_steps import (build_steps, engine_pages, fetch_debug_pages, matched_map,
+                             network_entries, runtime_map, structured_map)
 from core.debug_keys import EXPLORE_PREFIX, is_content_key
 from core.paths import ARGS_PARTS, data_path, job_run_dir
 from core import quality as Q
@@ -433,7 +432,7 @@ def page_from_engine(url: str, *, timeout: int = 60, render: bool = True,
 MATERIAL_WEBJS_OUTPUT = "webjs_output"
 MATERIAL_RENDERED_DOM = "rendered_dom"
 MATERIAL_STATIC = "static_html"
-#: 读不到渲染事实（老侧车 / 设备通道 / 多页渲染里没有事实的那几页）。
+#: 读不到渲染事实（老侧车 / 多页渲染里没有事实的那几页）。
 #: **读不到 ≠ 静态页**（AGENTS #12）：没有「这次没渲染」这条事实，就不许说它是静态页。
 MATERIAL_UNKNOWN = "unknown"
 #: **我们自己另抓的一份**（`page.origin == "fetch"`）：走的是普通 HTTP，浏览器压根没参与，
@@ -497,13 +496,13 @@ def material_kind(page: Any) -> str:
 def _reject_full_page_content(steps: Any, pages: Any) -> None:
     """正文步「取到整页」时改判：**pass 不许留在那里**。
 
-    判据在 `app_debug.looks_like_full_page`（材料自己的页头文字出现在正文里）。
+    判据在 `core.debug_steps.looks_like_full_page`（材料自己的页头文字出现在正文里）。
     放在这里而不是 `build_steps` 里，因为**材料是这一步之后才补上的**——判据要拿
     同一份材料当锚。实测（2026-10-23 发发漫画）：`body@html` 取到 2534 字符、
     含「大家都在搜/首页/排行/分类」，引擎照样打「正文页解析完成」。
     """
-    from core.app_debug import (FULL_PAGE_CONTENT_REASON, content_output,
-                                looks_like_full_page)
+    from core.debug_steps import (FULL_PAGE_CONTENT_REASON, content_output,
+                                 looks_like_full_page)
 
     by_id = page_map({"pages": pages})
     for step in (steps or []):
@@ -535,7 +534,7 @@ def _annotate_render(pages: Any, out: Dict[str, Any]) -> None:
       - 渲染成功且有 `render_js` 事实时写 `render_js`（响应体是不是脚本求值结果）；
       - **每一页**都写 `material_kind`（`material_kind()` 一份判据，含 unknown）——
         没有渲染事实的页也写，消费方据此知道「读不到」，不必自己再猜。
-    侧车没有渲染键（老侧车 / 设备通道）时只跳过渲染事实部分：**读不到 ≠ 没渲染**（AGENTS #12）。
+    侧车没有渲染键（老侧车）时只跳过渲染事实部分：**读不到 ≠ 没渲染**（AGENTS #12）。
     """
     if out.get("rendered") is not None:
         render_url = str(out.get("render_url") or "")
@@ -589,7 +588,7 @@ def run_jvm_debug(source: Dict[str, Any],
                   launcher: Optional[Callable[[], Tuple[int, float, str, str]]] = None,
                   readiness_result: Optional[Dict[str, Any]] = None,
                    ) -> Dict[str, Any]:
-    """跑一次 JVM 调试，返回与设备通道同形状的结果。
+    """跑一次 JVM 调试，返回结果体。
 
     ``out_path`` 只是给测试用的覆盖口；未指定时会在 `data/app_probe/runs/` 下创建
     本次调试的独立目录（``run_dir`` 指定就用它——任务链按任务号定目录，见
@@ -766,7 +765,7 @@ def run_jvm_debug(source: Dict[str, Any],
     out["network_events"] = int(meta.get("network_events") or 0)
     out["network_types"] = str(meta.get("network_types") or "")
     out["network_drops"] = str(meta.get("network_drops") or "")
-    # 事件：与设备通道**同形** `[{"t": 秒, "text": 原文}]`（抽屉按这个渲染）
+    # 事件：`[{"t": 秒, "text": 原文}]`（抽屉按这个渲染）
     out["events"] = [{"t": round((e.get("elapsed_ms") or 0) / 1000.0, 3),
                       "text": e.get("text", "")} for e in events_raw]
     if not events_raw:
@@ -813,11 +812,11 @@ def run_jvm_debug(source: Dict[str, Any],
         annotate_material_verdict(out["pages"])
         _reject_full_page_content(steps, out["pages"])
     except Exception as e:
-        # 补证据失败绝不能把已经拿到的判定丢掉（与设备通道同一立场）
+        # 补证据失败绝不能把已经拿到的判定丢掉
         if steps:
             steps[0]["notes"] = list(steps[0]["notes"]) + ["页面抓取整体失败：%s" % e]
             steps[0]["has_notes"] = True
-    # 抓包（侧车 `network` 键）：L4 的材料。形状闸门在 `core/app_debug.network_entries`，
+    # 抓包（侧车 `network` 键）：L4 的材料。形状闸门在 `core.debug_steps.network_entries`，
     # 它与 `pages[]` 一样是**证据**——坏了整块丢掉，但绝不带走已经拿到的判定
     out["network"] = network_entries(meta.get("network"))
     out["steps"] = steps

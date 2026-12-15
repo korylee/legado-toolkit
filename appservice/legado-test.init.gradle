@@ -8,7 +8,7 @@ import org.gradle.api.tasks.PathSensitivity
 //     <fork>\gradlew.bat -p <fork> -I <本文件> :app:testDebugUnitTest --tests "io.legado.app.WebBookProbeTest"
 //
 // ⚠️ **为什么不用 `android.sourceSets.test.java.srcDir(外部目录)`**：那样挂上去之后
-// Gradle 的**测试发现**会整个失效（连 App 自带的测试也报
+// Gradle 的**测试发现**会整个失效（连上游 App 自带的测试也报
 // 「No tests found for given includes」）。测试识别依赖「类文件 ↔ 源码路径」的相对
 // 映射，源码根一旦跑出项目根，映射就断了。实测过，别改回去。
 //

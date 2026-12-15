@@ -66,7 +66,7 @@ def autofix_stage(
         if kind == KIND_BLOCKED:
             return AutofixOutcome(
                 "needs_evidence", source, None, [],
-                reason="拦截页但没有抓到可用的请求头：先连 App 调试取证")
+                reason="拦截页但没有抓到可用的请求头：先跑一次本机引擎调试取证")
         return AutofixOutcome("none", source, None, [],
                               reason="这一步没有可自动修复的请求条件（%s）" % kind)
     site_url = str(source.get("bookSourceUrl") or "")

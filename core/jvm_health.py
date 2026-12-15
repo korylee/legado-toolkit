@@ -288,7 +288,7 @@ CAUSE_RULE = "rule"
 #: 引擎自身没跑成（Koin 缺绑定、OOM、环境缺口）：**不是源的结论**。
 CAUSE_SELF = "self"
 #: 源要求人机校验（要人在浏览器里点、或认图片验证码），本机校验无人可等：
-#: **不是源的规则错**，下一步是换通道（连 App 调试），不是去改规则。
+#: **不是源的规则错**，下一步是人工完成人机校验后重测，不是去改规则。
 #: 对应 Kotlin 的 `io.legado.app.service.BrowserRequiredException`。
 CAUSE_BROWSER = "browser"
 
@@ -329,9 +329,9 @@ _STATE_HEALTH = {
     #: `SearchAttempt.classifyEmpty`。
     "unstable": Health.PENDING,
     #: 搜索页是反爬/验证页（验证码、Cloudflare 挑战）：**不是源的规则错**，也不是
-    #: 「没出结果」——需人工过一次验证，本机引擎过不去。动作与 pending 不同
-    #: （连 App 试），但它是**站点的临时门**而非源坏了，不下 DEAD 断言，落 PENDING
-    #: 的保守档，下一步写在判词里（Kotlin 侧 reason 自带）。
+    #: 「没出结果」——需人工过一次验证，本机引擎过不去。它是**站点的临时门**而非
+    #: 源坏了，不下 DEAD 断言，落 PENDING 的保守档，下一步写在判词里（Kotlin 侧
+    #: reason 自带）。
     "human_check": Health.PENDING,
     "no_result": Health.PENDING,
     "timeout": Health.PENDING,
@@ -424,7 +424,7 @@ def health_for(row: Dict[str, Any], *, host: str = "",
     if cause == CAUSE_SELF:
         return Health.PENDING, "本机引擎这次没跑成（不是源的问题）：%s" % _brief(row)
     if cause == CAUSE_BROWSER:
-        return Health.PENDING, "需要浏览器/人工完成人机校验，本机引擎过不去（下一步：连 App 调试）：%s" % _brief(row)
+        return Health.PENDING, "需要人工完成人机校验，本机引擎过不去（下一步：人工完成校验后重测）：%s" % _brief(row)
     if cause == CAUSE_RULE:
         return Health.PENDING, "源的规则/配置有问题（下一步是修）：%s" % _brief(row)
     if cause == CAUSE_DNS:

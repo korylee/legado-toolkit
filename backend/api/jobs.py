@@ -273,7 +273,7 @@ def _debug_steps(job_id: str) -> List[Dict[str, Any]]:
 
     **在跑与终态同一个算法**——不读 ``result_json``（在跑时它还没写），而是拿运行目录
     ``events.jsonl`` 里 ``kind == "debug"`` 的引擎原文现算，判定仍是
-    ``core/app_debug.build_steps`` 那一份（AGENTS #25：观测只有一条读法，界面不自己取数）。
+    ``core.debug_steps.build_steps`` 那一份（AGENTS #25：观测只有一条读法，界面不自己取数）。
     只投影这四键：``values`` / ``matched_html`` / ``structured`` 是上百 KB 的页面材料，
     明细弹窗要它们得走材料接口，不该每开一次详情就整包传一遍。
 
@@ -281,7 +281,7 @@ def _debug_steps(job_id: str) -> List[Dict[str, Any]]:
     而不是整个明细接口报错。
     """
     from backend.jobs.jvm_debug_job import run_dir_of
-    from core.app_debug import build_steps
+    from core.debug_steps import build_steps
 
     try:
         lines = (run_dir_of(job_id) / run_events.EVENTS_NAME).read_text(

@@ -69,13 +69,13 @@ const isMobile = useMobile();
 const canDebug = computed(() => workspace.canDebug.value);
 const { ready: engineReady, warming: engineWarming, hint: engineHint,
         warmEngine } = useJvmWarm();
-const engineBlocked = computed(() => debugChannel.value === "jvm" && !engineReady.value);
+const engineBlocked = computed(() => !engineReady.value);
 
 const {
   result: testResult,
-  channel: debugChannel, query: debugQuery,
-  host: appHost, env: jvmEnv, envLoading: jvmEnvLoading,
-  startRun, confirmPush,
+  query: debugQuery,
+  env: jvmEnv, envLoading: jvmEnvLoading,
+  startRun,
   //: 在途运行：运行条要说清在等什么（取消在父件那条全局运行条上）
   running,
   //: 与上次相比的基线（会话级单例，工作台与编辑页看的是同一条）
@@ -91,7 +91,7 @@ const debugSources = computed(() => ({
 }));
 
 // —— 规则页签的四步：步骤条（共享件）+ 原地跑
-//: 页签名 → 结果步名。结果步名只有后端一套（`core.app_debug`），这张表只把页签对上它
+//: 页签名 → 结果步名。结果步名只有后端一套（`core.debug_steps`），这张表只把页签对上它
 const EVIDENCE_STEP = { search: "search", detail: "bookUrl", toc: "toc", content: "content" };
 //: 步骤条固定按这个顺序摆四格（与后端产出的步骤顺序一致）：没跑过的也给一格
 const RULE_STEPS = ["search", "bookUrl", "toc", "content"];
@@ -470,12 +470,7 @@ async function loadEvidence() {
   const jobId = evidenceJobId.value;
   const seq = ++evidenceSeq;
   if (!jobId) {
-    // 连 App 没有任务行：壳已把那次结果写进工作区材料，这里直接用，不另发请求。
-    // 本机引擎一定有任务号，走不到这里。
-    const m = workspace.state.debug || {};
-    evidence.value = (Array.isArray(m.steps) && m.steps.length)
-      ? { source: String(m.source || "app"), steps: m.steps, pages: m.pages || [] }
-      : null;
+    evidence.value = null;
     evidenceLoading.value = false;
     evidenceError.value = "";
     return;
@@ -495,8 +490,8 @@ async function loadEvidence() {
   }
 }
 
-//: 换材料才重取：本机引擎看任务号；连 App 没有任务号，靠工作区材料换新（壳写完即换对象）
-watch(() => [evidenceJobId.value, workspace.state.debug], loadEvidence, { immediate: true });
+//: 换任务才重取：结果体按任务号取
+watch(evidenceJobId, loadEvidence, { immediate: true });
 //: 「下一步做什么」跟着这一步、这份材料变（判据每步都问，按钮看 fix.kind）
 watch([() => props.activeRuleTab, evidenceJobId, evidence], () => {
   void loadPlan();
@@ -681,13 +676,13 @@ async function runAutofix() {
 const material = computed(() => {
   const d = workspace.state.debug || {};
   const src = String((evidence.value || {}).source || "");
-  //: 材料出身：结果体的 `source` 是判据——通道只有「本机引擎」/「连 App 实测」两个词
-  const channel = src === "app" ? "连 App 实测" : (src === "jvm" ? "本机引擎" : "");
+  //: 材料出身：结果体的 `source` 是判据——本机引擎是唯一来源
+  const origin = src === "jvm" ? "本机引擎" : "";
   return {
     ready: !!d.jobId,
     jobId: d.jobId || "",
     at: d.at || "",
-    text: [channel, d.at ? `抓取于 ${d.at}` : ""].filter(Boolean).join(" · "),
+    text: [origin, d.at ? `抓取于 ${d.at}` : ""].filter(Boolean).join(" · "),
     //: 没有材料时给一句为什么（RunFacts 把它摆成同一行的第一条事实）
     hint: materialUrl.value ? "还没有，先从搜索开始调试" : "还没有，先填书源地址",
   };
@@ -708,22 +703,18 @@ function runChain() {
  */
 async function debugRun(rerun = null) {
   const entry = rerun || { target: "search", query: debugQuery.value };
-  if (debugChannel.value === "jvm") {
-    if (!engineReady.value) {
-      return ElMessage.warning(engineWarming.value
-        ? "正在准备本机引擎，请稍候再调试"
-        : "本机引擎还没就绪：先到设置里的「本机引擎」检查环境");
-    }
-    if (jvmEnvLoading.value || !jvmEnv.value?.ok) {
-      const first = (jvmEnv.value?.checks || []).find((item) => !item.ok);
-      return ElMessage.warning(first
-        ? `${first.name}：${first.hint || "环境自检未通过"}`
-        : "正在检查本机引擎环境，请稍候");
-    }
-  } else if (!appHost.value.trim()) {
-    return ElMessage.warning("请先填 App 的 IP（App 通知栏里有）");
+  if (!engineReady.value) {
+    return ElMessage.warning(engineWarming.value
+      ? "正在准备本机引擎，请稍候再调试"
+      : "本机引擎还没就绪：先到设置里的「本机引擎」检查环境");
   }
-  const r = await startRun({ source: props.form, ...entry, confirmPush,
+  if (jvmEnvLoading.value || !jvmEnv.value?.ok) {
+    const first = (jvmEnv.value?.checks || []).find((item) => !item.ok);
+    return ElMessage.warning(first
+      ? `${first.name}：${first.hint || "环境自检未通过"}`
+      : "正在检查本机引擎环境，请稍候");
+  }
+  const r = await startRun({ source: props.form, ...entry,
                              draftRevision: workspace.state.draftRevision });
   // 失败/带附注的把人带到对应子页签——这段导航归父件（它同时持页签壳与子页签）
   emit("ran", r);
@@ -769,7 +760,7 @@ onMounted(() => {
     <div class="pane-split rule-pane">
       <StepStrip :items="ruleStripItems" :current="evidenceStepName"
                  @select="selectRuleStep" />
-      <!-- 运行事实：材料（通道 / 时间）+ 层 / 材料来源 / 渲染 / 登录态，合成一行，
+      <!-- 运行事实：材料（来源 / 时间）+ 层 / 材料来源 / 渲染 / 登录态，合成一行，
            无事实时不摆。原来的「材料」单独一行取消——它和「材料来源」本来就是同一件事 -->
       <RunFacts :page="evidencePage" :run="evidence" :material="material" />
       <div class="pane-split__row">
@@ -925,7 +916,6 @@ onMounted(() => {
             :page="evidencePage"
             :network="(evidence && evidence.network) || []"
             :job-id="evidenceJobId"
-            :channel="String((evidence && evidence.source) || '')"
             :loading="evidenceLoading"
             :error="evidenceError"
           />

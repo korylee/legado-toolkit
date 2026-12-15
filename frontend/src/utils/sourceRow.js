@@ -149,7 +149,7 @@ export function jvmStateLabel(state) { return JVM_STATE_LABELS[state] || state; 
 
 //: 超时归因的取词（闭集来自 Kotlin `ValidateService.TIMEOUT_BUDGET` / `TIMEOUT_APP`，
 //: 经 `jvm_timeout_kind` 下发）。**哪一种断的决定下一步动作**：预算用尽 = 我们的参数
-//: 或这条源没验完，可以重跑一次；站点慢 = 换章节 / 连 App 试。认不出就只说「超时」，
+//: 或这条源没验完，可以重跑一次；站点慢 = 换章节重测。认不出就只说「超时」，
 //: 不替它编一个原因。
 const TIMEOUT_KIND_TEXT = {
   budget: "我们这边的预算用尽",
@@ -189,7 +189,7 @@ export function jvmSteps(row) {
     });
   }
   // 超时那一档要说清**哪一边断的**（我们的预算用尽 / 站点慢撞 App 自己的 60s 读超时），
-  // 因为下一步动作不同（重跑一次 vs 换章或连 App）；归因缺失就只说「超时」，不编原因。
+  // 因为下一步动作不同（重跑一次 vs 换章重测）；归因缺失就只说「超时」，不编原因。
   if (row.jvm_state === "timeout") {
     const kind = TIMEOUT_KIND_TEXT[row.jvm_timeout_kind] || "";
     const line = out.find((s) => s.label === STAGE_LABEL[stage]);

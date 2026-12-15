@@ -27,7 +27,7 @@ class SourceOut(BaseModel):
     #: 来源阶梯（S2）：最近一批 JVM 校验的结论。state 取 ok/no_result/
     #: empty_js_shell/login_wall/timeout/error/invalid，空串 = 没跑过。hit 是**命中的条数**
     #: （命中条数，不是命中率）。
-    #: 这一行的结论**是谁判的**（`checks.engine`：jvm / device）。
+    #: 这一行的结论**是谁判的**（`checks.engine`，取值见 `core.models.Engine`）。
     #: 界面用它标出处——藏"选择"不藏"证据来源"。
     #: **Optional**：没有 checks 行的源这一列是 NULL（同 health），
     #: 声明成 `str` 会让「从未校验过的源」把整页的出参校验带走（AGENTS #22）
@@ -42,7 +42,7 @@ class SourceOut(BaseModel):
     #: 「跑到搜索」的行不该显示「目录：未验证」——那是**没跑**，不是**跑了没过**
     jvm_stage: str = ""
     #: 超时归因（闭集，`core.jvm_health.TIMEOUT_KINDS`）：budget = 我们的每源预算用尽
-    #: （动作：调参数 / 单步重跑）；app = App 内部请求超时（动作：源慢，连 App 试或换章）。
+    #: （动作：调参数 / 单步重跑）；app = App 内部请求超时（动作：源慢，换章重测）。
     #: 非超时行为空；认不出的取值原样下发（不在这里改写成「未知」）。
     jvm_timeout_kind: str = ""
     jvm_hit: Optional[int] = None
@@ -182,17 +182,17 @@ class JvmDebugRequest(BaseModel):
 
     `source` 里的 ``bookSourceUrl`` 有两个用途：源的身份（JVM 侧解析）与 **cookie
     注入的键**（A3）——登录态是从我们自己的浏览器 profile 按这个 URL 读出来注进去的，
-    所以它不能空、也不该被规范化（与连 App 那条同一个理由：那是源的身份原文）。
+    所以它不能空、也不该被规范化（那是源的身份原文）。
     """
 
     source: Dict[str, Any]
     #: 调试入参两选一：``target`` + ``query``（语义化，key 由 `core.debug_keys`
-    #: 拼装——App 的 key 语法只有那一份，前端不再各抄一遍）；``key``（App 语法
+    #: 拼装——上游的 key 语法只有那一份，前端不再各抄一遍）；``key``（上游语法
     #: 原文，手工覆盖口，脚本直调用）。**``key`` 非空时优先**。
     target: str = "search"
     query: str = ""
     key: str = ""
-    #: 强制渲染形态（本机渲染）：仍是 jvm 通道，只是给 key 拼上 ``,{"webView":true}``
+    #: 强制渲染形态（本机渲染）：给 key 拼上 ``,{"webView":true}``
     #: （`core.debug_keys.render_key`）。此时 ``query`` 必须是那一步的 URL 原文；
     #: 与 ``key`` 互斥（两者都给要 400，不能静默二选一）
     render: bool = False
@@ -204,36 +204,6 @@ class JvmDebugRequest(BaseModel):
     #: 手工注入的一条 cookie（可选）。不给就按源 URL 从浏览器 profile 读——
     #: 登录墙的源要先在同一个 profile 里登录一次（`scripts/jvm_login.py`）
     cookie: str = ""
-
-
-class AppDebugRequest(BaseModel):
-    """连 App 调试（借阅读 App 内建的调试 WebSocket 跑一次完整链路）。
-
-    `source` 里的 ``bookSourceUrl`` 会被后端**直接当调试 tag 用**——它必须是
-    导入原文（详情接口返回的源对象就是原文，前端不用做任何转换）；
-    换成列表里的 ``source_url``（规范化过）App 会查不到源而静默无响应。
-    """
-
-    source: Dict[str, Any]
-    #: 与 ``JvmDebugRequest`` 同一约定：``target`` + ``query`` 语义化入参，
-    #: ``key`` 是手工覆盖口（App 语法原文），**``key`` 非空时优先**。
-    target: str = "search"
-    query: str = ""
-    key: str = ""
-    host: str = ""
-    #: 0 = 用默认端口（App 的 HTTP 端口 1122 + 1 = 1123）
-    port: int = 0
-    #: 调试前先把源推送到 App。**会改动用户 App 里的书源数据**（新增或覆盖），
-    #: 所以必须由用户显式触发，不要在流程里默认打开
-    push: bool = False
-
-
-class AppHostRequest(BaseModel):
-    """只需要 host 的 App 侧操作（预检 / 推送）。"""
-
-    source: Dict[str, Any]
-    host: str = ""
-    port: int = 0
 
 
 class CandidatesRequest(BaseModel):
@@ -425,7 +395,7 @@ class AgentPlanRequest(BaseModel):
     network: List[Dict[str, Any]] = Field(default_factory=list)
     #: 这一步的页面撞过本机未覆盖的 WebView 能力（`webviewUnsupportedForStep` 的结论）。
     #: **必须在这里声明**：少了它，前端带上来的这条事实会被模型忽略，判据永远走不到
-    #: 「换通道取证」那一档（服务端静默丢事实）
+    #: 「取证补足」那一档（服务端静默丢事实）
     webview_unsupported: bool = False
     model_available: bool = False
 
@@ -440,8 +410,8 @@ class AutofillRunRequest(BaseModel):
     job_id: str = ""
     step: str = "bookUrl"
     #: AI 段开关：false 只出免费段（不发模型请求），true 才进 Agent 循环。
-    #: **默认 false**：花钱动作必须由调用方显式传 true（用户点击触发，与
-    #: `/app-push` 那条花钱的边界一致）——省略 = 不花钱，不许「忘传就花钱」。
+    #: **默认 false**：花钱动作必须由调用方显式传 true（用户点击触发的花钱边界）
+    #: ——省略 = 不花钱，不许「忘传就花钱」。
     use_ai: bool = False
     #: 只提议这些字段（FILL_SPECS 的蛇形键，如 ``["author"]``）。空 = 整组。
     #: 单字段「AI 重议」用：一颗按钮只影响一个字段的行。

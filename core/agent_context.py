@@ -18,9 +18,9 @@ from urllib.parse import urlsplit
 LAYERS = ("L1", "L2", "L3", "L4", "L5")
 _STAT_KEYS = ("links", "images", "images_with_src", "text_len")
 _CAPABILITY_KEYS = (
-    "jvm_debug", "app_debug", "webview_runtime", "login_context", "cookie_jar",
+    "jvm_debug", "webview_runtime", "login_context", "cookie_jar",
 )
-#: 密钥样子的键名（运行时键摘要的另一份消费者在 `core.app_debug.runtime_map`，
+#: 密钥样子的键名（运行时键摘要的另一份消费者在 `core.debug_steps.runtime_map`，
 #: 那边防的是手改侧车——公开这一份，两边不做两个判据）。
 SECRET_KEY_RE = re.compile(
     r"(?:cookie|authorization|password|passwd|secret|token|api[_-]?key|credential|"
@@ -269,7 +269,7 @@ def _gaps(snapshot: Mapping[str, Any], layer: str, page: Mapping[str, Any],
     elif layer == "L2" and not (stats or page.get("container") or page.get("shell")):
         _add_gap(gaps, "container_facts_missing", "没有容器或空壳事实，无法确认渲染缺口", "static_page_evidence")
     elif layer == "L3" and not runtime:
-        _add_gap(gaps, "runtime_material_missing", "没有运行时对象摘要，无法确认动态数据形状", "jvm_or_app_runtime")
+        _add_gap(gaps, "runtime_material_missing", "没有运行时对象摘要，无法确认动态数据形状", "jvm_runtime")
     elif layer == "L4" and not network:
         _add_gap(gaps, "network_material_missing", "没有接口摘要，无法确认取数路径和响应形状", "network_evidence")
     elif layer == "L5":
@@ -295,7 +295,7 @@ def build_agent_context(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
     if isinstance(target_raw.get("chapter_selected"), bool):
         target["chapter_selected"] = target_raw["chapter_selected"]
     #: 「这一步的规则是不是空的」是**事实**，也是五格判据里的全局前置
-    #: （规则没写，换通道也读不出东西），所以必须原样带出去
+    #: （规则没写，跑调试也读不出东西），所以必须原样带出去
     if isinstance(target_raw.get("rule_empty"), bool):
         target["rule_empty"] = target_raw["rule_empty"]
     step_raw = snapshot.get("step")
@@ -308,8 +308,8 @@ def build_agent_context(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
             step[key] = value
     if isinstance(step_raw.get("stale"), bool):
         step["stale"] = step_raw["stale"]
-    #: 页面事实只带**形状**：`page_id` 空着也是事实（App 没为这一步记页面），
-    #: URL 只带「有没有」——判「App 有没有请求这一步」用不着那个地址本身
+    #: 页面事实只带**形状**：`page_id` 空着也是事实（引擎没为这一步记页面），
+    #: URL 只带「有没有」——判「引擎有没有请求这一步」用不着那个地址本身
     if "page_id" in step_raw:
         step["page_id"] = _text(step_raw.get("page_id"), 40)
     if "url" in step_raw:
@@ -370,8 +370,8 @@ def build_agent_context(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
     #: 「这一页有没有目标」按层无关的方式带出去：它是页面事实，不是某一层的分支产物
     has_wanted = page.get("has_wanted") if isinstance(page.get("has_wanted"), bool) else None
     #: 「这一页走没走浏览器渲染」也是事实（判到 `pages[].rendered`，见
-    #: `core.jvm_debug._annotate_render`）。**只认显式的 true/false**：读不到（老结果、
-    #: 设备通道）就不带这个键——把「没说」当成「没渲染」会让判据凭空多出一档（AGENTS #12）。
+    #: `core.jvm_debug._annotate_render`）。**只认显式的 true/false**：读不到（老结果）
+    #: 就不带这个键——把「没说」当成「没渲染」会让判据凭空多出一档（AGENTS #12）。
     page_rendered = page.get("rendered") if isinstance(page.get("rendered"), bool) else None
     render_reason = _redact(page.get("render_reason"), key="render_reason", limit=80)
     #: 空层 + unsure = 拦截页/错误页（判据在 `core.page_layer.material_verdict`）。

@@ -14,9 +14,7 @@ from backend.jobs import debug_materials, runner
 from backend.schemas import (
     AgentPlanRequest,
     RepairRequest,
-    AppDebugRequest,
     AutofillRunRequest,
-    AppHostRequest,
     CandidatesRequest,
     CandidateVerifyRequest,
     GenerateSourceRequest,
@@ -46,7 +44,7 @@ def _debug_timeout_or_400(timeout: Optional[int], stage: str = "") -> int:
 
 
 def _require_source_url(source: Dict[str, Any]) -> str:
-    """bookSourceUrl 非空检查；返回 strip 过的**原文**（App 侧拿它精确匹配 tag）。"""
+    """bookSourceUrl 非空检查；返回 strip 过的**原文**（源的身份原文）。"""
     tag = str((source or {}).get("bookSourceUrl", "") or "").strip()
     if not tag:
         raise HTTPException(400, "缺少 bookSourceUrl")
@@ -112,14 +110,14 @@ async def rules_meta():
 
 
 def _debug_key(body, source: Dict[str, Any], keyword: str) -> str:
-    """请求 → App 的调试 key。``key`` 非空时原样用（手工覆盖口）；否则由
-    ``target`` + ``query`` 语义化拼装——App 的 key 语法只在 `core.debug_keys`
+    """请求 → 调试 key。``key`` 非空时原样用（手工覆盖口）；否则由
+    ``target`` + ``query`` 语义化拼装——上游的 key 语法只在 `core.debug_keys`
     一份，前端不再各抄一遍。发现页回落用的 ``exploreUrl`` 从 source 原文取
     （与调试 tag 同一原则：不做任何规范化）；非字符串（数组形态）视为没配。
 
     ``render=True`` 时走**强制渲染形态**（`:func:`core.debug_keys.render_key``）：
-    它仍是本机引擎（jvm 通道）的调试，只是 key 上多了 ``,{"webView":true}``——
-    不另造通道（本机渲染就是 jvm 渲染）。``query`` 必须是那一步的 URL 原文。
+    它仍走本机引擎（jvm）调试，只是 key 上多了 ``,{"webView":true}``——
+    不是另一种调试形态（本机渲染就是 jvm 渲染）。``query`` 必须是那一步的 URL 原文。
     """
     from core.debug_keys import build_key, render_key, step_for_target
 
@@ -197,95 +195,11 @@ async def jvm_debug(body: JvmDebugRequest, st=Depends(get_store)):
             "events": "/api/jobs/%s/stream" % job_id}
 
 
-@router.post("/app-debug")
-async def app_debug(body: AppDebugRequest):
-    """连 App 跑一次调试：借阅读 App 的调试 WebSocket 走完整链路（含 JS 规则）。
-
-    返回体与**本机引擎调试**（``/rules/jvm-debug``）**同形状**（steps / pages），
-    前端抽屉与卡片零改动——两条通道的区别只有「在哪台引擎上跑」。
-
-    `tag` **必须用 ``bookSourceUrl`` 的导入原文**：App 的
-    ``getBookSource(tag)?.let{}`` 查不到源就什么都不做——表现为静默无响应，
-    排查成本极高。详情接口返回的对象里这个字段就是原文，所以这里不做任何
-    规范化（尤其不要 ``rstrip("/")`` / ``lower()``）。
-    """
-    from core.app_debug import run_app_debug
-    from core import settings_store
-
-    source = dict(body.source or {})
-    tag = _require_source_url(source)
-    host = str(body.host or "").strip()
-    if not host:
-        raise HTTPException(400, "缺少 App 的 IP（App 通知栏里有）")
-    # key 在推送**之前**拼好：入参不合法就快速 400——不能先把源推进 App
-    # 才发现 key 拼不出来（推送会改 App 里的数据，失败要留给真正的失败）
-    jvm_conf = settings_store.load().get("jvm", {})
-    keyword = str(jvm_conf.get("keyword") or settings_store.DEFAULTS["jvm"]["keyword"])
-    key = _debug_key(body, source, keyword)
-    if body.push:
-        # 调试 WS 的 tag 是拿去 App 库里精确匹配的，库里没有这个源就静默无响应。
-        # 先推一次（App 侧是 REPLACE，幂等），新源/改过还没保存的源就都能调试了。
-        from core.app_debug import push_source
-
-        ok, err = await asyncio.to_thread(push_source, host, source, body.port or None)
-        if not ok:
-            return {"error": "推送到 App 失败：%s" % (err or "未知原因")}
-    try:
-        # run_app_debug 是同步阻塞的（标准库 socket 收发），必须让出事件循环。
-        # 连不上/超时它自己会返回带 error 的结果体（不抛），
-        # 这里兜的是脏端口之类的入参异常——同样给 400，不给 500。
-        # 预算与本机引擎同源（settings_store.debug_chain_timeout）：两条通道的
-        # 「等多久」不一样而没人知道，是查不出来的不一致（AGENTS #8）
-        return await asyncio.to_thread(
-            run_app_debug, host, tag, key,
-            body.port or None, settings_store.debug_chain_timeout(), source,
-        )
-    except Exception as e:
-        raise HTTPException(400, "连 App 调试失败: %s: %s" % (type(e).__name__, e))
-
-
-@router.post("/app-preflight")
-async def app_preflight(body: AppHostRequest):
-    """连 App 调试前的预检。
-
-    把以前那个「点完等 60 秒、什么都不发生」拆成能对症的状态：
-    连不上 / App 里没有这个源 / App 里是旧版本 / 可以直接调试。
-
-    传**完整 source**（不是只传 URL）：要拿它和 App 里那份比对规则，
-    才能发现「App 里有，但是旧版本」——那种情况下直接调试跑的是旧规则，
-    结果看着正常、答的却不是你在改的东西。
-    """
-    from core.app_debug import preflight
-
-    source = dict(body.source or {})
-    _require_source_url(source)
-    return await asyncio.to_thread(
-        preflight, str(body.host or "").strip(), source, body.port or None)
-
-
-@router.post("/app-push")
-async def app_push(body: AppHostRequest):
-    """把源推送到 App（幂等）。
-
-    **会改动用户 App 里的书源数据**——新增或覆盖同 URL 的源。所以只由用户
-    显式点击触发，任何流程都不得自动调用。失败不抛 400，把原因放在 body 里，
-    前端好就地提示。
-    """
-    from core.app_debug import push_source
-
-    source = dict(body.source or {})
-    host = str(body.host or "").strip()
-    if not host:
-        return {"ok": False, "error": "没有填 App 的 IP"}
-    ok, err = await asyncio.to_thread(push_source, host, source, body.port or None)
-    return {"ok": ok, "error": err}
-
-
 @router.post("/verify-candidate")
 async def verify_candidate_rule(body: CandidateVerifyRequest):
     """用本机真实 JVM 引擎验收一条候选规则。
 
-    这是用户显式点击后的动作：只运行临时源副本，不保存源、不推送 App。候选的最终
+    这是用户显式点击后的动作：只运行临时源副本，不保存源。候选的最终
     结论由目标步骤给出，不能用整条链的 ``all_ok`` 替代；引擎不可用时返回结构化
     状态，让前端显示原因而不是把它当成规则失败。
     """
@@ -506,7 +420,7 @@ async def agent_loop(body: AutofillRunRequest, st=Depends(get_store)):
 
     免费段（:func:`core.autofill.autofill_detail`）不发模型请求、不动引擎，秒级返回；
     AI 段（:func:`core.agent_loop.run_loop`）花模型调用，**只能由用户显式点**
-    （同 `/app-push` 那条花钱的边界）。两条路都从任务行取材料，前端只报引用。
+    （同其它花钱入口的边界）。两条路都从任务行取材料，前端只报引用。
 
     验收仍是「单步调试验证」（AGENTS #3）：rule_try 只回答「选不选得中」。
     """

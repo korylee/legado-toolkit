@@ -113,7 +113,7 @@ const title = computed(() => jobDetailTitle(kind.value, inFlight.value));
 // —— 调试：身份行 + 步骤条 ——
 //: 起跑条件的取词（消费侧，后端只给码——AGENTS #24④）。`debug_input.target` 的取值域
 //: 是提交侧那份 `STEP_TARGETS`/"search"/"custom_key"。
-//: **`custom_key` 不在这里**：它不是某一段，而是「直接给了一个 App 调试 key」——
+//: **`custom_key` 不在这里**：它不是某一段，而是「直接给了一个调试 key」——
 //: 硬翻译成「从X开始调试」必然含糊（说清是什么段就得编一个不存在的段名）。
 //: 它那一格的原文（`query`，就是 key 本身）已经露在身份行上了，读者自己看得出是哪一段。
 const TARGET_WORDS = {
@@ -474,7 +474,7 @@ async function deleteJob() {
   flex-wrap: wrap;
 }.td-head .grow {
   flex: 1 1 auto;
-}/* 身份行：调试那一行条件（通道 · 起跑 · 关键词 · 缓存 · 源地址） */.td-mat {
+}/* 身份行：调试那一行条件（起跑 · 关键词 · 缓存 · 源地址） */.td-mat {
   display: flex;
   align-items: center;
   gap: 8px;

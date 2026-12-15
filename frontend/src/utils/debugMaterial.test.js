@@ -18,7 +18,7 @@ test("render facts are a separate thing from material origin", () => {
   // 认不出的码原样显示（对端多了一个码，藏起来就没人补）
   assert.match(renderLine({ rendered: false, render_reason: "x-new" }).text, /x-new/);
 
-  // 没判到（静态页 / 老侧车 / 设备通道）→ 不说：读不到 ≠ 没渲染（AGENTS #12）
+  // 没判到（静态页 / 老侧车 / 老结果）→ 不说：读不到 ≠ 没渲染（AGENTS #12）
   assert.equal(renderLine({ url: "https://a.com" }), null);
   assert.equal(renderLine(null), null);
 });
@@ -72,7 +72,7 @@ test("only materials that exist get a tab, most specific first", () => {
   // L1 正文档：没有形状也没有接口，材料栏停在「取到了什么」
   const plain = materialTabs({ name: "content", content: { hasText: true } });
   assert.deepEqual(plain.map((tab) => tab.value), ["outline", "page", "content"]);
-  // 命中片段只在真有命中 DOM 时出档：空的一律不出（App 通道 / 认不出的末段都算空）
+  // 命中片段只在真有命中 DOM 时出档：空的一律不出（未采到 / 认不出的末段都算空）
   assert.deepEqual(materialTabs({ name: "toc" }).map((tab) => tab.value),
                    ["outline", "page"]);
   assert.deepEqual(materialTabs({ name: "toc", matched: true }).map((tab) => tab.value),
@@ -80,7 +80,7 @@ test("only materials that exist get a tab, most specific first", () => {
 });
 
 test("interface entries belong to the run's last render, so only the content step shows them", () => {
-  // 条目的字段就是后端 `core.app_debug.network_entries` 收敛出来的那份，原样显示
+  // 条目的字段就是后端 `core.debug_steps.network_entries` 收敛出来的那份，原样显示
   const network = [{ method: "GET", url: "https://s/api/1", status: 200, mime: "application/json", body: "{}" }];
   assert.ok(materialTabs({ name: "content", network }).some((tab) => tab.value === "network"));
   assert.ok(!materialTabs({ name: "toc", network }).some((tab) => tab.value === "network"));

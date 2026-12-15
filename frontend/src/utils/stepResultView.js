@@ -7,7 +7,7 @@
 //   条目表    搜索 / 发现 / 目录（列表步要人工抽查「我取到的这几条对不对」）
 //   键值表    详情（单值步没有「条数」，样本就是值本身）
 //   两段文字  正文（要看有没有被截断、混进导航或广告）
-// 兜底：拿不到 structured（连 App 通道）时，把事件行里记到的字段值摆成键值表。
+// 兜底：拿不到 structured（老结果 / 非本机结果）时，把事件行里记到的字段值摆成键值表。
 //
 // 纯函数：不 import vue、不调 API，node 测试直接驱动。
 
@@ -69,7 +69,7 @@ export function stepResultView(step = {}) {
   let foot = "";
 
   // 列表步的规模来自「引擎解析出的总数」（没有才回落事件里的 ◇ 行）——**有表没表都先给表头**：
-  // 连 App 通道拿不到 structured 时，目录也该在表头看见「108 章」
+  // 拿不到 structured 时，目录也该在表头看见「108 章」
   if (["search", "explore", "toc"].includes(name) && Number.isFinite(summary.total)) {
     scale = name === "toc"
       ? { strong: `${summary.total} 章`, rest: "" }

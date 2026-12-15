@@ -31,8 +31,6 @@ const props = defineProps({
   network: { type: Array, default: () => [] },
   //: 这次调试的任务号。大纲要按它向后端取（前端不解析 HTML 造第二份）
   jobId: { type: String, default: "" },
-  //: 这次调试的通道（`jvm` / `app`）：只用来把「命中片段为什么会空」说准
-  channel: { type: String, default: "" },
   loading: { type: Boolean, default: false },
   error: { type: String, default: "" },
 });
@@ -153,9 +151,6 @@ const emptyHint = computed(() => {
     case "runtime": return "这次没采到运行时形状";
     case "network": return "这次没抓到接口请求";
     default:
-      if (props.channel === "app") {
-        return "App 调试通道只推文本，拿不到命中片段；改用本机引擎能看到";
-      }
       return "本机引擎没有返回命中片段：规则可能一个节点都没选中";
   }
 });

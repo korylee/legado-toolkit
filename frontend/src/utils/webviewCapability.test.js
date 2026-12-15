@@ -41,9 +41,9 @@ test("同一条边界撞多次只出一条，url 去重、空 url 报次数", ()
   assert.equal(isRule.where, "https://a.test、https://b.test");
 });
 
-test("能力缺口不是 App 结果，也不接受旧布尔形状", () => {
+test("能力缺口不是本机结果，也不接受旧布尔形状", () => {
   assert.equal(webviewUnsupportedView({
-    source: "app",
+    source: "other",
     webview_unsupported: [{ code: "unsupported_is_rule", url: "x", phase: "debug" }],
   }), null);
   assert.equal(webviewUnsupportedView({ source: "jvm", webview_unsupported: true }), null);

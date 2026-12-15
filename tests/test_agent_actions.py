@@ -31,13 +31,12 @@ class AgentActionSchemaTests(unittest.TestCase):
             "suggest_rule": {"field": "ruleSearch.bookList", "rule": ".item"},
             "edit_rule": {"field": "ruleContent.content"},
             "run_jvm_debug": {"target": "search", "query": "关键词"},
-            "run_app_debug": {"target": "content"},
             "inspect_runtime": {"runtime_field": "params.chapter_images"},
             "suggest_api_rule": {
                 "field": "ruleContent.content", "rule": "$.data[*].text",
                 "method": "GET", "path": "/api/books", "json_path": "$.data",
             },
-            "ask_user": {"question": "请选择运行通道", "options": ["本机", "App"]},
+            "ask_user": {"question": "请选择下一步", "options": ["本机", "人工"]},
             "stop_unsupported": {},
             "rule_try": {"step": "bookUrl", "rule": "class.title@text",
                          "field": "ruleBookInfo.name"},
@@ -47,7 +46,6 @@ class AgentActionSchemaTests(unittest.TestCase):
             "suggest_rule": "candidate_available",
             "edit_rule": "rule_missing",
             "run_jvm_debug": "needs_jvm_debug",
-            "run_app_debug": "needs_app_debug",
             "inspect_runtime": "needs_runtime",
             "suggest_api_rule": "needs_network_evidence",
             "ask_user": "user_confirmation_required",
@@ -76,6 +74,17 @@ class AgentActionSchemaTests(unittest.TestCase):
         with self.assertRaises(AgentProposalError) as ctx:
             validate_agent_proposal(self._payload(action="save_source"))
         self.assertEqual(ctx.exception.code, "unknown_action")
+
+    def test_removed_app_channel_action_and_method_are_rejected(self):
+        with self.assertRaises(AgentProposalError) as ctx:
+            validate_agent_proposal(self._payload(
+                action="run_app_debug", reason_code="needs_jvm_debug",
+                proposal={"target": "content"}))
+        self.assertEqual(ctx.exception.code, "unknown_action")
+        with self.assertRaises(AgentProposalError) as method:
+            validate_agent_proposal(self._payload(
+                verification={"required": True, "method": "app"}))
+        self.assertEqual(method.exception.code, "invalid_verification")
 
     def test_non_json_model_output_is_rejected(self):
         with self.assertRaises(AgentProposalError) as ctx:

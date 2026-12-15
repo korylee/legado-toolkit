@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""调试抽屉「AI 提议一步规则」：提示词、回放验证与三态结果（全程离线）。
+"""调试抽屉「AI 提议一步规则」：提示词、引擎验证与三态结果（全程离线）。
 
-关键边界只有一条：**模型只写规则文本，能不能用由回放器判**。所以这里盯的是
+关键边界只有一条：**模型只写规则文本，能不能用由本机引擎判**。所以这里盯的是
 「本地验不了」和「规则不对」必须**分开**——前者是 `@js:` 那类我们跑不了的规则
-（只能连 App 试），后者是在这份页面上取不到值。混成一句「没取到值」，用户会去
+（只能交引擎实测），后者是在这份页面上取不到值。混成一句「没取到值」，用户会去
 改一条其实只是我们验不了的规则。
 """
 
@@ -27,9 +27,9 @@ CTX = {
     "html": HTML, "step": "search", "rule": ".old-list",
     "step_label": "搜索", "want_label": "搜索结果列表", "field": "ruleSearch.bookList",
     "replay_note": "规则命中 0 个节点",
-    # 「App 独有样本」**故意不写进 HTML**：写进去的话，它也会出现在 DOM 大纲里，
+    # 「引擎独有样本」**故意不写进 HTML**：写进去的话，它也会出现在 DOM 大纲里，
     # 「值有没有进提示词」这条断言就变成恒真（实测：变异 9 逃过了一次）
-    "app_values": ["诡秘之主", "App 独有样本"],
+    "engine_values": ["诡秘之主", "引擎独有样本"],
     "diagnosis": ["页面上没有目标类型的节点"],
     "source_type": 0,
 }
@@ -121,7 +121,7 @@ class OutlineFocusTests(unittest.TestCase):
 
 
 class PreselectTests(unittest.TestCase):
-    """程序先挑：拿 App 实测到的值当基准，比**候选自己报的样本**。
+    """程序先挑：拿引擎实测到的值当基准，比**候选自己报的样本**。
 
     这一层的意义是**省钱**：多数情况一次就对上了，不必调模型。所以「挑不出来」
     的情况必须如实说、不许猜——猜错的代价是用户按着错规则改。
@@ -138,9 +138,9 @@ class PreselectTests(unittest.TestCase):
 
     def _pick(self, cands=None, **over):
         ctx = {"html": HTML, "step": "search", "source_type": 0, "kind": "text",
-               "app_values": ["诡秘之主", "绍宋"], "candidates": cands or self.CANDS}
+               "engine_values": ["诡秘之主", "绍宋"], "candidates": cands or self.CANDS}
         ctx.update(over)
-        return S.preselect(ctx["candidates"], ctx["app_values"], ctx["html"], ctx["kind"])
+        return S.preselect(ctx["candidates"], ctx["engine_values"], ctx["html"], ctx["kind"])
 
     def test_picks_the_equivalent_simplest_candidate(self):
         """报同一批样本的候选是**等价**的，挑更简洁的那条就行——不算歧义。
@@ -155,9 +155,9 @@ class PreselectTests(unittest.TestCase):
 
     def test_no_basis_means_ask_the_model(self):
         """没有基准就别挑：当前规则自己取到的值是**它的产物**，拿它比等于自证循环。"""
-        out = self._pick(app_values=[])
+        out = self._pick(engine_values=[])
         self.assertIs(out["need_ai"], True)
-        self.assertIn("没有 App 实测值", out["reason"])
+        self.assertIn("没有引擎实测值", out["reason"])
 
     def test_nothing_matches_means_ask_the_model(self):
         out = self._pick(cands=[{"rule": "class.other@text",
@@ -170,10 +170,10 @@ class PreselectTests(unittest.TestCase):
 
         实测（2026-10-08，`去读书网`）：引擎那一步的 `values` 是事件流水
         （`⇒开始搜索关键字` / `◇书籍总数:50`），候选样本随便就能撞上几处（当时报「对上
-        24 条」），挑出来的规则与 App 取到的东西无关。基线里没有真正的值时，这一层必须
+        24 条」），挑出来的规则与引擎取到的东西无关。基线里没有真正的值时，这一层必须
         闭嘴——报一个高分把人引到错的规则上，比不挑更糟。
         """
-        out = self._pick(app_values=["⇒开始搜索关键字:我"], cands=[
+        out = self._pick(engine_values=["⇒开始搜索关键字:我"], cands=[
             {"rule": "class.nav@text", "samples": ["搜索关键"]},
             {"rule": "class.other@text", "samples": ["关键字"]},
         ])
@@ -181,9 +181,9 @@ class PreselectTests(unittest.TestCase):
         self.assertIn("完全相等", out["reason"])
 
     def test_list_candidates_without_samples_fall_back_to_the_page(self):
-        """列表族的候选**不报样本**（取到的是节点）——那就拿页面上像 App 实测值的那些比。
+        """列表族的候选**不报样本**（取到的是节点）——那就拿页面上像引擎实测值的那些比。
 
-        这一支是列表步的主力：App 在列表步取到的正是条目里的书名，而候选是容器规则。
+        这一支是列表步的主力：引擎在列表步取到的正是条目里的书名，而候选是容器规则。
         """
         out = self._pick(cands=[{"rule": "class.list .item", "samples": []}], kind="list")
         self.assertIs(out["need_ai"], False, out)
@@ -191,7 +191,7 @@ class PreselectTests(unittest.TestCase):
         self.assertIn("样本", out["reason"])
 
     def test_nothing_comparable_on_the_page_says_so_instead_of_failing(self):
-        """页面上根本没有像 App 实测值的材料 → 说「比不了」，**不是**「取不到值」。
+        """页面上根本没有像引擎实测值的材料 → 说「比不了」，**不是**「取不到值」。
 
         AGENTS #4：能力边界与源失效不能混成一句话。
         """
@@ -220,7 +220,7 @@ class PreselectTests(unittest.TestCase):
 
 
 class LoginWallTests(unittest.TestCase):
-    """登录墙：模型看到的页面不是 App 看到的那份（App 带登录态），先说清楚。
+    """登录墙：模型看到的页面不是引擎看到的那份（引擎带登录态），先说清楚。
 
     判定表在 core.jvm_health，这里只验接线——`enabled_cookie_jar` 忘了传，
     「200 + 登录词」那一档就永远不生效（「请登录」在正常页面导航栏里太常见）。

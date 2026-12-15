@@ -89,7 +89,7 @@ class ShadowBackstageWebView {
          * 扫的是规则原文：`getInjectionString` 前奏是 `LoadJsRunnable` 之后才拼上去的，
          * shadow 这里拿不到，所以前奏里的东西不会混进来。
          *
-         * 判据**取保守**：拿不准就算需要。宁可报「本机未覆盖 + 连 App 取证」，也不要跑出
+         * 判据**取保守**：拿不准就算需要。宁可报「本机未覆盖」，也不要跑出
          * 一个错的値——类注释里那条「假阴性比延期糟」对这里同样成立。
          */
         val PAGE_ENV_MARKERS = listOf(
@@ -106,7 +106,7 @@ class ShadowBackstageWebView {
         var lastNetwork: List<Map<String, Any?>>? = null
         /** L3 的材料：渲染完的页面上 `params` 的**形状**（类型/键名/计数，不采值）。
          *  只有正文页（`runtimeProbe = true`）会采；null = 没采到（非正文页 / params
-         *  未就绪），与「采到但为空对象」分得开。Python 侧闸门在 `core.app_debug.runtime_map`。 */
+         *  未就绪），与「采到但为空对象」分得开。Python 侧闸门在 `core.debug_steps.runtime_map`。 */
         @Volatile
         var lastRuntimeShape: Map<String, Any?>? = null
 

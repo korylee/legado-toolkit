@@ -179,7 +179,7 @@ class FetchBehaviorTests(CacheIsolatedTestCase):
     def test_non_ascii_url_is_percent_encoded(self):
         """URL 里的中文要编码，否则 urllib 发送时按 ascii 编码直接抛。
 
-        实测来源：连 App 调试时 App 给的搜索 URL 就是 `...?q=我` 这种**未编码**
+        实测来源：引擎给出的搜索 URL 就是 `...?q=我` 这种**未编码**
         原样形态，不补这一步的话 search 页永远抓不到（报 'ascii' codec can't
         encode character）。
         """
@@ -463,7 +463,7 @@ class PageCacheTests(CacheIsolatedTestCase):
     def test_key_normalizes_url_encoding(self):
         """未编码与已编码的中文是**同一个请求**：不该各占一格。
 
-        `?q=我` 这种原样 URL 是真实来源（连 App 调试时 App 给的就是这个形态），
+        `?q=我` 这种原样 URL 是真实来源（引擎给出的就是这个形态），
         而 fetch 内部会先 quote 再发——键必须跟着用编码后的那份。
         """
         self._fetch("https://a.com/so?q=我")
@@ -562,7 +562,7 @@ class PageCacheTests(CacheIsolatedTestCase):
 #  M7  超上限页面改成「截断后缓存」
 #        → test_oversized_page_is_not_cached 红
 #  M12 quality.new_page 不把 fetched_at / cached 写进页面字典
-#        → test_app_debug.TestFetchPages.test_pages_have_the_judgement_shape 红
+#        → test_debug_steps.TestFetchPages.test_pages_have_the_judgement_shape 红
 #          （用例断言页面字典必带这两个键）
 #
 #  **没覆盖的**：
@@ -577,10 +577,10 @@ if __name__ == "__main__":
 
 
 class MethodBodyTests(CacheIsolatedTestCase):
-    """method / body 是补抓（core/app_debug）带来的请求维度。
+    """method / body 是补抓（core/debug_steps）带来的请求维度。
 
     没有它们，带 ``,{"method":"POST",...}`` 选项的链接会被当成 GET 发出去，
-    抓回来的往往不是 App 看到的那份——「看源码改规则」就失去地基。
+    抓回来的往往不是引擎看到的那份——「看源码改规则」就失去地基。
     """
 
     def _capture(self, **kw):

@@ -36,7 +36,7 @@ const sourceUrl = computed(
   () => String(state.source?.bookSourceUrl || state.sourceUrl || ""),
 );
 
-//: 这次运行的参数（通道 / 关键词 / 缓存策略）按源记：切源就把那一条的偏好取回来。
+//: 这次运行的参数（关键词）按源记：切源就把那一条的偏好取回来。
 //: 由壳统一喂入口地址——它知道草稿换成了哪个源（编辑页改地址也算）
 watch(sourceUrl, (url) => setActiveSourceUrl(url), { immediate: true });
 
@@ -75,8 +75,8 @@ watch(
 watch([debugResult, runId, running], ([r, id, busy]) => {
   if (!r || busy) return;
   if (r.error && !(r.steps || []).length) return;
-  // 本机引擎靠任务号认材料；连 App 走设备 WS、没有任务行（runId 恒空），结果本身就是材料
-  if (!id && String(r.source || "") !== "app") return;
+  // 材料挂在调试任务行上；没有任务号就没有可取的完整结果
+  if (!id) return;
   workspace.setDebugMaterial({
     jobId: String(id || ""),
     at: nowStamp(),

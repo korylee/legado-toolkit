@@ -276,7 +276,7 @@ def _content_candidate_score(r: Dict[str, Any]) -> Tuple[int, float, int, int]:
 def content_value_is_structural(value: str) -> bool:
     """当前规则取到的正文值，是否带足够的“正文图片结构”。
 
-    `content` 的 App 实测值不能无条件当正确锚点：当前规则本身可能是错的
+    `content` 的引擎实测值不能无条件当正确锚点：当前规则本身可能是错的
     （例如取到一个图片/卡片面板）。有图片时只认连续编号或高懒加载比例的图片集；
     纯文本正文没有图片，仍按有效值处理。
     """

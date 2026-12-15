@@ -5,12 +5,12 @@
 让模型看着**这一页的 DOM** 给几条候选。模型只写规则文本，**能不能用由本机引擎
 说了算**（AGENTS #3）；这条链自己不做判定，只做两件不花钱的事：
 
-  - ``preselect``：拿 App 实测值当基准，在**候选自己给出的样本**里挑一条对得上的
+  - ``preselect``：拿引擎实测值当基准，在**候选自己给出的样本**里挑一条对得上的
     （样本就是界面上摆给用户看的那几个值，不是我们另跑一遍规则算的）；
   - ``login_wall``：模型看到的这一页是不是登录墙——是的话先拦，别让用户花冤枉钱。
 
 **这里不再本地跑规则**：候选的真伪一律由用户点击后的引擎验收
-（``verify_candidate`` → 本机 App 引擎）决定。此前那条「先用回放器验一遍」的路
+（``verify_candidate`` → 本机引擎）决定。此前那条「先用回放器验一遍」的路
 已被删掉——同一份页面上两套规则解释器，迟早会把「我们不会算」说成「规则不好」。
 """
 
@@ -394,7 +394,7 @@ def login_wall(html: str, enabled_cookie_jar: bool = False) -> bool:
 
     判定表在 ``core.jvm_health``（``is_login_wall`` → ``classify_http_status``），
     这里不重写一份。**这条链路为什么也需要它**：抓到的是登录页时，模型看到的
-    页面**不是 App 看到的那份**（App 带登录态），它提的建议既验不了也修不对——
+    页面**不是引擎看到的那份**（引擎带登录态），它提的建议既验不了也修不对——
     用户花的是冤枉钱。所以要把话说在前面，而不是等他点完再看到「取不到值」。
     """
     from core.jvm_health import is_login_wall
@@ -406,7 +406,7 @@ def login_wall(html: str, enabled_cookie_jar: bool = False) -> bool:
         return False
 
 
-#: 程序先挑的判据权重：与 App 实测值完全相等 = 2，互相包含 = 1
+#: 程序先挑的判据权重：与引擎实测值完全相等 = 2，互相包含 = 1
 _STRONG, _WEAK = 2, 1
 #: 领先不到这个倍数就不猜（并列时交给模型）
 _LEAD_RATIO = 2
@@ -456,24 +456,24 @@ def _samples_of(candidate: Any) -> List[str]:
 
 def preselect(
     candidates: List[Any],
-    app_values: List[str],
+    engine_values: List[str],
     html: str,
     kind: str = "",
 ) -> Dict[str, Any]:
-    """**先用程序挑一遍**：拿 App 实测到的值当基准，看哪条候选报的样本就是那批。
+    """**先用程序挑一遍**：拿引擎实测到的值当基准，看哪条候选报的样本就是那批。
 
     为什么值得先来这一遍：AI 那条路要花钱，而「哪条候选对」多数时候**可判**——
-    连 App 调试时 App 自己取到过值（``steps[].values``，比如书名的真实文本），
+    调试时引擎自己取到过值（``steps[].values``，比如书名的真实文本），
     那就是免费的 ground truth。
 
     **比的是候选自己报的样本**，不是我们另跑一遍规则算出来的值：样本就是用户
     在卡片上看到的那些，口径一致；也就没有第二套规则解释器。
     候选**没报样本**时（列表族的候选只给容器）退回页面那一侧：
-    `core.candidates.sample_values` 按候选自己的取样范围收「页面上像 App 实测值的那些」。
+    `core.candidates.sample_values` 按候选自己的取样范围收「页面上像引擎实测值的那些」。
     两边都比不出来就如实说，**不许读成「取不到值」**（AGENTS #4：不把「我们比不了」
     说成「规则不好」）。
 
-    挑不出来时如实说，不猜：没有基准（不是 App 实测的结果，或 App 那一步本来就取不到
+    挑不出来时如实说，不猜：没有基准（不是引擎实测的结果，或引擎那一步本来就取不到
     值）、候选报的样本都对不上、多条候选并列。
     """
     rules = [
@@ -481,12 +481,11 @@ def preselect(
         for c in (candidates or [])
         if str((c or {}).get("rule") if isinstance(c, dict) else c or "").strip()
     ]
-    basis = [x for x in (_norm(v) for v in (app_values or [])) if x]
+    basis = [x for x in (_norm(v) for v in (engine_values or [])) if x]
     out: Dict[str, Any] = {
         "picked": None,
         "ranked": [],
         "need_ai": True,
-        "basis": "app" if basis else "",
         "reason": "",
     }
     if not rules:
@@ -494,13 +493,13 @@ def preselect(
         return out
     if not basis:
         out["reason"] = (
-            "没有 App 实测值作基准。先连 App 或本机引擎把这一步跑一遍："
+            "没有引擎实测值作基准。先跑一次本机引擎调试把这一步跑一遍："
             "当前规则自己取到的值不能当基准（那是它的产物）"
         )
         return out
 
-    #: 页面上像 App 实测值的那几个，作为候选**没报样本**时的比对材料（列表步的候选
-    #: 只给容器、不报样本，而 App 在列表步取到的正是条目里的书名）。拿不到就是拿不到，
+    #: 页面上像引擎实测值的那几个，作为候选**没报样本**时的比对材料（列表步的候选
+    #: 只给容器、不报样本，而引擎在列表步取到的正是条目里的书名）。拿不到就是拿不到，
     #: 调用方按「这一页上比不了」如实说。同样丢掉超长项：容器整块文本会与任何基线
     #: 「包含」得上（实测一次 1000+ 字，把分数抬到 76）。
     on_page = [
@@ -516,7 +515,7 @@ def preselect(
         rule = str(item.get("rule") if isinstance(item, dict) else item).strip()
         samples = _samples_of(item)
         if not samples:
-            # 候选自己没报样本（列表族）：退回「页面上像 App 实测值的那些」
+            # 候选自己没报样本（列表族）：退回「页面上像引擎实测值的那些」
             samples = on_page
         strong = sum(1 for a in basis for x in samples if a == x)
         weak = sum(
@@ -542,20 +541,20 @@ def preselect(
     scored = [r for r in ranked if r["score"] > 0]
     if not scored:
         if not on_page and not any(r["count"] for r in ranked):
-            # 这一页上根本没有像 App 实测值的材料——这是「比不了」，不是「对不上」
+            # 这一页上根本没有像引擎实测值的材料——这是「比不了」，不是「对不上」
             out["reason"] = (
-                "这一页上找不到 App 实测的那些值（材料可能不是同一份），"
+                "这一页上找不到引擎实测的那些值（材料可能不是同一份），"
                 "没法按样本比：点一次 AI，或直接用引擎验"
             )
             return out
-        out["reason"] = "候选报的样本和 App 实测值都对不上：点一次 AI，或直接用引擎验"
+        out["reason"] = "候选报的样本和引擎实测值都对不上：点一次 AI，或直接用引擎验"
         return out
     if not any(r["strong"] for r in scored):
         # 只有「包含」没有「完全相等」→ 基线里没有真正的值，撑不起挑一条的结论。
-        # App 那一步取到的是事件流水（带 ┌└◇≡ 的结构行、URL、导航文本）时就会这样：
+        # 引擎那一步取到的是事件流水（带 ┌└◇≡ 的结构行、URL、导航文本）时就会这样：
         # 随便一条候选都能撞上几处，报「对上 N 条」等于把人引到错的规则上。
         out["reason"] = (
-            "App 这一步的值里没有和候选样本完全相等的（看着像事件流水或"
+            "引擎这一步的值里没有和候选样本完全相等的（看着像事件流水或"
             "统计行，不是取到的值）——不替你猜，点一次 AI 或直接用引擎验"
         )
         return out
@@ -579,7 +578,7 @@ def preselect(
             out["need_ai"] = False
             out["reason"] = (
                 "%d 条候选报的是同一批样本（等价），取了更简洁的那条；"
-                "App 取到的值就在它选中的 %d 条里"
+                "引擎取到的值就在它选中的 %d 条里"
                 % (len(tied), top["strong"] + top["weak"])
             )
             return out
@@ -596,7 +595,7 @@ def preselect(
         return out
     out["picked"] = top
     out["need_ai"] = False
-    out["reason"] = "App 取到的值就在它报的样本里（对上 %d 条）" % (
+    out["reason"] = "引擎取到的值就在它报的样本里（对上 %d 条）" % (
         top["strong"] + top["weak"]
     )
     return out
@@ -622,7 +621,7 @@ Legado 规则语法（`@` 分段，前面是选择器，最后一段是取值动
 
 硬性要求：
 1. 规则里用到的 class / id 必须**真实存在于**我给的 DOM 大纲里，不许臆造。
-2. `@js:` / `<js>` / `@xpath:` 是允许的：候选会由本机 App 引擎验收。用它们时在 why 里
+2. `@js:` / `<js>` / `@xpath:` 是允许的：候选会由本机引擎验收。用它们时在 why 里
    说明依赖什么（全局对象 / 登录态 / 接口），因为取不到材料的那次会判失败。
    **两个环境别搞混**（实测代价：写错必取空，而 verdict 只会说「没解析完成」）：
      - `webJs`（页面脚本）跑在**页面里**，能读页面的全局变量（如 `params`）；
@@ -990,10 +989,10 @@ def _sec_known_encoding(ctx: Dict[str, Any]) -> Optional[List[str]]:
 
 
 def _clean_values(raw: Any) -> List[str]:
-    """取实测值：**先判原始值再转字符串**。
+    """取引擎实测值：**先判原始值再转字符串**。
 
     原实现写的是 `str(v).strip()` 作条件，于是 `None` 会变成字面量 `"None"` 混进提示词
-    ——模型看到的「实测值」里有个字符串 `None`，那是噪音，还可能被它当成模版抄进规则。
+    ——模型看到的「引擎实测值」里有个字符串 `None`，那是噪音，还可能被它当成模版抄进规则。
     """
     out: List[str] = []
     for v in raw if isinstance(raw, list) else []:
@@ -1006,17 +1005,17 @@ def _clean_values(raw: Any) -> List[str]:
 
 
 def _value_rows(ctx: Dict[str, Any]) -> List[Tuple[str, List[str]]]:
-    """实测值，两种形态归一：批量的逐字段（fields[].app_values）、单字段的平铺。"""
+    """引擎实测值，两种形态归一：批量的逐字段（fields[].engine_values）、单字段的平铺。"""
     if isinstance(ctx.get("fields"), list) and ctx["fields"]:
         rows = []
         for f in ctx["fields"]:
             if not isinstance(f, dict):
                 continue
-            vs = _clean_values(f.get("app_values"))
+            vs = _clean_values(f.get("engine_values"))
             if vs:
                 rows.append((str(f.get("field") or ""), vs))
         return rows
-    vs = _clean_values(ctx.get("app_values"))
+    vs = _clean_values(ctx.get("engine_values"))
     return [("", vs)] if vs else []
 
 
@@ -1077,11 +1076,11 @@ def _sec_lessons(ctx: Dict[str, Any]) -> Optional[List[str]]:
     return lines
 
 
-def _sec_app_values(ctx: Dict[str, Any]) -> Optional[List[str]]:
+def _sec_engine_values(ctx: Dict[str, Any]) -> Optional[List[str]]:
     rows = _value_rows(ctx)
     if not rows:
         return None
-    L = ["", "【App 实测取到的值（正确的规则应当取到形似的东西）】"]
+    L = ["", "【引擎实测取到的值（正确的规则应当取到形似的东西）】"]
     for name, vs in rows:
         if name:
             L.append("%s：" % name)
@@ -1143,7 +1142,7 @@ def _sec_header(ctx: dict[str, Any]) -> Optional[list[str]]:
     if hit:
         L.append("【这段材料是反爬拦截页（命中「%s」）——不是站点本身】" % hit)
         L.append(
-            "先别写给这一步的取值规则：手里这份不是站点，按它写出来的规则会在 App 里取空。"
+            "先别写给这一步的取值规则：手里这份不是站点，按它写出来的规则会在引擎里取空。"
         )
     else:
         L.append("【这一步正常，但**别的步骤**被拦了】")
@@ -1160,7 +1159,7 @@ def _sec_header(ctx: dict[str, Any]) -> Optional[list[str]]:
     return L
 
 
-#: 段落顺序 = **前缀缓存约束的落点**：稳定段（字段/大纲/全局数据/已有脚本/实测值）在前，
+#: 段落顺序 = **前缀缓存约束的落点**：稳定段（字段/大纲/全局数据/已有脚本/引擎实测值）在前，
 #: 易变段（`_sec_diagnosis`：改一次规则就变）恒在最后。重排前先读 `build_prompt` 的 docstring
 #: ——顺序错了不会报错，只会让每次提问都全量计费。
 #:
@@ -1220,7 +1219,7 @@ SECTIONS: Tuple[Callable[[Dict[str, Any]], Optional[List[str]]], ...] = (
     #: 已验证经验（`knowledge/lessons.json`，可编辑文件）：与已知编码同族，紧挨着；
     #: 命中前提才注入、重试轮缺席（判据在那一段里）。
     _sec_lessons,
-    _sec_app_values,
+    _sec_engine_values,
     _sec_diagnosis,
     #: 上一轮试错的负样本：**只在重试时出现**，所以它也属于「易变」那一头，放最后
     _sec_rejected,
@@ -1242,7 +1241,7 @@ def build_batch_prompt(ctx: Dict[str, Any]) -> str:
     system prompt 的输出格式。加一种页面结构 = 在 `SECTIONS` 里加一个函数，这里不动。
 
     段落顺序沿用 :func:`build_prompt` 的**前缀缓存约束**：稳定内容（这一步是什么、
-    DOM 大纲）在前，字段与实测值在后——同一步里「提议 → 改规则 → 再提议」
+    DOM 大纲）在前，字段与引擎实测值在后——同一步里「提议 → 改规则 → 再提议」
     大纲一段是共用的，批量把这份共用从 N 次调用压成 1 次。
     """
     L: List[str] = []
