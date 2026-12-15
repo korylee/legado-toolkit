@@ -41,8 +41,8 @@ import java.net.SocketTimeoutException
  *
  * ## 请求间清什么、留什么（别一刀切）
  *
- * - **清**：debug 请求开头的 `ShadowBackstageWebView.reset()`——常驻会让计数跨请求
- *   累积，侧车里的「普通源 shadow_calls 必须是 0」判据会被累积值说反。
+ * - **清**：每次调试/校验请求开头 `EngineRequestState.begin()` 重置 shadow 计数与最近
+ *   状态——常驻会让它们跨请求累积，侧车里的「普通源 shadow_calls 必须是 0」判据会被累积值说反。
  * - **留**：cookie 与浏览器 profile（登录态预热的收益就靠它）。
  * - **浏览器进程照旧每请求收掉**（debug 的决策点在 `DebugService.runOnce` 收尾那段）。
  * - validate 的 `main` 每次收尾自带 `shutdown()`（stopKoin，幂等重启）——保留现状。

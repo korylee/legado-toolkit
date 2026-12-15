@@ -254,18 +254,9 @@ object DebugService {
         val timeoutSec = cfg.timeoutSec
         val cookie = cfg.cookie
 
-        // JS 桥里的 `java.startBrowserAwait` 落到 ShadowSourceVerification——它在调用栈
-        // 另一侧拿不到这次调试的预算，所以把**整次调试的墙钟**交过去（同 `ValidateService`
-        // 的口径：浏览器那一段不许额外多花时间）。不给的话它按 25s 默认值跑，
-        // 预算不够就会被判成「渲染完仍停在挑战页」。
-        ShadowSourceVerification.budgetSec = timeoutSec
-
-        // 计数器是**每个请求**的：常驻进程里不清就会累积，而侧车里的
-        // `shadow_webview_calls` 判据是「普通源必须是 0」——累积之后那条诊断会说反话。
-        ShadowBackstageWebView.reset()
-        // 同一个常驻进程里，上一次调试留下的 mode/note 会冒充这一次的结果——
-        // 与上面那一句同一个理由。
-        ShadowSourceVerification.reset()
+        // JS 桥里的 `java.startBrowserAwait` 落到 ShadowSourceVerification，它拿不到
+        // 这次请求的预算；同时清掉上一轮常驻进程留下的 shadow 状态。
+        EngineRequestState.begin(timeoutSec)
 
         // 源 JSON：数组取第一条（与批量校验同一个导出形状），也允许单个对象（手工跑方便）
         val sourceJson = try {

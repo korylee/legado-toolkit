@@ -861,6 +861,7 @@ object ValidateService {
         onResult: (Map<String, Any?>) -> Unit,
     ) {
         ensureStarted()
+        EngineRequestState.begin(timeoutSec)
         val results = java.util.Collections.synchronizedList(mutableListOf<Map<String, Any?>>())
         runBlocking {
             coroutineScope {
