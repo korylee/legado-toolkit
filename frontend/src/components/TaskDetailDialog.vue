@@ -31,6 +31,7 @@ import {
   jobStatusType,
 } from "../utils/jobs";
 import { displayJobPhase, jobStatusText } from "../utils/statusCatalog.js";
+import { STEP_LABELS } from "../utils/steps.js";
 import { useJobs } from "../composables/useJobs";
 import { healthNeedsAction } from "../utils/tags";
 import { cancelJobWithConfirm } from "../composables/useJobCancel";
@@ -102,13 +103,21 @@ const kind = computed(() => String(job.value.kind || ""));
 const isDebug = computed(() => kind.value === "jvm_debug");
 const isAgent = computed(() => kind.value === "agent_loop");
 const isGenerate = computed(() => kind.value === "generate_source");
+const isRegenerate = computed(() => kind.value === "regenerate_stage");
 //: 有没有**自带的 body**（骨架之外它总有可看的东西）。没有的 kind（导入、连通性检查这类）
 //: 才轮到说「没有可展示的结果」——判据按 kind，不按「有没有 summary」：调试跑完
 //: 没有 summary，照旧判据会在结果正上方说这句自相矛盾的话。
 const hasOwnBody = computed(() =>
-  ["jvm_run", "check", "jvm_debug", "agent_loop", "generate_source"].includes(kind.value),
+  ["jvm_run", "check", "jvm_debug", "agent_loop", "generate_source",
+   "regenerate_stage"].includes(kind.value),
 );
-const title = computed(() => jobDetailTitle(kind.value, inFlight.value));
+const title = computed(() => {
+  if (isRegenerate.value) {
+    const word = STEP_LABELS[String(job.value.phase || "")];
+    return "AI 补全" + (word || "段落") + (inFlight.value ? "进行中" : "明细");
+  }
+  return jobDetailTitle(kind.value, inFlight.value);
+});
 
 // —— 调试：身份行 + 步骤条 ——
 //: 起跑条件的取词（消费侧，后端只给码——AGENTS #24④）。`debug_input.target` 的取值域
@@ -163,6 +172,27 @@ const genRows = computed(() =>
 const genImageNote = computed(() =>
   generateImageNote((detail.value || {}).result),
 );
+
+// —— AI 补全整段模式（regenerate_stage）：单段结论 + 字段规则表 ——
+const regenResult = computed(() => (detail.value && detail.value.result) || null);
+const regenRows = computed(() => {
+  const r = regenResult.value;
+  if (!r) return [];
+  return (r.fields || [])
+    .filter((f) => f && f.rule)
+    .map((f) => ({
+      key: String(f.field || ""),
+      rule: String(f.rule),
+      state: String(f.state || ""),
+    }));
+});
+const regenConclusion = computed(() => {
+  const r = regenResult.value;
+  if (!r) return "";
+  const stage = STEP_LABELS[String(r.stage || "")] || String(r.stage || "");
+  if (r.ok) return (stage ? `AI 补全${stage}` : "AI 补全") + "完成并已通过引擎验收";
+  return `AI 补全未通过：${String(r.reason || "原因未记录")}`;
+});
 
 // —— 校验：变化清单里变坏的排最前 ——
 //: 结果态真正的入口是「哪些源坏了」，不是「有几条变化」——顺序本身就是权重。
@@ -316,7 +346,7 @@ async function deleteJob() {
            而 `TaskProgress` 的 step 分支要 `progress_kind="step"` + `stages`，
            这两个只有生成给；补全/校验与生成维持 `TaskProgress`。 -->
       <StepStrip v-if="isDebug && debugSteps.length" :items="debugSteps" class="td-steps" />
-      <TaskProgress v-else-if="!isAgent" :job="job" :stages="stageNames"
+      <TaskProgress v-else-if="!isAgent && !isRegenerate" :job="job" :stages="stageNames"
                     :final-stages="finalStages" />
 
       <!-- AI 生成：结论一句（后端原话，AGENTS #4）与没跑到的段；规则表在 body 里 -->
@@ -400,12 +430,28 @@ async function deleteJob() {
         </tbody>
       </table>
 
-      <!-- 有事件账本的 kind 都挂时间线（jvm_run / jvm_debug / generate_source）：
+      <!-- AI 补全整段模式：单段结论与通过验收的规则表 -->
+      <template v-if="isRegenerate && regenResult">
+        <p class="td-concl">{{ regenConclusion }}</p>
+        <table v-if="regenRows.length" class="td-rule-table">
+          <thead>
+            <tr><th>字段</th><th>规则</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="(r, i) in regenRows" :key="'regen' + i">
+              <td>{{ r.key }}</td>
+              <td class="td-rule-src"><code>{{ r.rule }}</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </template>
+
+      <!-- 有事件账本的 kind 都挂时间线（jvm_run / jvm_debug / generate_source / regenerate_stage）：
            `/api/jobs/{id}/timeline` 同一帧。执行方式是时间线头部那颗胶囊：
            它决定这次会不会慢，与逐块明细是同一件事。`job-kind` 让取词按 lane 分派
            （调试那条线是引擎原文，不另摆时间戳列）。AI 补全的线在 `AgentRunPanel` 里。 -->
       <JobTimeline
-        v-if="['jvm_run', 'jvm_debug', 'generate_source'].includes(kind)"
+        v-if="['jvm_run', 'jvm_debug', 'generate_source', 'regenerate_stage'].includes(kind)"
         :job-id="jobId"
         :job-kind="kind"
         :status="job.status"

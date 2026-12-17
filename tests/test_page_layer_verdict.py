@@ -52,7 +52,7 @@ class MaterialVerdictTests(unittest.TestCase):
         实测漫士多正文容器是空的，但站点 4 个 logo/工具条图标让它判成「有目标」，
         加密正文页于是永不升级渲染，模型只能对着空的 `#chapter-images` 猜。
         """
-        from backend.jobs.generate_source_job import stage_needs_render
+        from backend.jobs.stage_runner import stage_needs_render
         from core.page_layer import WANT_MEDIA, classify_page, material_facts
 
         def _page(body):

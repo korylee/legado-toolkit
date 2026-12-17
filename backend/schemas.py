@@ -175,6 +175,10 @@ class GenerateSourceRequest(BaseModel):
     #: 0=文本 1=听书 2=漫画 3=文件
     book_source_type: int = 0
     timeout: int = 120
+    #: 已有源（整源重生成时以它为种子；空 = 从空源壳开始）
+    source: Optional[Dict[str, Any]] = None
+    #: 与已有源一起用：每一段先清掉旧本段规则再重新提议
+    replace_existing: bool = False
 
 
 class JvmDebugRequest(BaseModel):
@@ -376,28 +380,19 @@ class MergeUndoIn(BaseModel):
 
 
 class AgentPlanRequest(BaseModel):
-    """首屏五格决策（现状 / 解决 / 取证 / AI 补足）的输入：**前端已观测到的事实**。
+    """首屏五格决策（现状 / 解决 / 取证 / AI 补足）的输入：**只报引用与当前草稿**。
 
-    判据一份在 `core/agent_plan`；这里只转交事实，不收也不产文案——中文句子在消费侧按
-    缺口码取词，两侧逐项比对见 `tests/test_agent_plan.py`。
+    事实从任务行读：`backend/jobs/plan_facts` 按 `debug_job_id + step` 取调试结果、
+    用当前草稿比较规则是否过期。判据一份在 `core/agent_plan`，中文句子在消费侧按缺口码
+    取词，两侧逐项比对见 `tests/test_agent_plan.py`。
     """
 
-    layer: str = ""
-    target: Dict[str, Any] = Field(default_factory=dict)
-    step: Dict[str, Any] = Field(default_factory=dict)
-    page: Dict[str, Any] = Field(default_factory=dict)
+    debug_job_id: str = ""
+    step: str = ""
+    source: Optional[Dict[str, Any]] = None
     channel: str = ""
-    replay: Dict[str, Any] = Field(default_factory=dict)
-    signals: Dict[str, Any] = Field(default_factory=dict)
-    candidates: List[Dict[str, Any]] = Field(default_factory=list)
     capabilities: Dict[str, bool] = Field(default_factory=dict)
-    runtime: Dict[str, Any] = Field(default_factory=dict)
-    network: List[Dict[str, Any]] = Field(default_factory=list)
-    #: 这一步的页面撞过本机未覆盖的 WebView 能力（`webviewUnsupportedForStep` 的结论）。
-    #: **必须在这里声明**：少了它，前端带上来的这条事实会被模型忽略，判据永远走不到
-    #: 「取证补足」那一档（服务端静默丢事实）
-    webview_unsupported: bool = False
-    model_available: bool = False
+    model_available: Optional[bool] = None
 
 
 class AutofillRunRequest(BaseModel):
@@ -426,6 +421,24 @@ class AutofillRunRequest(BaseModel):
     #: 让这一轮的提示词与上一轮不同。空 = 首轮（无反馈）。重建判据只在后端
     #: ``agent_loop_job._rejected_from_prev_job``。
     prev_job_id: str = ""
+    #: 当前草稿源（用户刚改过的那份）。AI 补全按它算，不再回读调试任务当时的旧源。
+    source: Optional[Dict[str, Any]] = None
+
+
+class RegenerateStageRequest(BaseModel):
+    """编辑页 AI 补全的整段模式（``kind="regenerate_stage"``）：只重新生成**当前草稿源**的目标段，所有段都走引擎复跑验收。
+
+    材料与起跑地址来自 ``debug_job_id`` 的结果（或显式 ``url``/``keyword``）；返回通过
+    验收后的源，不改数据库。
+    """
+
+    source: Dict[str, Any]
+    stage: str
+    debug_job_id: str = ""
+    url: str = ""
+    keyword: str = ""
+    timeout: int = 120
+    replace_existing: bool = True
 
 
 class OutlineRequest(BaseModel):

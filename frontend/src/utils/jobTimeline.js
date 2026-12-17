@@ -52,6 +52,17 @@ const JOB_EVENT_TEXT = {
       : { text: "生成完成：四段全部通过", tone: "info" },
     failed: (d) => ({ text: `生成失败${d.reason ? "：" + d.reason : ""}`, tone: "error" }),
   },
+  regenerate_stage: {
+    running: (d) => {
+      const stage = STEP_LABELS[d.stage_name] || "";
+      return { text: stage ? `AI 补全${stage}` : "开始 AI 补全", tone: "info" };
+    },
+    done: (d) => ({ text: d.passed === false ? `AI 补全未通过${d.stop ? "：" + d.stop : ""}` : "AI 补全完成", tone: d.passed === false ? "error" : "info" }),
+    failed: (d) => {
+      const why = d.stop || d.reason || "";
+      return { text: `AI 补全失败${why ? "：" + why : ""}`, tone: "error" };
+    },
+  },
   jvm_run: {
     running: (d) => ({ text: `开始校验${d.sources != null ? "：" + d.sources + " 条源" : ""}${d.chunks != null ? "，分 " + d.chunks + " 块" : ""}`, tone: "info" }),
     done: (d) => ({ text: `校验完成${d.count != null ? "：共 " + d.count + " 条" : ""}${d.cost_sec != null ? " · " + d.cost_sec + " 秒" : ""}`, tone: "info" }),

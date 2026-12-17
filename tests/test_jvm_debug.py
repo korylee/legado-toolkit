@@ -224,6 +224,21 @@ class RenderAttributionTests(unittest.TestCase):
         self.assertNotIn("render_js", old)
         self.assertEqual(old["material_kind"], jvm_debug.MATERIAL_UNKNOWN)
 
+    def test_unsettled_render_facts_land_only_with_the_fact(self) -> None:
+        hit = {"url": "https://a.com/ch/1.html"}
+        jvm_debug._annotate_render(
+            [hit], {"rendered": 1, "render_url": "https://a.com/ch/1.html",
+                    "render_reason": "", "settled": False,
+                    "settle_reason": "mutation", "settle_idle_ms": 120})
+        self.assertIs(hit["render_settled"], False)
+        self.assertEqual(hit["settle_reason"], "mutation")
+        self.assertEqual(hit["settle_idle_ms"], 120)
+        old = {"url": "https://a.com/ch/1.html"}
+        jvm_debug._annotate_render(
+            [old], {"rendered": 1, "render_url": "https://a.com/ch/1.html",
+                    "render_reason": ""})
+        self.assertNotIn("render_settled", old)
+
     def test_every_page_gets_a_material_kind(self) -> None:
         """种类判到**每一页**上；没走渲染的页是 unknown，不许冒充 static_html。"""
         hit = {"url": "https://a.com/ch/1.html"}

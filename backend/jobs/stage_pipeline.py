@@ -3,7 +3,8 @@
 
 - :class:`StageMaterial`：一段的上下文（源、地址、材料、事实、渲染状态）；
 - :class:`StageFill`：一段的结论（规则、是否已验、原因、是否需要 webView）；
-- :func:`read_material`：取材料 + 拦截判据 + 渲染升级（生成/调试同一套）；
+- :func:`read_material`：取材料 + 拦截判据 + 材料事实（生成/调试同一套）；
+- :func:`probe_render`：失败驱动的一次渲染探测（静态材料没产出可用结果才调用）；
 - :func:`plan_stage`：确定性候选 → 模型 → A′ → 材料事实（两条 job 同一套）。
 
 job 只保留「材料从哪来」和「要不要落源/复跑」；本模块不导入具体 job 的模块。
@@ -66,10 +67,13 @@ class StageMaterial(NamedTuple):
     facts: Dict[str, Any]
     page_stats: Any
     blocked: str = ""
-    #: 材料是**渲染升级**拿到的（kind 已是 rendered_dom）——下游的规则落源要挂 webView。
+    #: 材料是渲染后的（kind / page.rendered 已是渲染事实）——下游的规则落源要挂 webView。
     rendered: bool = False
-    #: 渲染完成了但侧车判**未稳定**（图片地址还在变）——用的是填充中的快照。
+    #: 渲染完成了但侧车判**未稳定**（页面还未安静）——用的是填充中的快照。
     render_unsettled: bool = False
+    #: 未稳定时侧车交回的「最后一次变化」类目与已静止时长（诊断用）。
+    render_settle_reason: str = ""
+    render_settle_idle_ms: Optional[int] = None
     #: 调用方带来的**另一本书页** HTML（跨页证据）。只有生成链有书单，单页补全为空。
     #: 它只用来**否决**「只在这一页成立」的列表选择器，规划层自己不抓网络。
     guard_html: str = ""
@@ -82,17 +86,19 @@ async def read_material(source: Dict[str, Any], url: str, stage: str, timeout: i
                         job_id: str, run_dir: pathlib.Path,
                         rejected: Optional[List[Dict[str, Any]]] = None,
                         *, result: Optional[Dict[str, Any]] = None,
-                        cookie: str = "", proxy: str = "",
-                        guard_html: str = "") -> StageMaterial:
+                        guard_html: str = "",
+                        cookie: str = "", proxy: str = "") -> StageMaterial:
     """取这一段的结果与材料，并判「这份材料是不是站点的正常数据」。
 
     拦截（`blocked` 非空）就直接交回：命中任一路判据都不让模型按这份材料写选择器
     ——写出来的只会指向拦截页自己的字段。
 
     ``result`` 已给（调试 job 已有现成结果）时不再重跑；否则自己调一次单步调试。
-    渲染升级用的 cookie/proxy 也由调用方给（生成链按源、调试链按任务 payload）。
+    **这里不做渲染升级**：静态材料没产出可用阶段结果时由调用方走 :func:`probe_render`
+    做一次失败驱动的渲染探测。
     """
     from backend.jobs.debug_materials import debug_step_material, step_health
+    from core.material import MATERIAL_WEBJS_OUTPUT, MATERIAL_RENDERED_DOM
     from core.page_layer import material_facts
     inputs = dict(source=source, url=url, stage=stage, timeout=timeout,
                   job_id=job_id, run_dir=run_dir, rejected=rejected,
@@ -102,7 +108,8 @@ async def read_material(source: Dict[str, Any], url: str, stage: str, timeout: i
         return StageMaterial(**inputs, **kw)
 
     if result is None:
-        result = await _debug_once(source, url, stage, timeout, job_id, run_dir)
+        result = await _debug_once(source, url, stage, timeout, job_id, run_dir,
+                                   cookie=cookie, proxy=proxy)
     if result.get("error") and not result.get("steps"):
         raise RuntimeError(str(result["error"]))
     step = step_of(result, stage, {})
@@ -135,55 +142,76 @@ async def read_material(source: Dict[str, Any], url: str, stage: str, timeout: i
     page = page_of(result2, step_row, {})
     facts = material_facts(page.get("page_layer"), kind)
     stats = (page.get("page_layer") or {}).get("stats")
-    upgraded = base._replace(facts=facts, page_stats=stats)
-    # 渲染升级的唯一判据在 `render_step` 里（`material_verdict == needs_render`）：这里不再
-    # 先判一遍——同一条判据两处写，改一处就会分叉。搜索段的「url」是关键词不是地址，跳过。
-    if stage != "search":
-        from backend.jobs.debug_materials import render_step
-        from backend.jobs.engine_verify import engine_proxy
-        from core.debug_keys import render_key
-        from core.urls import RuleCarrier
+    rendered = (kind in (MATERIAL_RENDERED_DOM, MATERIAL_WEBJS_OUTPUT)
+                or page.get("rendered") is True)
+    settled = page.get("render_settled")
+    idle = page.get("settle_idle_ms")
+    return base._replace(
+        facts=facts, page_stats=stats, rendered=bool(rendered),
+        render_unsettled=bool(rendered and settled is False),
+        render_settle_reason=str(page.get("settle_reason") or ""),
+        render_settle_idle_ms=(int(idle) if isinstance(idle, int)
+                              and not isinstance(idle, bool) else None))
 
-        pseudo = {"id": job_id,
-                  "payload": json.dumps({"source": source}, ensure_ascii=False),
-                  "result_json": json.dumps(result, ensure_ascii=False)}
-        ro = await asyncio.to_thread(
-            render_step, pseudo, job_id, stage,
-            cookie=cookie, proxy=proxy or str(engine_proxy(source=source) or ""),
-            engine_dir=run_dir / "render", run_dir=run_dir)
-        up = ro.material if ro.status == "upgraded" else None
-        if up:
-            rkind = str(up.get("kind") or "")
-            rpage = up.get("page") or {}
-            rfacts = material_facts(rpage.get("page_layer"), rkind)
-            base_for_key = str(up.get("base_url") or "")
-            if not base_for_key:
-                raw = str(url)
-                base_for_key = RuleCarrier.parse(raw[2:] if raw.startswith("--") else raw, strict=False).selector
-            try:
-                rkey = render_key(stage, base_for_key)
-            except ValueError:
-                rkey = str(url)
-            settled = up.get("settled")
-            upgraded = upgraded._replace(
-                url=rkey,
-                html=str(up.get("html") or ""),
-                base_url=str(up.get("base_url") or ""),
-                kind=rkind,
-                result=up.get("result") or result,
-                structured=up.get("structured") or {},
-                runtime=up.get("runtime") or {},
-                facts=rfacts,
-                page_stats=(rpage.get("page_layer") or {}).get("stats"),
-                rendered=True,
-                render_unsettled=(settled is False),
-            )
-            if settled is False:
-                run_events.append_state(
-                    run_dir, "material", "unsettled", stage=stage,
-                    reason="渲染完成但未稳定（图片地址仍在变），可能是填充中的快照",
-                    settle_samples=up.get("settle_samples"))
-    return upgraded
+
+def _rendered_material(st: StageMaterial, up: Dict[str, Any]) -> StageMaterial:
+    """把渲染探测拿到的材料换进阶段上下文（唯一一份转换）。"""
+    from core.debug_keys import render_key
+    from core.page_layer import material_facts
+
+    rkind = str(up.get("kind") or "")
+    rpage = up.get("page") or {}
+    rfacts = material_facts(rpage.get("page_layer"), rkind)
+    base_for_key = str(up.get("base_url") or st.url or "")
+    try:
+        rkey = render_key(st.stage, base_for_key)
+    except ValueError:
+        rkey = str(st.url)
+    settled = up.get("settled")
+    idle = up.get("settle_idle_ms")
+    result = up.get("result") or st.result
+    return st._replace(
+        url=rkey,
+        html=str(up.get("html") or ""),
+        base_url=str(up.get("base_url") or ""),
+        kind=rkind,
+        result=result,
+        result2=result,
+        structured=up.get("structured") or {},
+        runtime=up.get("runtime") or {},
+        facts=rfacts,
+        page_stats=(rpage.get("page_layer") or {}).get("stats"),
+        rendered=True,
+        render_unsettled=(settled is False),
+        render_settle_reason=str(up.get("settle_reason") or ""),
+        render_settle_idle_ms=(int(idle) if isinstance(idle, int)
+                              and not isinstance(idle, bool) else None),
+    )
+
+
+async def probe_render(st: StageMaterial, result: Optional[Dict[str, Any]] = None, *,
+                       source: Optional[Dict[str, Any]] = None,
+                       cookie: str = "", proxy: str = "") -> Optional[StageMaterial]:
+    """失败驱动的**一次**渲染探测：静态材料没产出可用结果后调用。
+
+    条件与原因由 `debug_materials.render_step` / `render_eligibility` 一处判：
+    页面存在、未被拦截、有页面地址、尚未渲染；每段调用方只调一次，不递归不重试。
+    成功返回替换后的 :class:`StageMaterial`；不可渲染时返回 ``None``（原因已进事件）。
+    """
+    from backend.jobs.debug_materials import render_step
+
+    current = result if isinstance(result, dict) and result else st.result
+    src = source if isinstance(source, dict) and source else st.source
+    pseudo = {"id": st.job_id,
+              "payload": json.dumps({"source": src}, ensure_ascii=False),
+              "result_json": json.dumps(current, ensure_ascii=False)}
+    ro = await asyncio.to_thread(
+        render_step, pseudo, st.job_id, st.stage,
+        timeout=st.timeout, cookie=cookie, proxy=proxy,
+        engine_dir=st.run_dir / "render", run_dir=st.run_dir)
+    if ro.status != "upgraded" or not ro.material:
+        return None
+    return _rendered_material(st, ro.material)
 
 
 def _rejected_evidence(stage: str, rows: List[Dict[str, Any]],
@@ -234,7 +262,8 @@ def _apply_rules(source: Dict[str, Any], stage: str,
 
 
 async def _debug_once(source: Dict[str, Any], url: str, stage: str, timeout: int,
-                      job_id: str, run_dir: pathlib.Path) -> Dict[str, Any]:
+                      job_id: str, run_dir: pathlib.Path,
+                      cookie: str = "", proxy: str = "") -> Dict[str, Any]:
     """跑一次单步调试，返回它的结果体（`steps` / `pages` / `structured`）。
 
     直接调 `core.jvm_debug.run_jvm_debug`（它内部自己排队、自己等结果），不经过
@@ -250,11 +279,12 @@ async def _debug_once(source: Dict[str, Any], url: str, stage: str, timeout: int
 
     # 这次**实际用的**代理只算一次：后面的「要不要切代理重试」必须看它，
     # 不能重算（重算会读到可达性缓存，也可能与这次请求用的值不同）。
-    proxy_used = engine_proxy(source=source)
+    explicit_proxy = str(proxy or "").strip()
+    proxy_used = engine_proxy(explicit_proxy, source=source)
     out = await asyncio.to_thread(
         jvm_debug.run_jvm_debug, copy.deepcopy(source), url,
-        timeout=timeout, keep_run_dir=False, job_id=("%s-%s" % (job_id, stage)),
-        proxy=proxy_used)
+        timeout=timeout, cookie=str(cookie or ""), keep_run_dir=False,
+        job_id=("%s-%s" % (job_id, stage)), proxy=proxy_used)
     # 直连那次失败**可能**只是传输层问题：新源还没有健康（群组没判过），按判据只能直连，
     # 但它其实需要代理。结果说网络不通时拿代理再试一次——不靠预知，靠结果自纠；
     # 代理不可用就如实返回，不伪造通过。
@@ -263,12 +293,13 @@ async def _debug_once(source: Dict[str, Any], url: str, stage: str, timeout: int
     step = step_of(out, stage, {})
     engine_error = str(out.get("error") or "") or str(step.get("detail") or "")
     # 用户在设置里关掉代理就是全不走：重试也不能偷偷用（`retry_proxy` 一处判）。
-    alt = retry_proxy() if transport_failure(engine_error) and not proxy_used else ""
+    alt = "" if explicit_proxy else (
+        retry_proxy() if transport_failure(engine_error) and not proxy_used else "")
     if alt:
         run_events.append_state(run_dir, 'stage', 'debug_retry', stage=stage, reason=str(out.get("error"))[:120], proxy=alt)
         out = await asyncio.to_thread(
             jvm_debug.run_jvm_debug, copy.deepcopy(source), url,
-            timeout=timeout, keep_run_dir=False,
+            timeout=timeout, cookie=str(cookie or ""), keep_run_dir=False,
             job_id=("%s-%s-p" % (job_id, stage)), proxy=alt)
     from core import request_context
     ident = request_context.request_identity_from_result(source, stage, out)
@@ -918,7 +949,10 @@ async def plan_stage(st: StageMaterial, *,
     if not fill.rows and not fill.blocked:
         notes: List[str] = []
         if st.render_unsettled:
-            notes.append("渲染未稳定（图片地址还在变），可能是填充中的快照")
+            from backend.jobs.debug_materials import unsettled_note
+
+            notes.append(unsettled_note(st.render_settle_reason,
+                                        st.render_settle_idle_ms))
         evidence = [str(e.get("note") or e.get("why") or "")
                     for e in (st.facts or {}).get("evidence") or []]
         evidence = [x for x in evidence if x]

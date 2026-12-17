@@ -67,6 +67,8 @@ test("其他类型的取消说明不借用批量校验那套说法", () => {
 test("状态与类型都有中文词，未知值原样透出不伪装", () => {
   assert.equal(jobStatusText("running"), "运行中");
   assert.equal(jobKindLabel("jvm_run"), "本机引擎校验");
+  assert.equal(jobKindLabel("regenerate_stage"), "AI 补全");
+  assert.equal(jobCategoryOf("regenerate_stage"), "ai");
   assert.equal(jobStatusText("weird"), "weird");
   assert.equal(jobKindLabel("weird"), "weird");
   assert.equal(jobStatusType("done"), "success");

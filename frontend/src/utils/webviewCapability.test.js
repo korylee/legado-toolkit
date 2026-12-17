@@ -1,8 +1,8 @@
-// 运行级 WebView 能力事实的断言：怎么聚合、怎么归因、标题怎么按阶段分。
+// 运行级 WebView 能力事实的断言：怎么聚合、标题怎么按阶段分。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  unsupportedForStep, webviewUnsupportedTitle, webviewUnsupportedView,
+  webviewUnsupportedTitle, webviewUnsupportedView,
 } from "./webviewCapability.js";
 
 test("debug 与 matched 两个阶段都保留", () => {
@@ -52,20 +52,6 @@ test("能力缺口不是本机结果，也不接受旧布尔形状", () => {
     webview_unsupported: [{ code: "unknown", url: "x", phase: "debug" }],
   })[0].text, "本机调试有一项 WebView 能力未覆盖（unknown）",
   "码表对不上时必须露出原始码，否则谁都查不下去");
-});
-
-test("只有能归因到这一步的缺口才算这一步的事实", () => {
-  const result = {
-    source: "jvm",
-    webview_unsupported: [
-      { code: "unsupported_is_rule", url: "https://a.test", phase: "debug" },
-      { code: "unsupported_is_rule_local", url: "", phase: "matched" },
-    ],
-  };
-  assert.equal(unsupportedForStep(result, "https://a.test"), true);
-  assert.equal(unsupportedForStep(result, "https://other.test"), false, "别的地址不算");
-  assert.equal(unsupportedForStep(result, ""), false, "归因不了就不说（读不到 ≠ 有）");
-  assert.equal(unsupportedForStep(result, "https://a.test#x"), false, "地址要逐字相同");
 });
 
 test("标题按阶段分：主链撞边界比命中回填严重", () => {

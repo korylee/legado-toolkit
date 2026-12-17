@@ -63,8 +63,8 @@ export const ruleTry = (body) =>
 export const ruleOutline = (body) =>
   api.post("/rules/outline", body);
 
-// 首屏「下一步做什么」的唯一判据（`core/agent_plan`）：前端只送**观测到的事实**，
-// 后端只回缺口码与动作种类，中文句子在消费侧按码取词（utils/agentPlan）。
+// 首屏「下一步做什么」的唯一判据（`core/agent_plan`）：前端只送引用（debug_job_id +
+// 当前草稿），后端从任务行读事实、只回缺口码与动作种类，中文句子在消费侧按码取词。
 export const agentPlan = (body) =>
   api.post("/rules/agent-plan", body);
 
@@ -99,6 +99,13 @@ export const agentLoop = (body) =>
 // （{passed, stop_reason, stages[], source}）。
 export const generateSource = (body) =>
   api.post("/rules/generate-source", body);
+
+// **AI 补全的整段模式**（内部 kind=regenerate_stage）：以当前草稿源为种子重跑目标段，
+// 清掉本段旧规则并由引擎复跑验收。前端与「AI 补全」共用一个业务入口，不再单独出按钮。
+// 提交即返回 {job_id}；终态结果体在 getJobDetail：{ok, stage, reason, source?, fields}；
+// 只有 ok 且带 source 才回填草稿（不保存）。
+export const regenerateStage = (body) =>
+  api.post("/rules/regenerate-stage", body);
 
 // 这次 AI 补全用过的模型调用（摘要列表；全文按 seq 单取 `/llm-calls/{seq}`）。
 export const jobLlmCalls = (jobId, after = 0) =>

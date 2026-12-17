@@ -21,6 +21,7 @@ from backend.schemas import (
     ImageProbeRequest,
     JvmDebugRequest,
     OutlineRequest,
+    RegenerateStageRequest,
     RuleTryRequest,
 )
 
@@ -260,17 +261,25 @@ async def rule_candidates(body: CandidatesRequest):
 
 
 @router.post("/agent-plan")
-async def agent_plan(body: AgentPlanRequest):
+async def agent_plan(body: AgentPlanRequest, st=Depends(get_store)):
     """首屏五格决策：现状 / 解决 / 取证 / AI 补足。
 
     判据一份在 `core/agent_plan`（缺口唯一、fix 与 probe 分栏、AI 只认合格材料）；
-    这里只把前端**观测到的事实**转成上下文——不发请求、不落库、不调用模型。
+    事实从任务行读（`backend/jobs/plan_facts`）——不发请求、不落库、不调用模型。
     """
+    from backend.jobs import plan_facts
     from core.agent_context import build_agent_context
     from core.agent_plan import build_plan
 
-    context = build_agent_context(body.model_dump())
-    return build_plan(context, model_available=body.model_available)
+    if not str(body.step or "").strip():
+        raise HTTPException(400, "缺 step")
+    llm_ready = plan_facts.model_available(body.model_available)
+    snapshot = plan_facts.plan_snapshot(
+        store=st, debug_job_id=body.debug_job_id, step=body.step,
+        source=body.source, channel=body.channel,
+        capabilities=body.capabilities, llm_ready=llm_ready)
+    context = build_agent_context(snapshot)
+    return build_plan(context, model_available=llm_ready)
 
 
 @router.post("/repair", status_code=202)
@@ -439,12 +448,14 @@ async def agent_loop(body: AutofillRunRequest, st=Depends(get_store)):
     # `fields` 为空 = **整段补全**：字段清单由任务体的 `plan_stage` 按
     # `propose_fields(required_only=True)` 裁（判据一份）；这里不要把 `segment_fields`
     # 全表塞进去——可选字段会把模型问垮，也会让 tocUrl 这类导航元数据被乱补。
+    if not isinstance(body.source, dict) or not body.source:
+        raise HTTPException(400, "缺少当前草稿源")
     fields = list(body.fields or [])
     return {"job_id": runner.submit(
         "agent_loop",
         {"debug_job_id": body.job_id, "step": body.step,
          "fields": fields, "keyword": body.keyword,
-         "prev_job_id": body.prev_job_id})}
+         "prev_job_id": body.prev_job_id, "source": body.source})}
 
 @router.post("/generate-source", status_code=202)
 async def generate_source(body: GenerateSourceRequest):
@@ -466,22 +477,59 @@ async def generate_source(body: GenerateSourceRequest):
     if not site:
         parts = urllib.parse.urlsplit(url)
         site = "%s://%s" % (parts.scheme, parts.netloc)
-    source = {
-        "bookSourceUrl": site,
-        "bookSourceName": str(body.book_source_name or "").strip() or site,
-        "bookSourceType": int(body.book_source_type or 0),
-        "bookSourceGroup": "", "enabled": True,
-        "searchUrl": "", "ruleSearch": {}, "ruleBookInfo": {},
-        "ruleToc": {}, "ruleContent": {},
-    }
+    from core.build import seed_source_shell
+
+    # 以草稿为种子：原字段（含用户自己的 header）覆盖空壳默认值；
+    # 草稿没带 header 时才保留壳上的默认 UA。
+    source = seed_source_shell(
+        body.source if isinstance(body.source, dict) else None,
+        source_url=site,
+        source_name=str(body.book_source_name or "").strip() or site,
+        source_type=int(body.book_source_type or 0),
+    )
+    if not str(source.get("bookSourceUrl") or "").strip():
+        source["bookSourceUrl"] = site
     try:
         job_id = runner.submit("generate_source", {
             "url": url,
             "keyword": str(body.keyword or "").strip() or extract_keyword(url),
             "source": source,
             "timeout": int(body.timeout or 120),
+            "replace_existing": bool(body.replace_existing),
         }, lane="jvm", lane_kind="debug")
     except runner.JvmLaneBusyError as exc:
         raise HTTPException(409, str(exc))
     return {"job_id": job_id, "kind": "generate_source",
+            "events": "/api/jobs/%s/stream" % job_id}
+
+
+@router.post("/regenerate-stage", status_code=202)
+async def regenerate_stage(body: RegenerateStageRequest):
+    """编辑页 AI 补全的整段模式：以当前草稿源为种子只重新生成目标段（kind="regenerate_stage"）。
+
+    所有段都由同一个 ``run_stage`` 走引擎复跑验收；返回任务号，终态结果体里是
+    **通过验收后的源**，不改数据库。
+    """
+    from backend.jobs import regenerate_stage_job
+
+    if not isinstance(body.source, dict) or not body.source:
+        raise HTTPException(400, "缺少当前草稿源")
+    stage = str(body.stage or "").strip()
+    if stage not in regenerate_stage_job.STAGES:
+        raise HTTPException(400, "未知的段名：%s" % (stage or "（空）"))
+    if int(body.timeout or 0) <= 0:
+        raise HTTPException(400, "timeout 必须是正数")
+    try:
+        job_id = runner.submit("regenerate_stage", {
+            "source": body.source,
+            "stage": stage,
+            "debug_job_id": str(body.debug_job_id or ""),
+            "url": str(body.url or "").strip(),
+            "keyword": str(body.keyword or "").strip(),
+            "timeout": int(body.timeout or 120),
+            "replace_existing": bool(body.replace_existing),
+        }, lane="jvm", lane_kind="debug")
+    except runner.JvmLaneBusyError as exc:
+        raise HTTPException(409, str(exc))
+    return {"job_id": job_id, "kind": "regenerate_stage",
             "events": "/api/jobs/%s/stream" % job_id}

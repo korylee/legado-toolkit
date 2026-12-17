@@ -284,6 +284,10 @@ def build_agent_context(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
     """Build a bounded Agent context from an already normalized debug snapshot."""
     snapshot = snapshot if isinstance(snapshot, Mapping) else {}
     layer = str(snapshot.get("layer") or "").strip().upper()
+    if not layer:
+        page_layer_raw = snapshot.get("page_layer")
+        if isinstance(page_layer_raw, Mapping):
+            layer = str(page_layer_raw.get("layer") or "").strip().upper()
     if layer not in LAYERS:
         layer = ""
     target_raw = snapshot.get("target")
@@ -308,6 +312,11 @@ def build_agent_context(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
             step[key] = value
     if isinstance(step_raw.get("stale"), bool):
         step["stale"] = step_raw["stale"]
+    if isinstance(step_raw.get("stage_usable"), bool):
+        step["stage_usable"] = step_raw["stage_usable"]
+    stage_reason = _redact(step_raw.get("stage_reason"), key="stage_reason", limit=160)
+    if stage_reason:
+        step["stage_reason"] = stage_reason
     #: 页面事实只带**形状**：`page_id` 空着也是事实（引擎没为这一步记页面），
     #: URL 只带「有没有」——判「引擎有没有请求这一步」用不着那个地址本身
     if "page_id" in step_raw:
@@ -374,6 +383,14 @@ def build_agent_context(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
     #: 就不带这个键——把「没说」当成「没渲染」会让判据凭空多出一档（AGENTS #12）。
     page_rendered = page.get("rendered") if isinstance(page.get("rendered"), bool) else None
     render_reason = _redact(page.get("render_reason"), key="render_reason", limit=80)
+    #: 页面安静判据（未稳定 = 观测不完整）：只认显式真假，读不到就不带这个键。
+    render_settled = (page.get("render_settled")
+                      if isinstance(page.get("render_settled"), bool) else None)
+    settle_reason = _redact(page.get("settle_reason"), key="settle_reason", limit=40)
+    settle_idle_ms = page.get("settle_idle_ms")
+    if not (isinstance(settle_idle_ms, (int, float))
+            and not isinstance(settle_idle_ms, bool)):
+        settle_idle_ms = None
     #: 空层 + unsure = 拦截页/错误页（判据在 `core.page_layer.material_verdict`）。
     #: 只带「为什么不是站点本身」的原因，不带页面内容；读不到就不带这个键。
     page_unsure = _redact(page.get("unsure"), key="unsure", limit=120)
@@ -394,9 +411,9 @@ def build_agent_context(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
     signals = {key: bool(signals_raw[key])
                for key in ("login_wall", "llm_ready", "can_suggest")
                if key in signals_raw}
-    #: 「这一步的页面撞过本机的 WebView 能力边界吗」也是**事实**（谁给的：调用方按 URL 归因，
-    #: 见 `frontend/src/utils/webviewCapability.unsupportedForStep`）。它是白名单外的键，
-    #: 不在这里显式带出去就被丢掉——那会让判据永远收不到，界面上却「看着接好了」。
+    #: 「这一步的页面撞过本机的 WebView 能力边界吗」也是**事实**（谁给的：后端按
+    #: `backend/jobs/plan_facts` 从任务结果归因）。它是白名单外的键，不在这里显式带出去
+    #: 就被丢掉——那会让判据永远收不到，界面上却「看着接好了」。
     webview_unsupported = snapshot.get("webview_unsupported")
     context: dict[str, Any] = {
         "schema_version": 1,
@@ -422,8 +439,20 @@ def build_agent_context(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
         context["page_rendered"] = page_rendered
     if render_reason:
         context["render_reason"] = render_reason
+    if render_settled is not None:
+        context["render_settled"] = render_settled
+    if settle_reason:
+        context["settle_reason"] = settle_reason
+    if settle_idle_ms is not None:
+        context["settle_idle_ms"] = max(0, int(settle_idle_ms))
     if page_unsure:
         context["page_unsure"] = page_unsure
+    material_kind = _text(snapshot.get("material_kind"), 32)
+    if material_kind:
+        context["material_kind"] = material_kind
+    material_verdict = _text(snapshot.get("material_verdict"), 24)
+    if material_verdict:
+        context["material_verdict"] = material_verdict
     return context
 
 

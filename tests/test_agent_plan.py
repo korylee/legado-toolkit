@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import pathlib
 import re
 import unittest
@@ -161,7 +162,7 @@ class DecisionGapTests(unittest.TestCase):
         plan = plan_for(POCKET_COMIC)
         self.assertEqual(plan["gap"]["code"], "rule_missing")
         self.assertEqual([g["code"] for g in plan["deferred_gaps"]],
-                         ["no_wanted_nodes", "runtime_missing"])
+                         ["runtime_missing"])
         self.assertEqual(plan["fix"], {"kind": "edit_rule", "target": "rule"})
         self.assertIsNone(plan["probe"], "规则没写，跑调试也读不出东西")
         self.assertEqual(plan["ai"]["reason_code"], "rule_missing")
@@ -252,15 +253,70 @@ class DecisionGapTests(unittest.TestCase):
 
     def test_every_layer_gets_a_full_five_slot_plan(self):
         """L1–L4 都要能填满五格：**填不出格是缺陷**，不是可接受的空。"""
+        materials = {
+            "L1": ("static_html", "readable"),
+            "L2": ("static_html", "needs_render"),
+            "L3": ("static_html", "needs_render"),
+            "L4": ("static_html", "needs_render"),
+        }
         for layer in ("L1", "L2", "L3", "L4"):
             with self.subTest(layer=layer):
+                kind, verdict = materials[layer]
                 plan = plan_for(POCKET_COMIC, layer=layer,
                                 target={"step": "search", "want": "list"},
-                                page={"present": True, "has_wanted": True})
+                                page={"present": True, "has_wanted": True},
+                                material_kind=kind, material_verdict=verdict)
                 for key in ("gap", "deferred_gaps", "fix", "probe", "ai"):
                     self.assertIn(key, plan, "%s 缺格：%s" % (layer, key))
                 self.assertIsNotNone(plan["gap"], "%s 应当给得出缺口" % layer)
                 self.assertTrue(plan["ai"]["material_kind"], "%s 缺 AI 材料形状" % layer)
+
+    def test_unusable_segment_with_readable_material_regenerates_stage(self):
+        """材料可读但这一段没产出可用结果：条数缺失时不伪造 no_hit，动作是重新生成此段。"""
+        for count, code in ((0, "no_hit"), (2, "fail_content"),
+                            (None, "fail_content")):
+            with self.subTest(count=count):
+                step = {"verdict": "pass", "stage_usable": False,
+                        "stage_reason": "解析出的条目指向站点首页",
+                        "page_id": "p1", "url": "https://a.com/s"}
+                if count is not None:
+                    step["values_count"] = count
+                plan = plan_for({
+                    "layer": "L1",
+                    "target": {"step": "search", "want": "list", "rule_empty": False},
+                    "step": step,
+                    "page": {"present": True, "has_wanted": True},
+                    "material_kind": "static_html", "material_verdict": "readable",
+                    "channel": "jvm",
+                    "signals": {"can_suggest": True, "llm_ready": True},
+                })
+                self.assertEqual(plan["gap"]["code"], code)
+                self.assertEqual(plan["fix"], {"kind": "regenerate_stage"})
+
+    def test_unsettled_render_only_asks_to_wait_and_rerun(self):
+        """渲染未稳定 = 观测不完整：不许据此判无节点，也不许断言规则要重写。"""
+        plan = plan_for({
+            "layer": "L3",
+            "target": {"step": "content", "want": "media", "rule_empty": False},
+            "step": {"verdict": "fail", "values_count": 0, "stage_usable": False,
+                     "stage_reason": "取到 0 条", "page_id": "p1",
+                     "url": "https://a.com/c/1"},
+            "page": {"present": True, "has_wanted": False, "rendered": True,
+                     "render_settled": False, "settle_reason": "mutation",
+                     "settle_idle_ms": 120},
+            "material_kind": "rendered_dom", "material_verdict": "readable",
+            "channel": "jvm",
+            "signals": {"can_suggest": True, "llm_ready": True},
+            "capabilities": {"jvm_debug": True},
+        })
+        self.assertEqual(plan["gap"]["code"], "render_unsettled")
+        self.assertEqual(plan["fix"], {"kind": "rerun"})
+        self.assertFalse(plan["ai"]["eligible"])
+        self.assertEqual(plan["ai"]["reason_code"], "render_unsettled")
+        codes = [plan["gap"]["code"]] + [g["code"] for g in plan["deferred_gaps"]]
+        for forbidden in ("no_hit", "fail_content", "runtime_missing",
+                          "request_condition"):
+            self.assertNotIn(forbidden, codes)
 
 
 class AiMaterialTests(unittest.TestCase):
@@ -268,15 +324,32 @@ class AiMaterialTests(unittest.TestCase):
     def test_l1_static_page_is_a_qualified_material(self):
         plan = plan_for(POCKET_COMIC, layer="L1", target={"step": "search", "want": "list"},
                         page={"present": True, "has_wanted": True},
-                        step={"verdict": "unknown", "values_count": 0})
+                        step={"verdict": "unknown", "values_count": 0},
+                        material_kind="static_html", material_verdict="readable")
         self.assertTrue(plan["ai"]["eligible"])
-        self.assertEqual(plan["ai"]["material_kind"], "page_html")
+        self.assertEqual(plan["ai"]["material_kind"], "static_html")
 
-    def test_dynamic_layer_material_is_not_qualified(self):
-        plan = plan_for(POCKET_COMIC, layer="L3", target={"step": "content", "want": "media"})
+    def test_unrendered_material_is_not_qualified(self):
+        plan = plan_for(POCKET_COMIC, layer="L3", target={"step": "content", "want": "media"},
+                        material_kind="static_html", material_verdict="needs_render")
         self.assertFalse(plan["ai"]["eligible"])
         self.assertEqual(plan["ai"]["reason_code"], "material_mismatch")
-        self.assertEqual(plan["ai"]["material_kind"], "runtime_object")
+        self.assertEqual(plan["ai"]["material_kind"], "static_html")
+
+    def test_rendered_l2_l3_readable_dom_is_qualified(self):
+        """渲染后的 L2/L3 DOM 是可读材料：不按层码拒绝，也不再报运行时缺口。"""
+        for layer in ("L2", "L3"):
+            with self.subTest(layer=layer):
+                plan = plan_for(POCKET_COMIC, layer=layer,
+                                target={"step": "content", "want": "media",
+                                        "rule_empty": False},
+                                step={"verdict": "unknown", "values_count": 1,
+                                      "page_id": "p1", "url": "https://a.com/c/1"},
+                                page={"present": True, "has_wanted": True},
+                                material_kind="rendered_dom", material_verdict="readable")
+                self.assertTrue(plan["ai"]["eligible"])
+                self.assertEqual(plan["ai"]["material_kind"], "rendered_dom")
+                self.assertNotEqual(plan["gap"]["code"], "runtime_missing")
 
     def test_missing_model_is_a_setting_problem_not_a_material_one(self):
         plan = plan_for(POCKET_COMIC, layer="L1", target={"step": "search", "want": "list"},
@@ -292,22 +365,129 @@ class AiMaterialTests(unittest.TestCase):
         self.assertEqual(plan["ai"]["reason_code"], "login_wall")
 
 
+def _job_row(source, result):
+    return {"payload": json.dumps({"source": source}, ensure_ascii=False),
+            "result_json": json.dumps(result, ensure_ascii=False)}
+
+
+class _JobStore:
+    def __init__(self, job):
+        self.job = job
+
+    def get_job(self, _job_id):
+        return self.job
+
+
 class AgentPlanRouteTests(unittest.TestCase):
 
-    def test_endpoint_returns_the_same_plan_as_the_module(self):
-        """端点只转交事实：同一份输入，直调模块与调端点的结论必须一致。"""
-        body = AgentPlanRequest(**POCKET_COMIC)
-        out = asyncio.run(agent_plan(body))
-        self.assertEqual(out["gap"]["code"], "rule_missing")
-        self.assertEqual(out, plan_for(POCKET_COMIC))
-
-    def test_webview_fact_and_capabilities_survive_the_endpoint(self):
-        """`webview_unsupported` 与 `capabilities` 必须原样过来：漏了字段=静默丢事实。"""
-        body = AgentPlanRequest(**{**WEBVIEW_STEP, "webview_unsupported": True})
-        out = asyncio.run(agent_plan(body))
+    def test_endpoint_reads_job_facts_and_keeps_webview_capabilities(self):
+        """端点只收引用与草稿：材料、webview_unsupported 都从任务行归因。"""
+        source = {
+            "bookSourceUrl": "https://a.com", "bookSourceType": 2,
+            "ruleSearch": {"bookUrl": "class.a@href"},
+            "ruleBookInfo": {"tocUrl": ""},
+            "ruleToc": {"chapterList": "class.ch", "chapterName": "tag.a@text",
+                        "chapterUrl": "tag.a@href"},
+        }
+        result = {
+            "source": "jvm",
+            "steps": [{"name": "toc", "verdict": "fail", "detail": "",
+                       "page_id": "p1", "url": "https://a.com/toc",
+                       "structured": {}}],
+            "pages": [{"id": "p1", "url": "https://a.com/toc",
+                       "html": "<html>x</html>", "rendered": False,
+                       "page_layer": {"layer": "L2", "has_wanted": True, "evidence": [],
+                                      "login_marker": "",
+                                      "stats": {"links": 3, "images": 0,
+                                                "images_with_src": 0}}}],
+            "webview_unsupported": [{"phase": "debug", "url": "https://a.com/toc",
+                                     "code": "unsupported_is_rule"}],
+        }
+        body = AgentPlanRequest(
+            debug_job_id="j1", step="toc", source=source,
+            capabilities={"jvm_debug": True, "webview_runtime": True},
+            model_available=True)
+        out = asyncio.run(agent_plan(body, st=_JobStore(_job_row(source, result))))
         self.assertEqual(out["gap"]["code"], "webview_unsupported")
         self.assertEqual(out["probe"], {"kind": "jvm", "render": True})
 
+    def test_draft_rule_change_marks_the_job_stale(self):
+        job_source = {
+            "bookSourceUrl": "https://a.com", "bookSourceType": 0,
+            "ruleToc": {"chapterList": "class.old", "chapterName": "tag.a@text",
+                        "chapterUrl": "tag.a@href"},
+        }
+        draft = {**job_source,
+                 "ruleToc": {**job_source["ruleToc"], "chapterList": "class.new"}}
+        result = {
+            "source": "jvm",
+            "steps": [{"name": "toc", "verdict": "pass", "detail": "",
+                       "page_id": "p1", "url": "https://a.com/toc", "values": [],
+                       "structured": {
+                           "chapter_list": ["第1章", "第2章", "第3章"],
+                           "chapters": [{"chapter_name": "第1章",
+                                         "chapter_url": "https://a.com/1"}],
+                           "total": 3, "truncated": False}}],
+            "pages": [{"id": "p1", "url": "https://a.com/toc",
+                       "html": "<html>" + "<a href='/1'>1</a>" * 3 + "</html>",
+                       "rendered": False,
+                       "page_layer": {"layer": "L1", "has_wanted": True, "evidence": [],
+                                      "login_marker": "",
+                                      "stats": {"links": 3, "images": 0,
+                                                "images_with_src": 0, "text_len": 300}}}],
+        }
+        body = AgentPlanRequest(debug_job_id="j1", step="toc", source=draft,
+                                model_available=True)
+        out = asyncio.run(agent_plan(body, st=_JobStore(_job_row(job_source, result))))
+        self.assertEqual(out["gap"]["code"], "stale")
+        self.assertEqual(out["fix"], {"kind": "rerun"})
+
+    def test_without_job_reference_the_answer_is_no_engine(self):
+        body = AgentPlanRequest(
+            step="content", source={"ruleContent": {"content": "tag.p@text"}},
+            model_available=True)
+        out = asyncio.run(agent_plan(body, st=_JobStore(None)))
+        self.assertEqual(out["gap"]["code"], "no_engine")
+        self.assertEqual(out["fix"], {"kind": "run_debug"})
+
+    def test_swept_or_step_missing_job_is_no_engine_not_404(self):
+        """任务行已清理 / 结果里没有该步：都按「没有引擎事实」处理，不抛 404。"""
+        source = {"ruleContent": {"content": "tag.p@text"}}
+        for job in (None, {"payload": "{}", "result_json": json.dumps(
+                {"steps": [{"name": "search", "verdict": "pass"}], "pages": []})}):
+            with self.subTest(job=bool(job)):
+                body = AgentPlanRequest(debug_job_id="gone", step="content",
+                                        source=source, model_available=True)
+                out = asyncio.run(agent_plan(body, st=_JobStore(job)))
+                self.assertEqual(out["gap"]["code"], "no_engine")
+
+    def test_endpoint_carries_unsettled_render_fact_to_plan(self):
+        source = {
+            "bookSourceUrl": "https://a.com", "bookSourceType": 0,
+            "ruleToc": {"chapterList": "class.ch", "chapterName": "tag.a@text",
+                        "chapterUrl": "tag.a@href"},
+        }
+        result = {
+            "source": "jvm",
+            "steps": [{"name": "toc", "verdict": "fail", "detail": "",
+                       "page_id": "p1", "url": "https://a.com/toc",
+                       "structured": {}}],
+            "pages": [{"id": "p1", "url": "https://a.com/toc",
+                       "html": "<html>x</html>", "rendered": True,
+                       "render_js": False, "render_settled": False,
+                       "settle_reason": "mutation", "settle_idle_ms": 120,
+                       "page_layer": {"layer": "L2", "has_wanted": True,
+                                      "evidence": [], "login_marker": "",
+                                      "stats": {"links": 3, "images": 0,
+                                                "images_with_src": 0}}}],
+        }
+        body = AgentPlanRequest(
+            debug_job_id="j1", step="toc", source=source,
+            capabilities={"jvm_debug": True}, model_available=True)
+        out = asyncio.run(agent_plan(body, st=_JobStore(_job_row(source, result))))
+        self.assertEqual(out["gap"]["code"], "render_unsettled")
+        self.assertEqual(out["fix"], {"kind": "rerun"})
+        self.assertEqual(out["ai"]["reason_code"], "render_unsettled")
 
 
 class FrontendWordTableParityTests(unittest.TestCase):
@@ -329,6 +509,15 @@ class FrontendWordTableParityTests(unittest.TestCase):
         keys = set(re.findall(r"^\s*([a-z_]+):", body, re.M))
         self.assertEqual(keys, set(GAP_CODES),
                          "缺口码表两侧漂了：改一边就得改另一边（权威在 core/agent_plan.py）")
+
+    def test_every_fix_kind_has_an_action_on_the_consumer_side(self):
+        text = FRONTEND_PLAN.read_text(encoding="utf-8")
+        block = text.split("export const FIX_ACTIONS = {", 1)
+        self.assertEqual(len(block), 2, "前端 fix 动作表不见了：按钮没人驱动")
+        body = block[1].split("\n};", 1)[0]
+        keys = set(re.findall(r"^\s*([a-z_]+):", body, re.M))
+        self.assertEqual(keys, set(FIX_KINDS),
+                         "fix 动作种类表两侧漂了：改一边就得改另一边（权威在 core/agent_actions.py）")
 
     def test_gap_codes_and_action_kinds_stay_self_consistent(self):
         self.assertTrue(GAP_CODES, "缺口码表不应为空")

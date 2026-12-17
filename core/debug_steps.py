@@ -1022,7 +1022,7 @@ def fetch_debug_pages(
     的 notes 里说明，不能让整次调试的结果崩掉（用户要看的判定仍然是有效的）。
     """
     src = source or {}
-    headers, header_why = parse_source_header(str(src.get("header", "") or ""))
+    headers, header_why = parse_source_header(src.get("header"))
     charset = str(src.get("charset", "") or "").strip()
     pages: Dict[str, Dict[str, Any]] = {}
 

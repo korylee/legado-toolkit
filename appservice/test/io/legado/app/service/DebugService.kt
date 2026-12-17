@@ -549,6 +549,8 @@ object DebugService {
             // 那边只能看到「材料」，看不出它是半成品。
             "shadow_last_settled" to ShadowBackstageWebView.lastSettled.get(),
             "shadow_settle_samples" to ShadowBackstageWebView.lastSettleSamples.get(),
+            "shadow_last_settle_reason" to ShadowBackstageWebView.lastSettleReason.get(),
+            "shadow_settle_idle_ms" to ShadowBackstageWebView.lastSettleIdleMs.get(),
             // 人机校验那一路（`java.startBrowserAwait` → ShadowSourceVerification）走了哪一档。
             // 不写出来的话，只看见 `shadow_rendered=0` 根本分不清是「浏览器不可用」「渲染失败」
             // 还是「渲染完仍是挑战页」——那三档的下一步动作完全不同（同 AGENTS #4：原因要走到眼前）。

@@ -28,7 +28,7 @@
 依赖：无
 优先级：P2
 背景：落 `webView` 的六条落点里，`ruleContent.nextContentUrl` 是唯一**故意没启用**的：
-  落点表已有它（`core.autofill.STEP_URL_RULE`），但复核要「跑**产出那个地址**的那一步、
+  落点表已有它（`core.url_rules.URL_RULES` 的 `nextContent` 条目），但复核要「跑**产出那个地址**的那一步、
   解析产出里有 webView」，而引擎现在**不产出下一页地址**——`StructuredResult` 的正文段
   只有 `content` 这一项，分页地址没有观察位。没闸的改动不进源，所以先不落并如实说
   （`verify_webview` 会报「引擎现在不产出这一步的地址」）。
@@ -36,7 +36,7 @@
   的结果），再用一个**分页正文且要渲染**的活源验一遍。别在没有观察位的情况下先落——
   那正是「复核空转」那一类错。
 验收：分页 JS 源上，正文段落点复核通过（产出的下一页地址里解析出 webView）。
-指针：core/autofill.py `STEP_URL_RULE`；backend/jobs/engine_verify.py `_VERIFY_TARGET`；appservice/test/io/legado/app/service/StructuredResult.kt
+指针：core/url_rules.py `URL_RULES`；backend/jobs/engine_verify.py `webview_verify_key`；appservice/test/io/legado/app/service/StructuredResult.kt
 
 
 ### 条目：jvm-range-disabled-source · 校验时把「已停用」与「不存在」分开说

@@ -33,9 +33,10 @@ SOURCE = {
 async def _fill_stage(source, url, stage, timeout, job_id, run_dir,
                       rejected=None, *, guard_html=""):
     """用例侧入口：生成链已没有这层包装，改成「取材料 → 判一段」两步。"""
-    st = await gen.read_material(source, url, stage, timeout, job_id, run_dir, rejected,
-                                 guard_html=guard_html)
-    return await gen.plan_stage(st)
+    st = await stage_pipeline.read_material(
+        source, url, stage, timeout, job_id, run_dir, rejected,
+        guard_html=guard_html)
+    return await stage_pipeline.plan_stage(st)
 
 def _material(**over):
     """`read_material` 的替身：只喂 `plan_stage` 需要的形状，不碰引擎。"""
@@ -51,7 +52,7 @@ def _no_stages():
 
     对「预热失败」那个用例它同时是判据本身——准备失败还往下跑，就会撞上这个断言。
     """
-    return mock.patch.object(gen, "read_material",
+    return mock.patch.object(stage_pipeline, "read_material",
                              side_effect=AssertionError("预热失败不该跑四段"))
 
 
@@ -108,9 +109,9 @@ class GenerateFailureTests(unittest.TestCase):
              mock.patch.object(gen.runner, "update_phase"), \
              mock.patch.object(gen.runner, "update_stage"), \
              mock.patch.object(gen, "_prepare_engine", new=mock.AsyncMock(return_value={"outcome": "ready"})), \
-             mock.patch.object(gen, "read_material",
-                               new=mock.AsyncMock(return_value=_material())), \
-             mock.patch.object(gen, "plan_stage", new=mock.AsyncMock(
+             mock.patch.object(stage_pipeline, "read_material",
+                               new=mock.AsyncMock(return_value=_material(run_dir=pathlib.Path(tmp)))), \
+             mock.patch.object(stage_pipeline, "plan_stage", new=mock.AsyncMock(
                  return_value=stage_pipeline.StageFill({}, [], "缺少目标材料"))):
             out = asyncio.run(gen.run_generate_job("reason", _Store(), {
                 "url": "https://example.com/s?q=x", "keyword": "x", "source": dict(SOURCE)}))
@@ -197,7 +198,7 @@ class ProxyRetryTests(unittest.IsolatedAsyncioTestCase):
     async def test_step_level_transport_failure_retries_with_proxy(self):
         calls = []
 
-        def fake_debug(source, key, timeout=None, keep_run_dir=False, job_id="", proxy=""):
+        def fake_debug(source, key, timeout=None, keep_run_dir=False, job_id="", proxy="", cookie=""):
             calls.append(proxy)
             if len(calls) == 1:
                 return {"steps": [{"name": "bookUrl", "verdict": "fail",
@@ -214,7 +215,7 @@ class ProxyRetryTests(unittest.IsolatedAsyncioTestCase):
                     mock.patch("core.settings_store.resolve_proxy",
                                lambda: "http://127.0.0.1:7890"), \
                     mock.patch("core.proxy_policy.proxy_reachable", lambda p: True):
-                out = await gen._debug_once(SOURCE, "https://example.com", "bookUrl",
+                out = await stage_pipeline._debug_once(SOURCE, "https://example.com", "bookUrl",
                                             5, "t", run_dir)
             events = [json.loads(line) for line in
                       (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
@@ -229,7 +230,7 @@ class ProxyRetryTests(unittest.IsolatedAsyncioTestCase):
     async def test_proxy_mode_off_skips_the_retry(self):
         calls = []
 
-        def fake_debug(source, key, timeout=None, keep_run_dir=False, job_id="", proxy=""):
+        def fake_debug(source, key, timeout=None, keep_run_dir=False, job_id="", proxy="", cookie=""):
             calls.append(proxy)
             return {"steps": [{"name": "bookUrl", "verdict": "fail",
                                "detail": "java.net.SocketTimeoutException: Connect timed out"}],
@@ -242,7 +243,7 @@ class ProxyRetryTests(unittest.IsolatedAsyncioTestCase):
                                lambda: "http://127.0.0.1:7890"), \
                     mock.patch("core.proxy_policy.proxy_mode", return_value="off"), \
                     mock.patch("core.proxy_policy.proxy_reachable", lambda p: True):
-                await gen._debug_once(SOURCE, "https://example.com", "bookUrl",
+                await stage_pipeline._debug_once(SOURCE, "https://example.com", "bookUrl",
                                       5, "t", run_dir)
             events = [json.loads(line) for line in
                       (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
@@ -321,14 +322,14 @@ class StageFailureTests(unittest.TestCase):
     def test_pending_rows_are_unverified(self):
         rows = [{"field": "book_list", "rule": ".list", "pending_engine": True,
                  "fail_code": "rule_try_budget"}]
-        reason, unverified, codes = gen._stage_failure(rows, "预算用尽")
+        reason, unverified, codes = stage_pipeline._stage_failure(rows, "预算用尽")
         self.assertTrue(unverified)
         self.assertIn("未验证", reason)
         self.assertEqual(codes, ["rule_try_budget"])
 
     def test_engine_failed_rows_are_not_unverified(self):
         rows = [{"field": "book_list", "rule": ".list"}]
-        reason, unverified, _codes = gen._stage_failure(rows, "取到 0 条")
+        reason, unverified, _codes = stage_pipeline._stage_failure(rows, "取到 0 条")
         self.assertFalse(unverified)
         self.assertIn("验不过", reason)
 
@@ -342,30 +343,34 @@ class TocProvisionalFlowTests(unittest.TestCase):
 
     def _run(self, fills, debug_result, content_results, expect):
         """目录段落规则后必重验一次；守卫样本不测（选书另有单测）。"""
-        queue = list(content_results)
+        content_queue = list(content_results)
+        stage_results = {}
+        for fill in fills:
+            for step in (fill.result or {}).get("steps") or []:
+                stage_results.setdefault(str(step.get("name") or ""), fill.result)
+        toc_calls = {"n": 0}
+        debug_step = str(((debug_result or {}).get("steps") or [{}])[0].get("name") or "")
+
+        async def _debug(_source, _url, stage, *_args, **_kwargs):
+            if stage == "toc":
+                toc_calls["n"] += 1
+                if toc_calls["n"] >= 2 and debug_step == "toc":
+                    return debug_result
+            return stage_results.get(stage, debug_result)
 
         def _usable(*args, **kwargs):
             stage = str(args[0]) if args else str(kwargs.get("stage") or "")
-            if stage == "toc":
-                return (True, "")
-            return queue.pop(0) if queue else (True, "")
+            if stage == "content":
+                return content_queue.pop(0) if content_queue else (True, "")
+            return (True, "")
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = pathlib.Path(tmp) / "run"
             run_dir.mkdir(parents=True, exist_ok=True)
-            with mock.patch.object(gen, "run_dir_of", return_value=run_dir), \
-                 mock.patch.object(gen.runner, "update_phase"), \
-                 mock.patch.object(gen.runner, "update_stage"), \
-                 mock.patch.object(gen, "_prepare_engine", new=mock.AsyncMock(return_value={"outcome": "ready"})), \
-                 mock.patch.object(gen, "read_material",
-                                   new=mock.AsyncMock(return_value=_material())), \
-                 mock.patch.object(gen, "plan_stage", new=mock.AsyncMock(side_effect=fills)), \
-                 mock.patch.object(gen, "_debug_once", new=mock.AsyncMock(return_value=debug_result)), \
-                 mock.patch.object(gen, "_pick_books_for_toc",
+            with mock.patch.object(gen, "run_dir_of", return_value=run_dir),                  mock.patch.object(gen.runner, "update_phase"),                  mock.patch.object(gen.runner, "update_stage"),                  mock.patch.object(gen, "_prepare_engine", new=mock.AsyncMock(return_value={"outcome": "ready"})),                  mock.patch.object(stage_pipeline, "read_material",
+                                   new=mock.AsyncMock(return_value=_material(run_dir=run_dir))),                  mock.patch.object(stage_pipeline, "plan_stage", new=mock.AsyncMock(side_effect=fills)),                  mock.patch.object(stage_pipeline, "_debug_once", side_effect=_debug),                  mock.patch.object(gen, "_pick_books_for_toc",
                                    new=mock.AsyncMock(return_value={"primary": "",
                                                                     "guard": "",
-                                                                    "scores": {}})), \
-                 mock.patch.object(gen, "segment_usable", side_effect=_usable), \
-                 mock.patch.object(stage_pipeline, "content_outcome_for", return_value={"status": "usable"}):
+                                                                    "scores": {}})),                  mock.patch.object(stage_pipeline, "segment_usable", side_effect=_usable),                  mock.patch.object(stage_pipeline, "content_outcome_for", return_value={"status": "usable"}):
                 out = asyncio.run(gen.run_generate_job("toc-flow", _Store(), {
                     "url": "https://example.com/search?q=x", "keyword": "x",
                     "source": dict(SOURCE), "timeout": 5,

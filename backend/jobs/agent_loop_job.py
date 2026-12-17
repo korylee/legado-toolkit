@@ -83,7 +83,7 @@ async def _verify_and_land_webview(
 
 async def _try_fixable_source(
         debug_job: Any, step: str, debug_job_payload: Dict[str, Any],
-        *, fallback_keyword: str,
+        *, source: Dict[str, Any], fallback_keyword: str,
         run_dir: pathlib.Path) -> Optional[Dict[str, Any]]:
     """没有页面材料、但这一步标了 `fixable`：给产出这页地址的 URL 规则加渲染声明并复核。
 
@@ -91,8 +91,6 @@ async def _try_fixable_source(
     复核通过返回可直接当任务结果的那份 dict（前端整份回填）；否则 ``None``，
     让主函数照旧落到「这一步没有页面材料」——界面看到缺材料 + 被拒事件，不是假成功。
     """
-    from backend.jobs.debug_materials import job_source
-
     probe: Dict[str, Any] = {}
     if isinstance(debug_job, dict):
         try:
@@ -106,7 +104,7 @@ async def _try_fixable_source(
     if probe_row.get("fixable") is not True:
         return None
     fixed = await _verify_and_land_webview(
-        job_source(debug_job), step, probe, debug_job_payload,
+        source, step, probe, debug_job_payload,
         fallback_keyword=fallback_keyword, run_dir=run_dir)
     if fixed.status != "applied":
         return None
@@ -243,7 +241,7 @@ def _finalize_attempts(attempts: Dict[str, Dict[str, Any]], wants: Any,
 async def run_agent_loop_job(job_id: str, st: Any, payload: Dict[str, Any],
                              ) -> Dict[str, Any]:
     """跑一轮 AI 补全：材料从 debug 任务行取，逐字段写事件，调用原文写账本。"""
-    from backend.jobs.debug_materials import debug_step_material, job_source
+    from backend.jobs.debug_materials import debug_step_material
 
     run_dir = run_dir_of(job_id)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -251,6 +249,10 @@ async def run_agent_loop_job(job_id: str, st: Any, payload: Dict[str, Any],
     step = str(payload.get("step") or "bookUrl")
     wants: Optional[List[str]] = list(payload.get("fields") or []) or None
     fallback_keyword = str(payload.get("keyword") or "")
+    draft_source = payload.get("source")
+    if not isinstance(draft_source, dict) or not draft_source:
+        raise ValueError("缺少当前草稿源")
+    source = draft_source
 
     debug_job = st.get_job(debug_job_id)
     # 调试任务自己的 payload（cookie / proxy / key）：复核要按**同一次的条件**跑，
@@ -267,6 +269,7 @@ async def run_agent_loop_job(job_id: str, st: Any, payload: Dict[str, Any],
     # 共用件的 404/400 之后就永远到不了（实测 2026-10-30 发发漫画：搜索段死于 TLS
     # 握手，点「AI 补全」只得到一句「这一步没有页面材料」）。
     fixed = await _try_fixable_source(debug_job, step, debug_job_payload,
+                                      source=source,
                                       fallback_keyword=fallback_keyword,
                                       run_dir=run_dir)
     if fixed is not None:
@@ -274,7 +277,6 @@ async def run_agent_loop_job(job_id: str, st: Any, payload: Dict[str, Any],
     # 材料取法与自报原因都在共用件里（没有任务 / 没有这一步 / 没有页面各说各的）
     _, base_url, result, *_ = debug_step_material(debug_job, debug_job_id, step)
     debug_result = result                 # 复核入参永远是**升级前**的原始结果
-    source = job_source(debug_job)
     repaired_source: Optional[Dict[str, Any]] = None
     if step == "search":
         from backend.jobs.engine_verify import repair_search_encoding, verify_inputs
@@ -295,15 +297,15 @@ async def run_agent_loop_job(job_id: str, st: Any, payload: Dict[str, Any],
             elif repaired.status in ("rejected", "unverified"):
                 raise ValueError("搜索页是编码跳转壳，但 charset 落源未通过：%s"
                                  % repaired.reason)
-    # 材料层共用：与生成链同一套「拦截 → 渲染升级 → 事实」判据（不重跑调试结果）
+    # 材料层共用：与生成链同一套「拦截 → 材料事实」判据（不重跑调试结果；渲染升级
+    # 由下面的失败驱动探测触发）
+    from backend.jobs import stage_pipeline as _pipeline
     from backend.jobs.stage_pipeline import read_material as _read_material
 
     mat = await _read_material(
         source, str(payload.get("key") or base_url), step,
         int(payload.get("timeout") or 120), job_id, run_dir,
-        result=result, cookie=str(payload.get("cookie") or ""),
-        proxy=str(payload.get("proxy") or ""))
-    html, base_url, result = mat.html, mat.base_url, mat.result
+        result=result)
     # 上游产物不成立就不喂模型：复用 quality 的阶段判据（唯一判定源）。
     from core.quality import segment_usable
 
@@ -312,26 +314,43 @@ async def run_agent_loop_job(job_id: str, st: Any, payload: Dict[str, Any],
     content_rule = str((source.get("ruleContent") or {}).get("content") or "")
     from core.debug_result import step_of
 
-    if step != "search" and str(step_of(result, step, {}).get("verdict") or ""):
+    if mat.blocked:
+        from core.quality import blocked_material_reason
+
+        reason = blocked_material_reason(mat.html) or "拦截页"
+        raise ValueError("材料是拦截页（%s）——先过验证再补全" % reason)
+    if step != "search" and str(step_of(mat.result, step, {}).get("verdict") or ""):
         step_ok, step_why = segment_usable(
-            step, result, site_url, source_type=site_type, rule=content_rule)
+            step, mat.result, site_url, source_type=site_type, rule=content_rule)
         if not step_ok:
-            raise ValueError("这一步的材料不可用：%s" % step_why)
-    if step == "content" and str(step_of(result, "toc", {}).get("verdict") or ""):
+            # 静态材料没产出可用结果：允许一次渲染探测，换材料后再判（不外溢重试）。
+            rendered_mat = await _pipeline.probe_render(
+                mat, result=mat.result, source=source,
+                cookie=str(payload.get("cookie") or ""),
+                proxy=str(payload.get("proxy") or ""))
+            if rendered_mat is not None:
+                mat = rendered_mat._replace(source=source)
+                step_ok, step_why = segment_usable(
+                    step, mat.result, site_url, source_type=site_type, rule=content_rule)
+        if not step_ok:
+            why = "这一步的材料不可用：%s" % step_why
+            if mat.render_unsettled:
+                from backend.jobs.debug_materials import unsettled_note
+
+                why += "；%s" % unsettled_note(
+                    mat.render_settle_reason, mat.render_settle_idle_ms)
+            raise ValueError(why)
+    if step == "content" and str(step_of(mat.result, "toc", {}).get("verdict") or ""):
         toc_ok, toc_why = segment_usable(
-            "toc", result, site_url, source_type=site_type, rule=content_rule)
+            "toc", mat.result, site_url, source_type=site_type, rule=content_rule)
         if not toc_ok:
             raise ValueError("目录产物不可用：%s" % toc_why)
+    html, base_url, result = mat.html, mat.base_url, mat.result
     material_kind, structured, runtime = mat.kind, mat.structured, mat.runtime
     facts = mat.facts
     page_stats = mat.page_stats if isinstance(mat.page_stats, dict) else None
     rendered, render_unsettled = mat.rendered, mat.render_unsettled
     webview_source: Optional[Dict[str, Any]] = None
-    if mat.blocked:
-        from core.quality import blocked_material_reason
-
-        reason = blocked_material_reason(html) or "拦截页"
-        raise ValueError("材料是拦截页（%s）——先过验证再补全" % reason)
     if rendered:
         wants = None                  # 材料换了：字段该按**新**材料重新裁一次
         if not render_unsettled:
@@ -391,6 +410,9 @@ async def run_agent_loop_job(job_id: str, st: Any, payload: Dict[str, Any],
             html=html, base_url=base_url, kind=material_kind,
             structured=structured, runtime=runtime, facts=facts,
             page_stats=page_stats, blocked="", rendered=rendered,
+            render_unsettled=render_unsettled,
+            render_settle_reason=mat.render_settle_reason,
+            render_settle_idle_ms=mat.render_settle_idle_ms,
         )
         fill = await plan_stage(stg, on_event=on_event, on_llm=on_llm, wants=wants)
         if step == "content":

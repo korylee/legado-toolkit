@@ -198,6 +198,9 @@ def _run_dir_of(row: Dict[str, Any]) -> pathlib.Path:
         # 不登记的话它的观测流永远是空的，界面上只看得到 phase 在变、看不到跑到哪一步。
         from backend.jobs.generate_source_job import run_dir_of
         return run_dir_of(job_id)
+    if job_id and kind == "regenerate_stage":
+        from backend.jobs.regenerate_stage_job import run_dir_of
+        return run_dir_of(job_id)
     return pathlib.Path("<none>")
 
 

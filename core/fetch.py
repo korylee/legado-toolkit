@@ -73,12 +73,15 @@ def header_is_script(raw: Any) -> bool:
     return "<js" in text or "@js:" in text
 
 
-def parse_source_header(raw: str) -> tuple:
+def parse_source_header(raw: Any) -> tuple:
     """解析 Legado 书源的 ``header`` 字段，返回 ``(请求头, 不可用原因)``。
 
     Legado 支持两种写法：
       - JSON：``{"User-Agent":"...","Referer":"..."}``
       - 换行分隔：``User-Agent: xxx\\nReferer: yyy``
+
+    已解析好的 dict（草稿对象里直接存了对象）按同一份请求头表读取：解析只有这一处，
+    `request_context.header_map` 与 `merge_header_text` 都走它。
 
     含 JS（``<js`` / ``@js:``）时返回空头 + 原因。Legado 在 App 里有 Rhino 引擎
     可以执行（BaseSource.kt:102-124），我们离线做不到，所以只能标注为附注，
@@ -92,6 +95,8 @@ def parse_source_header(raw: str) -> tuple:
     # （该字段被整批书源共用，抛异常会中断整批任务）。
     if raw is None:
         return {}, ""
+    if isinstance(raw, dict):
+        return {str(k): str(v) for k, v in raw.items() if v is not None}, ""
     if not isinstance(raw, str):
         return {}, "header 不是字符串，已忽略"
 
@@ -142,12 +147,9 @@ def merge_header_text(raw: Any, extra: Dict[str, str]) -> Tuple[str, str]:
     **解析只有这一份**（本模块 parse_source_header）：JSON/换行/BOM/JS 的边界都在这。
     源 header 是 @js:/<js> 或解析失败时返回原因，调用方不得覆盖脚本。
     """
-    if isinstance(raw, dict):
-        base = {str(k): str(v) for k, v in raw.items() if v is not None}
-    else:
-        base, why = parse_source_header(raw if isinstance(raw, str) else str(raw or ""))
-        if why:
-            return "", why
+    base, why = parse_source_header(raw)
+    if why:
+        return "", why
     merged = {**base, **{str(k): str(v) for k, v in (extra or {}).items()}}
     return json.dumps(merged, ensure_ascii=False), ""
 

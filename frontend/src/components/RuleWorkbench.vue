@@ -10,7 +10,7 @@ import { ElMessage } from "element-plus";
 import { QuestionFilled } from "@element-plus/icons-vue";
 
 import { getJobDetail } from "../api/jobs";
-import { agentPlan, applyHeader, imageProbe, repair } from "../api/rules";
+import { agentPlan, applyHeader, imageProbe, regenerateStage, repair } from "../api/rules";
 import { useMobile } from "../composables/useMobile";
 import { useJobs } from "../composables/useJobs";
 import RuleField from "./RuleField.vue";
@@ -43,10 +43,8 @@ import { compareRuns } from "../utils/debugCompare";
 // 一轮 AI 补全的观测与收尾（**唯一一份**）：提交、逐字段事件、结果体、重挂
 import { useAgentRun } from "../composables/useAgentRun";
 // 「下一步做什么」的取词与事实组装（判据在后端 core/agent_plan，前端只送事实）
-import { gapLine, planSnapshot } from "../utils/agentPlan";
+import { fixView, gapLine } from "../utils/agentPlan";
 // 页面层与 WebView 能力边界：都是**运行级事实**，判据在后端 / 共享件
-import { layerRow } from "../utils/debugMaterial";
-import { unsupportedForStep } from "../utils/webviewCapability";
 // 完整结果体（按任务号懒取）：last-debug 只回元数据，看证据要用任务行里的那份
 import { debugResult } from "../utils/debugResultCache";
 import { SOURCE_WORKSPACE_KEY } from "../composables/useSourceWorkspace";
@@ -58,6 +56,8 @@ const props = defineProps({
   activeRuleTab: { type: String, default: "search" },
   //: 写入口（父件的 setPath：整对象替换，保证 watch(form) 认得出改动）
   updateField: { type: Function, required: true },
+  //: 整源回填入口（AI 补全整段模式通过后才调用；只回填草稿，不保存）
+  replaceSource: { type: Function, required: true },
 });
 const emit = defineEmits(["update:activeRuleTab", "ran"]);
 
@@ -160,11 +160,10 @@ const imageStyleHint = "正文图片怎么显示：留空 = 居中，FULL = 最�
 const agent = useAgentRun();
 const agentDialog = ref(null);
 const aiRunning = computed(() => agent.running.value);
-//: AI 补全停下来的原因：就地灰字提示，不再用 toast 弹一段（人机感/重复的投诉）
-const aiHint = ref("");
+//: 下一步动作的运行/结果提示（AI 补全、自动修复、整段模式共用一条）
+const actionHint = ref("");
 //: 自动修复：提交修复任务（kind="repair"），候选逐个过引擎复核；终态按补丁落草稿，不保存
 const autofixLoading = ref(false);
-const autofixHint = ref("");
 const detailDialog = ref(null);
 
 /** 字段路径（`ruleBookInfo.name` / 顶层 `header`）读写：AI 落框与「用户填过的不覆盖」都要它 */
@@ -273,18 +272,23 @@ const canAiFill = computed(() => !!evidenceJobId.value
   && String((evidence.value || {}).source || "") === "jvm");
 
 async function aiFillStep() {
-  if (aiRunning.value || !canAiFill.value) return;
+  if (aiRunning.value || !canAiFill.value) {
+    if (!canAiFill.value) actionHint.value = "这一步还没有本机引擎调试材料：先调试这一步";
+    return;
+  }
+  actionHint.value = "";
   const { done } = await agent.submit({
     debugJobId: evidenceJobId.value,
     step: evidenceStepName.value,
     // 落 webView 改动的整链复核要从搜索起跑；单步调试的任务行没有关键词，
     // 这里把「调试选项」里此刻的关键词带上（用户刚用过的真事实）
     keyword: debugQuery.value,
+    source: props.form,
   });
-  aiHint.value = "";
+  actionHint.value = "";
   const result = await done;
   if (result) applyAiResult(result);
-  else aiHint.value = (agent.error && agent.error.value) || "AI 补全没有结果";
+  else actionHint.value = (agent.error && agent.error.value) || "AI 补全没有结果";
 }
 
 // —— 字段结论：**宿主算好给字段**（字段自己不再存事实，免得两个事实源）
@@ -402,47 +406,70 @@ provide("ruleFacts", {
 onUnmounted(() => {
   for (const timer of verifyTimers.values()) clearTimeout(timer);
   verifyTimers.clear();
+  if (planTimer) { clearTimeout(planTimer); planTimer = null; }
   if (stopAutofixWatch) { stopAutofixWatch(); stopAutofixWatch = null; }
+  if (stopRegenerateWatch) { stopRegenerateWatch(); stopRegenerateWatch = null; }
 });
 
 //: 「下一步做什么」只由后端判（`core/agent_plan`）。**判据每步都问**：按钮出不出看
-//: `plan.fix.kind`；那句话只在正文步摊开——其余段的缺口码还没补齐，摆出来只会说不到点上。
+//: 「下一步做什么」只由后端判（`core/agent_plan`）：**四步都问、都显示**；
+//: 按钮出不出、叫什么由消费侧 `fixView(plan.fix)` 决定（界面不自判）。
 const plan = ref(null);
 const planLine = ref(null);
 const planError = ref("");
 let planSeq = 0;                     // 换步/换材料后迟到的旧应答不得覆盖
-async function loadPlan() {
+let planTimer = null;
+async function loadPlan({ clear = false } = {}) {
   const seq = ++planSeq;
-  plan.value = null;
-  planLine.value = null;
-  planError.value = "";
-  if (!evidenceStep.value) return;
-  const body = planSnapshot({
-    source: props.form,
-    step: evidenceStep.value,
-    page: evidencePage.value,
-    layer: (layerRow(evidencePage.value) || {}).code || "",
-    channel: String((evidence.value || {}).source || ""),
-    webviewUnsupported: unsupportedForStep(
-      evidence.value, String(evidenceStep.value.url || "")),
-  });
-  if (!body) return;
+  if (clear) {
+    plan.value = null;
+    planLine.value = null;
+    planError.value = "";
+  }
+  const step = String(
+    (evidenceStep.value && evidenceStep.value.name) || evidenceStepName.value || "");
+  if (!step) {
+    plan.value = null;
+    planLine.value = null;
+    return;
+  }
   try {
-    const got = await agentPlan(body);
+    const got = await agentPlan({
+      debug_job_id: evidenceJobId.value,
+      step,
+      source: props.form,
+    });
     if (seq !== planSeq) return;
     plan.value = got;
-    if (props.activeRuleTab === "content") {
-      planLine.value = gapLine(got, { stepLabel: stepLabel.value });
-    }
+    planLine.value = gapLine(got, { stepLabel: STEP_LABELS[step] || stepLabel.value });
+    planError.value = "";
   } catch (e) {
     // 取不到也要说：静默消失会让界面看着一切正常（AGENTS #4）
-    if (seq === planSeq) planError.value = "判据没取到：" + String((e && e.message) || e);
+    if (seq === planSeq) {
+      plan.value = null;
+      planLine.value = null;
+      planError.value = "判据没取到：" + String((e && e.message) || e);
+    }
   }
 }
-//: 自动修复按钮只在判据说「下一步就是换请求条件」时出现（AGENTS #24：界面不自判）
-const canAutofix = computed(
-  () => String(((plan.value || {}).fix || {}).kind || "") === "autofix",
-);
+function schedulePlan(delay = 300) {
+  if (planTimer) clearTimeout(planTimer);
+  planTimer = setTimeout(() => {
+    planTimer = null;
+    void loadPlan();
+  }, delay);
+}
+//: 当前步骤的主动作：完全由 `plan.fix.kind` 决定（文案/动作都在 utils/agentPlan）。
+//: 两个 AI 模式共用「AI 补全」这一个业务入口；其余动作（调试/重跑/自动修复）才出独立按钮。
+const planAction = computed(() => fixView(plan.value, { stepLabel: stepLabel.value }));
+const aiPlanAction = computed(() => {
+  const v = planAction.value;
+  return v && ["ai_fill", "regenerate_stage"].includes(v.action) ? v : null;
+});
+const sidePlanAction = computed(() => {
+  const v = planAction.value;
+  return v && !["ai_fill", "regenerate_stage"].includes(v.action) ? v : null;
+});
 
 const evidence = ref(null);          // 这次调试的完整结果体（按任务号懒取）
 const evidenceLoading = ref(false);
@@ -492,10 +519,13 @@ async function loadEvidence() {
 
 //: 换任务才重取：结果体按任务号取
 watch(evidenceJobId, loadEvidence, { immediate: true });
-//: 「下一步做什么」跟着这一步、这份材料变（判据每步都问，按钮看 fix.kind）
+//: 「下一步做什么」跟着这一步、这份材料、这份草稿变（判据每步都问，按钮看 fix.kind）
 watch([() => props.activeRuleTab, evidenceJobId, evidence], () => {
-  void loadPlan();
+  if (planTimer) { clearTimeout(planTimer); planTimer = null; }
+  void loadPlan({ clear: true });
 });
+//: 草稿规则/URL 规则变了：防抖重问（stale / rule_empty / 材料可用性都会跟着变）
+watch(() => props.form, () => schedulePlan(), { deep: true });
 
 const evidenceStep = computed(() => {
   const name = evidenceStepName.value;
@@ -600,6 +630,8 @@ const evidencePage = computed(() => {
 /** 点「自动修复」：提交修复任务；候选与结论走任务事件流，终态按补丁落草稿（不保存）。 */
 const { watchJob } = useJobs();
 let stopAutofixWatch = null;
+let stopRegenerateWatch = null;
+const regenerateLoading = ref(false);
 
 function applyRepairResult(result) {
   const status = String((result && result.status) || "");
@@ -611,11 +643,11 @@ function applyRepairResult(result) {
       if (after !== String(pathValue(path) || "")) props.updateField(path, after);
     }
     const passed = Object.keys(result.candidate || {}).join("/");
-    autofixHint.value = passed ? "已通过：" + passed : "已通过并写回草稿";
+    actionHint.value = passed ? "已通过：" + passed : "已通过并写回草稿";
     return;
   }
   // 原因原样带到界面（AGENTS #4）；后端对每种非 applied 都给了 reason
-  autofixHint.value = String((result && result.reason) || status || "");
+  actionHint.value = String((result && result.reason) || status || "");
 }
 
 async function runAutofix() {
@@ -624,7 +656,7 @@ async function runAutofix() {
   if (!stage || !evidenceJobId.value) return;
   if (stopAutofixWatch) { stopAutofixWatch(); stopAutofixWatch = null; }
   autofixLoading.value = true;
-  autofixHint.value = "";
+  actionHint.value = "";
   let jobId = "";
   try {
     const submitted = await repair({
@@ -635,12 +667,12 @@ async function runAutofix() {
     });
     jobId = String((submitted && submitted.job_id) || "");
   } catch (e) {
-    autofixHint.value = String((e && e.message) || e);
+    actionHint.value = String((e && e.message) || e);
     autofixLoading.value = false;
     return;
   }
   if (!jobId) {
-    autofixHint.value = "没有拿到任务号，修复没跑起来";
+    actionHint.value = "没有拿到任务号，修复没跑起来";
     autofixLoading.value = false;
     return;
   }
@@ -655,9 +687,9 @@ async function runAutofix() {
       if (result && jobStatus === "done") {
         applyRepairResult(result);
       } else if (["pending", "running", "cancel_requested"].includes(jobStatus)) {
-        autofixHint.value = "修复任务还在跑（" + jobStatus + "）：稍后到任务明细看结论";
+        actionHint.value = "修复任务还在跑（" + jobStatus + "）：稍后到任务明细看结论";
       } else {
-        autofixHint.value = String(
+        actionHint.value = String(
           (state && state.job && state.job.error)
           || (detail && detail.error)
           || (result && result.reason)
@@ -665,11 +697,103 @@ async function runAutofix() {
         );
       }
     } catch (e) {
-      autofixHint.value = "修复结果读取失败：" + String((e && e.message) || e);
+      actionHint.value = "修复结果读取失败：" + String((e && e.message) || e);
     } finally {
       autofixLoading.value = false;
     }
   });
+}
+
+function applyRegenerateResult(result) {
+  if (!result || !result.ok || !result.source) {
+    actionHint.value = String((result && result.reason) || "AI 补全没有产出可回填的源");
+    return;
+  }
+  props.replaceSource(result.source);
+  actionHint.value = "AI 补全已回填草稿（未保存）";
+}
+
+/** AI 补全的整段模式：以当前草稿为种子重跑这一段；通过验收才回填草稿。 */
+async function runRegenerateStage(stage) {
+  if (!stage || regenerateLoading.value) return;
+  if (stopRegenerateWatch) { stopRegenerateWatch(); stopRegenerateWatch = null; }
+  regenerateLoading.value = true;
+  actionHint.value = "";
+  const revision = workspace.state.draftRevision;
+  let jobId = "";
+  try {
+    const submitted = await regenerateStage({
+      source: props.form,
+      stage,
+      debug_job_id: evidenceJobId.value,
+      keyword: debugQuery.value,
+    });
+    jobId = String((submitted && submitted.job_id) || "");
+  } catch (e) {
+    actionHint.value = String((e && e.message) || e);
+    regenerateLoading.value = false;
+    return;
+  }
+  if (!jobId) {
+    actionHint.value = "没有拿到任务号，AI 补全没跑起来";
+    regenerateLoading.value = false;
+    return;
+  }
+  stopRegenerateWatch = watchJob(jobId, async (state) => {
+    const status = String((state && state.job && state.job.status) || "");
+    if (!["done", "failed", "cancelled", "unknown"].includes(status)) return;
+    if (stopRegenerateWatch) { stopRegenerateWatch(); stopRegenerateWatch = null; }
+    try {
+      const detail = await getJobDetail(jobId);
+      const result = (detail && detail.result) || null;
+      const jobStatus = String((detail && detail.status) || status);
+      if (result && jobStatus === "done" && result.ok) {
+        if (workspace.state.draftRevision !== revision) {
+          actionHint.value = "草稿在任务期间已有新改动，AI 补全结果未自动回填";
+        } else {
+          applyRegenerateResult(result);
+        }
+      } else {
+        actionHint.value = String(
+          (result && result.reason)
+          || (state && state.job && state.job.error)
+          || (detail && detail.error)
+          || jobStatus
+          || "AI 补全没有结果"
+        );
+      }
+    } catch (e) {
+      actionHint.value = "AI 补全结果读取失败：" + String((e && e.message) || e);
+    } finally {
+      regenerateLoading.value = false;
+    }
+  });
+}
+
+/** 唯一的「AI 补全」入口：按 plan 的内部动作决定补字段还是整段替换（对用户是同一件事）。 */
+async function runAiAction() {
+  if (aiRunning.value || regenerateLoading.value) return;
+  const view = aiPlanAction.value;
+  if (view && view.action === "regenerate_stage") {
+    const step = evidenceStepName.value;
+    if (!step) return undefined;
+    return runRegenerateStage(step);
+  }
+  return aiFillStep();
+}
+
+/** 按当前 `plan.fix.kind` 执行非 AI 的主动作（调试 / 重跑 / 自动修复）。 */
+async function runPlanAction() {
+  const view = sidePlanAction.value;
+  if (!view) return;
+  const step = evidenceStepName.value;
+  if (view.action === "autofix") return runAutofix();
+  if (view.action === "rerun") return rerunFromStep(step);
+  if (view.action === "run_debug") {
+    if (step === "search" || !stepUrlOf(step, debugSources.value)) return runChain();
+    return rerunFromStep(step);
+  }
+  actionHint.value = "这个动作没有可用的执行入口：" + view.kind;
 }
 
 //: 工作区记着的**调试材料**（壳打开时查、调试跑完写入）。材料行与「去调试」读它
@@ -746,6 +870,7 @@ defineExpose({ rerunFromStep, selectRuleStep, openDetail });
 
 onMounted(() => {
   void warmEngine();
+  void loadPlan({ clear: true });
   // 刷新/重开时把**还在跑**的 AI 补全重新挂上：观测登记在进程内存里，
   // 不重挂就等于「那次运行从界面上消失了」（工作台同一条纪律）
   void resumeAiJob();
@@ -765,7 +890,7 @@ onMounted(() => {
       <RunFacts :page="evidencePage" :run="evidence" :material="material" />
       <div class="pane-split__row">
         <div class="pane-split__main">
-          <!-- 下一步做什么：判据在后端；那句话只在正文步摊开，判据失败照实说 -->
+          <!-- 下一步做什么：判据在后端，四步都显示同一套；判据失败照实说 -->
           <p v-if="planLine" class="rule-plan">{{ planLine.text }}</p>
           <p v-else-if="planError" class="rule-plan muted">{{ planError }}</p>
           <el-form :label-width="isMobile ? 'auto' : '96px'"
@@ -859,21 +984,21 @@ onMounted(() => {
           <div class="rule-runbar">
             <!-- 动作是**步骤级**的（成本与粒度都按步骤算），字段行上不再有按钮。
                  「快验」（整组一次调用）等后端那一轮再上：现在改完一条会自动验那一条 -->
-            <el-button size="small" :loading="aiRunning" :disabled="!canAiFill"
-                       title="花钱、分钟级：整组一起提，给出一组互相配合的规则"
-                       @click="aiFillStep">
+            <!-- 唯一 AI 入口：内部按 plan 决定补字段或整段替换，用户只看到一个「AI 补全」。 -->
+            <el-button size="small" :loading="aiRunning || regenerateLoading"
+                       :disabled="!canAiFill && aiPlanAction?.action !== 'regenerate_stage'"
+                       :title="aiPlanAction?.title || '花钱、分钟级：按当前页面材料生成/修复本段规则，引擎验收通过才写入草稿'"
+                       @click="runAiAction">
               AI 补全
             </el-button>
-            <span v-if="aiHint" class="muted">{{ aiHint }}</span>
+            <span v-if="actionHint" class="muted">{{ actionHint }}</span>
             <el-button v-if="canProbeImages" size="small" :loading="imageProbeLoading"
                        @click="runImageProbe(true)">检查图片地址</el-button>
-            <!-- 判据说「下一步是换请求条件」才出现：提交修复任务，候选逐个过引擎复核，
-                 终态补丁落草稿。选项语法（charset/webView/请求头）不进界面文案。 -->
-            <el-button v-if="canAutofix && !!evidenceJobId && !!evidenceStepName" size="small"
+            <!-- 非 AI 的下一步主动作（调试 / 重跑 / 自动修复）：文案与动作同样由 fix.kind 决定。 -->
+            <el-button v-if="sidePlanAction" size="small"
                        :loading="autofixLoading"
-                       title="引擎复核通过才写回草稿"
-                       @click="runAutofix">自动修复</el-button>
-            <span v-if="autofixHint" class="muted">{{ autofixHint }}</span>
+                       :title="sidePlanAction.title"
+                       @click="runPlanAction">{{ sidePlanAction.label }}</el-button>
             <!-- 起跑点：主按钮 = 「从搜索开始调试」（最常用，点一次就到）；
                  右侧箭头展开四项 = App 的 key 语法那四档。主按钮**固定这个文案**，不随选中段变
                  （同一位置变含义是踩过的坑）。名字负责指起点，悬停补「会跑到哪」。 -->

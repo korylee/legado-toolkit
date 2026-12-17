@@ -210,7 +210,8 @@ class AgentLoopRouteTests(unittest.TestCase):
                 mock.patch("core.rule_try.rule_try", fake_try), \
                 mock.patch("backend.api.rules.runner.submit", fake_submit):
             out = asyncio.run(agent_loop(
-                AutofillRunRequest(job_id="j1", step="bookUrl", use_ai=use_ai),
+                AutofillRunRequest(job_id="j1", step="bookUrl", use_ai=use_ai,
+                                   source={"bookSourceUrl": "https://x"}),
                 st=self._store()))
         return out, calls
 
@@ -231,6 +232,7 @@ class AgentLoopRouteTests(unittest.TestCase):
         self.assertEqual(kind, "agent_loop")
         self.assertEqual(payload.get("debug_job_id"), "j1")
         self.assertEqual(payload.get("step"), "bookUrl")
+        self.assertEqual(payload.get("source"), {"bookSourceUrl": "https://x"})
         self.assertEqual(out.get("job_id"), "job-1")
         self.assertEqual(calls["model"], 0, "模型调用在任务体里，端点不做")
 
@@ -248,7 +250,8 @@ class AgentLoopRouteTests(unittest.TestCase):
         with mock.patch("backend.api.rules.runner.submit", fake_submit):
             asyncio.run(agent_loop(
                 AutofillRunRequest(job_id="j1", step="bookUrl", use_ai=True,
-                                   fields=["author"]),
+                                   fields=["author"],
+                                   source={"bookSourceUrl": "https://x"}),
                 st=self._store()))
         self.assertEqual(seen.get("fields"), ["author"])
 

@@ -162,6 +162,14 @@
     - `scripts/distill_lessons.py` 从账本挖候选 → `knowledge/proposed/`（`status: proposed`），
       **人工审 + 引擎 A/B 后才手动移入** `lessons.json`，不自动生效（#3、#11）。
     - 新增经验只进本文件；`KNOWN_ENCODINGS` 存量不动。
+28. **单段执行只有一份（`backend/jobs/stage_runner.run_stage`）。** 生成链与编辑页 AI 补全
+    只定起跑顺序/地址；材料→补全→落规则→引擎复跑验收→重试→webView/请求头落源都走它。
+    所有段必须 `_debug_once` + `segment_usable` 验收，`fill.verified` 不算通过；
+    `replace_existing` 先清本段 `FIELD_RULE_PATH` 旧字段并继承旧 URL 选项；任务只收当前草稿源。
+
+29. **新书源壳只有一处构造（`core.build.new_source_shell`）：四组空规则 + 默认 `header`。**
+    缺默认 header 时 App 与本地验收各补各的 UA，验收用的请求头不等于保存后发出去的；
+    已有草稿重新生成规则以源壳打底再覆盖原字段，保留用户自己的 `header`。
 
 ## 上游 App 源码（查证用）
 

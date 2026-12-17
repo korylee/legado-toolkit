@@ -77,13 +77,17 @@ object BrowserBridge {
                       val sniffed: Boolean = false,
                       /** 嗅探时因上界被丢掉的请求条数（>0 = 可能有命中被漏，不许静默）。 */
                       val sniffDrops: Int = 0,
-                      /** 页面**填数据填完了吗**（图片地址指纹连续两次一致）。false = 在上界内
-                       *  一直在变，交回的 `body` 可能是替换中的快照——调用方要据此**如实说**，
-                       *  不要把它当成「这就是内容」。实测 2026-10-28：25 张图里 22 张还是
-                       *  `pic_loading.gif` 的那一份，就是这种快照。 */
+                      /** 页面**安静下来了吗**（DOM 静默窗口 + readyState + 资源计数不再变化）。
+                       *  false = 在上界内还在变，交回的 `body` 可能是填充中的快照——调用方要
+                       *  据此**如实说**，不要把它当成「这就是内容」。 */
                       val settled: Boolean = true,
-                      /** 稳定等待期间采样了几次（诊断：1 = 第一次就一致，没白等）。 */
+                      /** 等待期采样了几次（诊断）。 */
                       val settleSamples: Int = 1,
+                      /** 未安静时最后一次变化的类目（mutation / resource / loading /
+                       *  state_error…）；安静时为 quiet。 */
+                      val settleReason: String = "",
+                      /** 采样时距最后一次变化过去了多久（毫秒）：超时诊断用。 */
+                      val settleIdleMs: Long = 0L,
                       /** 运行时形状采集（L3）：`runtimeProbe = true` 时在渲染完的页面上
                        *  多 evaluate 一个只读表达式，采 `params` 的**形状**（类型/键名/计数），
                        *  不采值——图片地址与密钥一律不进侧车。null = 没采（非正文页）；
@@ -298,8 +302,9 @@ object BrowserBridge {
                /** L3 运行时形状采集：true 时页面稳定后多 evaluate 一个只读表达式（见
                 *  [RUNTIME_SHAPE_EXPR]），结果进 [Result.runtimeShape]。只有正文页传 true。 */
                runtimeProbe: Boolean = false,
-               /** 页面稳定窗口（毫秒）：渲染后图片地址指纹**连续两次一致**才算填完。
-                *  0 = 不等待（老行为）。上界到了如实交回手里这份，并说明它没稳定。 */
+               /** 页面稳定窗口（毫秒）：渲染后要求 DOM 静默、readyState=complete 且资源计数
+                *  不再增长，安静满窗口才算稳定。0 = 不等待。上界到了如实交回手里这份并
+                *  带上最后变化原因与已静止时长。 */
                settleWaitMs: Long = SETTLE_WAIT_MS): Result {
         // 正则**先编译**：无效正则要显式失败，不能静默跳过（AGENTS #4）
         val sourceRe = sourceRegex?.takeIf { it.isNotBlank() }?.let {
@@ -514,40 +519,53 @@ object BrowserBridge {
                 return Result(false, reason = "browser_error: 浏览器自己报的错页（" +
                     finalUrl.take(60) + "），不是站点", url = finalUrl)
             }
-            // ---- 等页面**填完数据**（S6）：渲染完成 ≠ 内容到位 ----
-            // 这类站的正文图是 JS 一张张塞进容器的。实测 2026-10-28 发发漫画正文页：
-            // 一次渲染拿到 25 张图里 22 张还是 `pic_loading.gif`、3 张已换成真图，
-            // **两次张数都是 25**——计数类判据看不出来，只能比地址集合本身换没换。
-            // 做法：采样「图片地址指纹」，**连续两次一致**就算填完；上界到了就如实
-            // 交回手里这份并标记没稳定（AGENTS #4：不假装成功）。
-            // 正常页零代价：`document.images` 为空时第一次采样就一致。
+            // ---- 等页面**安静下来**：渲染完成 ≠ 内容到位 ----
+            // 做法：注入 MutationObserver 记最后一次 DOM 变化时间，再结合 readyState 与
+            // performance 资源计数变化判「还有没有在动」；安静满窗口才算稳定。上界到了
+            // 如实交回手里这份，并带回最后一次变化原因与已静止时长（AGENTS #4）。
             var settled = true
             var settleSamples = 1
+            var settleReason = ""
+            var settleIdleMs = 0L
             if (settleWaitMs > 0 && !body.isNullOrEmpty()) {
-                var previous = runCatching {
-                    eval(ws, 920, PAGE_IMAGE_FINGERPRINT_EXPR, tapQueue, 3000)
+                settled = false
+                val installed = runCatching {
+                    eval(ws, 905, PAGE_QUIET_INSTALL_EXPR, tapQueue, 3000)
                 }.getOrNull()
-                if (previous == null) {
-                    // 指纹求不出来（页面里没有 document 之类）：不替它判「稳定」，
-                    // 也不多等——如实说这一次没等到，调用方据此决定要不要再用
-                    settled = false
+                if (installed == null || !installed.startsWith("ok")) {
+                    settleReason = "state_error"
                 } else {
                     val deadline = System.currentTimeMillis() + settleWaitMs
-                    settled = false
-                    while (System.currentTimeMillis() < deadline) {
-                        Thread.sleep(SETTLE_POLL_MS)
-                        val current = runCatching {
-                            eval(ws, 921, PAGE_IMAGE_FINGERPRINT_EXPR, tapQueue, 3000)
+                    while (true) {
+                        val raw = runCatching {
+                            eval(ws, 906, PAGE_QUIET_STATE_EXPR, tapQueue, 3000)
                         }.getOrNull()
-                        settleSamples++
-                        if (current != null && current == previous) {
-                            settled = true
-                            break
+                        val now = System.currentTimeMillis()
+                        if (raw == null) {
+                            settleReason = "state_error"
+                            settleIdleMs = 0L
+                        } else {
+                            settleSamples++
+                            val sample = quietSampleOf(raw)
+                            if (sample == null) {
+                                settleReason = "state_error"
+                                settleIdleMs = 0L
+                            } else {
+                                settleReason = sample.reason
+                                settleIdleMs = sample.sinceChangeMs.coerceAtLeast(0L)
+                                if (isQuietPage(sample, SETTLE_QUIET_MS)) {
+                                    settled = true
+                                    settleReason = "quiet"
+                                    settleIdleMs = sample.sinceChangeMs
+                                    break
+                                }
+                            }
                         }
-                        previous = current ?: previous
+                        if (now >= deadline) break
+                        Thread.sleep(minOf(SETTLE_POLL_MS, maxOf(1L, deadline - now)))
                     }
                     if (settled) {
-                        // 稳定了再取一次整页：**手里这份可能是替换中的快照**
+                        // 安静了再取一次整页：**手里这份可能是替换中的快照**
                         body = eval(ws, 922, expr, tapQueue, timeoutMs) ?: body
                     }
                 }
@@ -560,7 +578,11 @@ object BrowserBridge {
                     // Python 侧 runtime_map 随键带出）——「不是正文页」（空 map）、
                     // 「params 未就绪」「表达式抛错」三件事在侧车上分得开。
                     val shape: Map<String, Any?>? = if (runtimeProbe) {
-                        try {
+                        if (!settled) {
+                            val settleLabel = settleReason.ifEmpty { "unknown" }
+                            mapOf("fails" to listOf(
+                                "页面未稳定（$settleLabel），未采运行时形状"))
+                        } else try {
                             runtimeShapeOf(eval(ws, 910, RUNTIME_SHAPE_EXPR, tapQueue, 5000))
                                 ?: mapOf("fails" to listOf("形状解析不了：params 未就绪或不是对象"))
                         } catch (e: Throwable) {
@@ -570,6 +592,7 @@ object BrowserBridge {
                     } else null
                     Result(true, body = body, url = finalUrl,
                         settled = settled, settleSamples = settleSamples,
+                        settleReason = settleReason, settleIdleMs = settleIdleMs,
                         network = capture.entries,
                         networkEvents = networkEventCount(tapped.toList()),
                         networkTypes = networkTypeCount(tapped.toList()),
@@ -590,11 +613,13 @@ object BrowserBridge {
 
     /** 挑战页最多等多久（毫秒）。实测 Cloudflare 的 JS 挑战在真浏览器里几秒内过掉。 */
     private const val CHALLENGE_WAIT_MS = 8000L
-    /** 渲染后等页面**填完数据**的上界（毫秒）。50 张图逐张换，实测几秒内完成；
+    /** 渲染后等页面**安静下来**的上界（毫秒）：DOM 静默 + 不再有新资源完成。
      *  给 10 秒余量，超了如实交回手里那份并标记没稳定——不假装成功（AGENTS #4）。 */
     internal const val SETTLE_WAIT_MS = 10_000L
-    /** 两次采样之间的间隔（毫秒）。太小会白求值很多次，太大则错过「刚填完」那一刻。 */
-    private const val SETTLE_POLL_MS = 250L
+    /** 页面要连续安静多久才算稳定（毫秒）。 */
+    internal const val SETTLE_QUIET_MS = 800L
+    /** 安静观测的采样间隔（毫秒）。 */
+    private const val SETTLE_POLL_MS = 200L
 
     /**
      * **App 自己那一句**：上游判 Cloudflare 挑战用的就是这个表达式
@@ -631,25 +656,114 @@ object BrowserBridge {
      * 字段名与 Python 闸门（`core.debug_steps.runtime_map`）逐词比对钉在
      * `tests/test_jvm_debug_contract.py::TestRuntimeParity`。
      */
-    /** 页面**图片地址指纹**：只读，返回一个短串。用来判「JS 还在往里填东西吗」。
-     *
-     *  为什么需要它：这类站的正文图是 JS 一张张塞进容器的。实测 2026-10-28 发发漫画
-     *  正文页：一次渲染拿到 25 张图里 22 张还是 `pic_loading.gif`、3 张已换成真图——
-     *  **渲染完成 ≠ 数据填入完成**，抓到的是替换进行中的快照。张数两次都是 25，所以
-     *  任何「计数类」判据（`has_wanted`、条数）都看不出来；只能比**地址集合本身**换没换。
-     *
-     *  判据不背词表：不需要知道「什么是占位图」，只问「这串还在变吗」。
-     */
-    internal val PAGE_IMAGE_FINGERPRINT_EXPR = """
+    /** 一次安静观测的采样结果。 */
+    internal data class QuietSample(val ready: String, val reason: String,
+                                    val sinceChangeMs: Long)
+
+    /** 解析 [PAGE_QUIET_STATE_EXPR] 的 JSON 应答；解析不了返回 null。 */
+    internal fun quietSampleOf(raw: String?): QuietSample? {
+        if (raw.isNullOrBlank()) return null
+        val o = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        return QuietSample(
+            ready = o.optString("ready"),
+            reason = o.optString("reason").ifEmpty { "unknown" },
+            sinceChangeMs = o.optLong("since_change_ms", 0L),
+        )
+    }
+
+    /** 页面是否已安静：加载完成且距最后一次 DOM/资源变化满了安静窗口。 */
+    internal fun isQuietPage(sample: QuietSample?, quietMs: Long): Boolean =
+        sample != null && sample.ready == "complete" && sample.sinceChangeMs >= quietMs
+
+    /** 注入安静观测：MutationObserver 记 DOM 变化、PerformanceObserver + 轮询资源计数，
+     *  状态挂在 `window.__legadoQuiet`；返回 `ok` 或 `error:原因`。 */
+    internal val PAGE_QUIET_INSTALL_EXPR = """
         (function () {
-          var out = [];
-          var imgs = document.images || [];
-          for (var i = 0; i < imgs.length; i++) {
-            var s = String(imgs[i].currentSrc || imgs[i].src || '');
-            if (s) out.push(s);
+          try {
+            var previous = window.__legadoQuiet;
+            if (previous) {
+              try { if (previous.observer) previous.observer.disconnect(); } catch (e) {}
+              try { if (previous.resourceObserver) previous.resourceObserver.disconnect(); } catch (e) {}
+            }
+            var state = {
+              last: Date.now(),
+              reason: 'install',
+              mutations: 0,
+              resourceCount: -1,
+              observer: null,
+              resourceObserver: null
+            };
+            var touch = function (reason) {
+              state.last = Date.now();
+              state.reason = reason;
+            };
+            var resourceCount = function () {
+              try { return performance.getEntriesByType('resource').length; }
+              catch (e) { return -1; }
+            };
+            state.resourceCount = resourceCount();
+            if (typeof MutationObserver !== 'undefined') {
+              try {
+                state.observer = new MutationObserver(function (records) {
+                  state.mutations += (records && records.length) ? records.length : 1;
+                  touch('mutation');
+                });
+                state.observer.observe(document.documentElement || document, {
+                  childList: true, subtree: true, attributes: true, characterData: true
+                });
+              } catch (e) { state.observer = null; }
+            }
+            if (typeof PerformanceObserver !== 'undefined') {
+              try {
+                state.resourceObserver = new PerformanceObserver(function () {
+                  var n = resourceCount();
+                  if (n !== state.resourceCount) {
+                    state.resourceCount = n;
+                    touch('resource');
+                  }
+                });
+                state.resourceObserver.observe({entryTypes: ['resource']});
+              } catch (e) { state.resourceObserver = null; }
+            }
+            window.__legadoQuiet = state;
+            return state.observer ? 'ok' : 'error:observer_unavailable';
+          } catch (e) {
+            return 'error:' + String(e);
           }
-          // 长度也进指纹：地址没换但图在增删同样是「还在填」
-          return imgs.length + '|' + out.join('|');
+        })()
+    """.trimIndent()
+
+    /** 读当前安静状态：顺带用资源计数兜底判「还有资源完成」，返回 JSON 字符串。 */
+    internal val PAGE_QUIET_STATE_EXPR = """
+        (function () {
+          try {
+            var state = window.__legadoQuiet;
+            if (!state) {
+              return JSON.stringify({ready: String(document.readyState || ''),
+                                     since_change_ms: 0, reason: 'state_missing',
+                                     resources: -1, mutations: 0});
+            }
+            var n = -1;
+            try { n = performance.getEntriesByType('resource').length; } catch (e) {}
+            if (n >= 0 && n !== state.resourceCount) {
+              state.resourceCount = n;
+              state.last = Date.now();
+              state.reason = 'resource';
+            }
+            if (document.readyState !== 'complete') {
+              state.last = Date.now();
+              state.reason = 'loading';
+            }
+            return JSON.stringify({
+              ready: String(document.readyState || ''),
+              since_change_ms: Math.max(0, Date.now() - state.last),
+              reason: String(state.reason || 'unknown'),
+              resources: n,
+              mutations: state.mutations || 0
+            });
+          } catch (e) {
+            return JSON.stringify({ready: '', since_change_ms: 0, reason: 'state_error'});
+          }
         })()
     """.trimIndent()
 

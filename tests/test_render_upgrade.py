@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
-"""渲染升级：材料判为「先渲染」时，用带 `webView` 的同一 URL 重跑一次。
+"""渲染探测：失败驱动的一次 `render_key` 重跑与稳定事实交接。
 
 钉两件事（都是「少了它就静默走回头路」的判据）：
 
   ① **key 形态**：渲染不是我们另发明的参数，而是把用户在源里会写的那条 URL 选项
-     （`,{"webView":true}`）拼上去——上游 `AnalyzeUrl` 按这条语法解析，所以调试里
-     与阅读时行为一致。
-  ② **升级的门**：只有答案说「先渲染」才升级；没页面地址、引擎失败都要**留下原因**，
-     不许把「升不了」做成「材料没变化」让上游以为判据错了（AGENTS #4）。
+     （`,{"webView":true}`）拼上去——上游 `AnalyzeUrl` 按这条语法解析。
+  ② **探测的边界**：不再由 `material_verdict` 预判；只在页面存在、未被拦截、有地址、
+     尚未渲染时跑，且每段最多一次（失败留原因，不重试）。
 
 不跑 Gradle、不联网：引擎执行体打桩。
 """
@@ -35,6 +34,25 @@ def _result(*, layer: str, url: str, html: str = "<html>static</html>") -> dict:
     }
 
 
+def _rendered_result(*, extra: dict | None = None) -> dict:
+    got = {
+        "steps": [{"name": "content", "page_id": "chapter",
+                   "url": "https://x.com/1.html",
+                   "structured": {"content": "真图 34 张"}, "runtime": {"globals": []}}],
+        # `rendered: True` + `render_js: False` 才是「渲染出的 DOM」
+        "pages": [{"id": "chapter", "url": "https://x.com/1.html",
+                   "html": "<html>rendered</html>", "origin": "engine",
+                   "rendered": True, "render_js": False,
+                   "page_layer": {"layer": "L3"}}],
+        "settled": True,
+        "settle_reason": "quiet",
+        "settle_idle_ms": 900,
+    }
+    if extra:
+        got.update(extra)
+    return got
+
+
 class RenderKeyTests(unittest.TestCase):
     def test_option_is_appended_in_the_same_grammar_the_user_writes(self):
         self.assertEqual(render_key("content", "https://x.com/1.html"),
@@ -54,31 +72,28 @@ class RenderKeyTests(unittest.TestCase):
         self.assertEqual(render_key("content", already), "--" + already)
 
 
-class UpgradeGateTests(unittest.TestCase):
-    def test_readable_material_is_left_alone(self):
-        """材料本来就够读：`None` = 不需要升级（引擎一次都不跑）。"""
-        called = []
-        out = DM.upgraded_material(
-            _job(_result(layer="L1", url="https://x.com/1.html")), "j", "content",
-            runner=lambda *a, **k: called.append(1) or {})
-        self.assertIsNone(out)
-        self.assertEqual(called, [], "答案不是「先渲染」却去跑了引擎")
+class ProbeEligibilityTests(unittest.TestCase):
+    def test_blocked_rendered_or_addressless_pages_are_not_probed(self):
+        cases = [
+            (_result(layer="L3", url="https://x.com/1.html",
+                     html="<html>请完成人机验证</html>"), "skipped", "拦"),
+            (_result(layer="L2", url=""), "skipped", "没有页面地址"),
+        ]
+        for result, status, reason in cases:
+            with self.subTest(status=status, reason=reason):
+                got, why = DM.render_eligibility(
+                    result["steps"][0], result["pages"][0])
+                self.assertEqual(got, status)
+                self.assertIn(reason, why)
+
+        page = _rendered_result()["pages"][0]
+        got, why = DM.render_eligibility({"url": "https://x.com/1.html"}, page)
+        self.assertEqual(got, "already")
+        self.assertIn("已经是渲染后", why)
 
     def test_render_upgrade_swaps_in_the_rendered_material(self):
-        """答案说「先渲染」→ 用渲染后的页面换掉材料，并自报材料种类与耗时。"""
-        rendered = {
-            "steps": [{"name": "content", "page_id": "chapter",
-                       "url": "https://x.com/1.html",
-                       "structured": {"content": "真图 34 张"}, "runtime": {"globals": []}}],
-            # `rendered: True` 是**页上的事实**（`core.jvm_debug.material_kind` 只看它
-            # 与 `render_js`、`origin`）：渲染过与否由引擎侧判，消费侧不自己推断
-            "pages": [{"id": "chapter", "url": "https://x.com/1.html",
-                       "html": "<html>rendered</html>", "origin": "engine",
-                       # `rendered: True` + `render_js: False` 才是「渲染出的 DOM」；
-                       # `render_js` 缺省会被判成 unknown（判据见 core.jvm_debug.material_kind）
-                       "rendered": True, "render_js": False,
-                       "page_layer": {"layer": "L3"}}],
-        }
+        """静态材料没产出可用结果后：画面上有地址就能渲染，不再由 verdict 预判。"""
+        rendered = _rendered_result()
         seen = {}
 
         def fake_runner(source, key, **kw):
@@ -86,80 +101,44 @@ class UpgradeGateTests(unittest.TestCase):
             return rendered
 
         out = DM.upgraded_material(
-            _job(_result(layer="L2", url="https://x.com/1.html")), "j", "content",
+            _job(_result(layer="L1", url="https://x.com/1.html")), "j", "content",
             runner=fake_runner)
         self.assertEqual(seen["key"], '--https://x.com/1.html,{"webView":true}')
         self.assertEqual(out["html"], "<html>rendered</html>")
         # 渲染过 = `material_kind` 由引擎侧判成 rendered_dom；消费侧不自己推断
         self.assertEqual(out["kind"], MATERIAL_RENDERED_DOM)
+        self.assertEqual(out["settle_reason"], "quiet")
+        self.assertEqual(out["settle_idle_ms"], 900)
         self.assertIn("cost_sec", out)
 
-    def test_why_it_could_not_upgrade_is_kept(self):
-        """升不了要留住原因：说成「材料没变化」等于让上游以为判据错了。"""
-        # 那一步没有页面地址
+    def test_why_it_could_not_upgrade_is_kept_without_retry(self):
+        """升不了要留住原因，且一次失败不偷偷重试（每段最多一次探测）。"""
         out = DM.upgraded_material(
             _job(_result(layer="L2", url="")), "j", "content",
             runner=lambda *a, **k: {})
         self.assertIn("渲染不了", out["skipped"])
-        # 引擎那边失败
+        calls = []
+
         def boom(*a, **k):
+            calls.append(1)
             raise RuntimeError("浏览器起不来")
 
         out2 = DM.upgraded_material(
             _job(_result(layer="L2", url="https://x.com/1.html")), "j", "content",
             runner=boom)
+        self.assertEqual(len(calls), 1)
         self.assertIn("浏览器起不来", out2["skipped"])
 
 
-class RenderedRetryTests(unittest.TestCase):
-    """渲染是**偶发**会失败的（浏览器导航会抖）：试两次，两次都不成才交回原因。
-
-    实测 2026-10-29：同一次正文请求报
-    `browser_error: chrome-error://chromewebdata/`，重跑两次都好——一次抖动就把落点
-    整段丢掉，是这次踩到的坑。
-    """
-
-    FAILED = {"steps": [{"name": "content", "page_id": "chapter",
-                        "url": "https://x.com/1.html", "detail": "webview_render_failed"}],
-              "pages": [{"id": "chapter", "url": "https://x.com/1.html", "html": ""}],
-              "rendered": 0, "render_reason": "browser_error"}
-    RENDERED = {"steps": [{"name": "content", "page_id": "chapter",
-                           "url": "https://x.com/1.html", "structured": {}, "runtime": {}}],
-                "pages": [{"id": "chapter", "url": "https://x.com/1.html",
-                           "html": "<html>rendered</html>", "origin": "engine",
-                           "rendered": True, "render_js": False}],
-                "rendered": 1, "settled": True}
-
-    def test_second_attempt_wins_after_a_flaky_browser_error(self):
-        calls = []
-
-        def flaky(source, key, **kw):
-            calls.append(key)
-            return self.FAILED if len(calls) == 1 else self.RENDERED
-
-        out = DM.upgraded_material(
-            _job(_result(layer="L2", url="https://x.com/1.html")), "j", "content",
-            runner=flaky)
-        self.assertEqual(len(calls), 2, "一次抖动就放弃 → 落点整段丢掉")
-        self.assertEqual(out["kind"], MATERIAL_RENDERED_DOM)
-
-    def test_two_failures_keep_the_real_reason(self):
-        """两次都不成要说出**真原因**（浏览器报错页），不是「材料没变化」。"""
-        out = DM.upgraded_material(
-            _job(_result(layer="L2", url="https://x.com/1.html")), "j", "content",
-            runner=lambda *a, **k: self.FAILED)
-        self.assertIn("browser_error", out["skipped"])
-
-
-
-
 class RenderStepTests(unittest.TestCase):
-    """「按步渲染」的公共契约（界面按钮与 AI 补全共用）：四态各有明确结果。"""
+    """按步探测的公共契约：状态、事件与未稳定原因都要走到调用方。"""
 
     MATERIAL = {
         "html": "<html>rendered</html>", "base_url": "https://x.com/1.html",
-        "result": {"rendered": 1, "render_js": False, "render_reason": "", "settled": True},
+        "result": {"rendered": 1, "render_js": False, "render_reason": "",
+                   "settled": True, "settle_reason": "quiet", "settle_idle_ms": 900},
         "kind": MATERIAL_RENDERED_DOM, "settled": True,
+        "settle_reason": "quiet", "settle_idle_ms": 900,
         "structured": {"content": "真图"}, "runtime": {},
         "step_row": {"name": "content", "page_id": "chapter",
                      "url": "https://x.com/1.html", "structured": {"content": "真图"},
@@ -184,14 +163,16 @@ class RenderStepTests(unittest.TestCase):
         self.assertEqual(out.status, "already")
         up.assert_not_called()
 
-    def test_readable_page_needs_no_render(self):
+    def test_readable_page_is_still_eligible(self):
+        """失败驱动：readable 不是「禁止渲染」，是否探测由上游失败触发。"""
         from unittest import mock
 
-        with mock.patch.object(DM, "upgraded_material") as up:
+        with mock.patch.object(DM, "upgraded_material",
+                               return_value=self.MATERIAL) as up:
             out = DM.render_step(_job(_result(layer="L1", url="https://x.com/1.html")),
                                  "j", "content")
-        self.assertEqual(out.status, "not_needed")
-        up.assert_not_called()
+        self.assertEqual(out.status, "upgraded")
+        up.assert_called_once()
 
     def test_skip_reason_reaches_the_caller(self):
         from unittest import mock
@@ -203,14 +184,30 @@ class RenderStepTests(unittest.TestCase):
         self.assertEqual(out.status, "skipped")
         self.assertIn("浏览器起不来", out.reason)
 
-    def test_upgraded_returns_the_rendered_material(self):
+    def test_unsettled_result_keeps_reason_and_idle_time(self):
         from unittest import mock
 
-        with mock.patch.object(DM, "upgraded_material", return_value=self.MATERIAL):
+        material = {**self.MATERIAL, "settled": False,
+                    "settle_reason": "mutation", "settle_idle_ms": 120}
+        with mock.patch.object(DM, "upgraded_material", return_value=material):
             out = DM.render_step(_job(_result(layer="L3", url="https://x.com/1.html")),
                                  "j", "content")
         self.assertEqual(out.status, "upgraded")
-        self.assertEqual(out.material["html"], "<html>rendered</html>")
-        self.assertEqual(out.material["kind"], MATERIAL_RENDERED_DOM)
+        self.assertIn("DOM 还在变化", out.reason)
+        self.assertIn("0.1 秒", out.reason)
+        self.assertEqual(out.material["settle_reason"], "mutation")
+        self.assertEqual(out.material["settle_idle_ms"], 120)
+
+    def test_search_stage_is_never_rendered_by_page_url(self):
+        from unittest import mock
+
+        with mock.patch.object(DM, "upgraded_material") as up:
+            out = DM.render_step(_job(_result(layer="L2", url="https://x.com/s")),
+                                 "j", "search")
+        self.assertEqual(out.status, "skipped")
+        self.assertIn("关键词", out.reason)
+        up.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

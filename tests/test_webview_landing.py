@@ -21,7 +21,7 @@ from backend.jobs.engine_verify import (WebViewOutcome, failed_step_key,
                                         verify_option, verify_webview,
                                         webview_verify_key)
 from backend.jobs import repair_job
-from core.autofill import STEP_URL_RULE, patch_url_rule, webview_rule_path
+from core.url_rules import URL_RULES, patch_url_rule, resolve_url_rule
 from core.request_conditions import apply_request_options
 
 
@@ -37,15 +37,52 @@ def _src(**toc) -> dict:
 
 class LandingTests(unittest.TestCase):
     def test_landing_table_is_the_url_rules_upstream_produces(self):
-        self.assertEqual(sorted(STEP_URL_RULE), [
+        self.assertEqual(sorted(URL_RULES), [
             "bookUrl", "content", "explore", "nextContent", "search", "toc"])
 
     def test_toc_falls_back_to_the_detail_rule_when_toc_url_is_empty(self):
         """`tocUrl` 为空时目录页就是详情页的产出：挂到一条不存在的规则上等于没做。"""
-        self.assertEqual(webview_rule_path(_src(), "toc"), "ruleSearch.bookUrl")
+        self.assertEqual(resolve_url_rule(_src(), "toc").path, "ruleSearch.bookUrl")
         with_url = _src()
         with_url["ruleBookInfo"]["tocUrl"] = "class.toc@href"
-        self.assertEqual(webview_rule_path(with_url, "toc"), "ruleBookInfo.tocUrl")
+        self.assertEqual(resolve_url_rule(with_url, "toc").path, "ruleBookInfo.tocUrl")
+
+    def test_empty_or_unknown_rule_reports_why_it_cannot_land(self):
+        empty = resolve_url_rule({}, "content")
+        self.assertEqual(empty.path, "")
+        self.assertIn("ruleToc.chapterUrl", empty.reason)
+        unknown = resolve_url_rule({}, "nope")
+        self.assertEqual(unknown.path, "")
+        self.assertIn("没有这一步的 URL 规则", unknown.reason)
+
+    def test_one_source_stage_resolves_to_one_rule_path_across_consumers(self):
+        """补丁落点 / 请求身份 / 静态检查 / 引擎复核必须认同一张表、同一个落点。"""
+        from core import request_context
+        from core.quality import static_misconfig_notes
+
+        source = _src()  # tocUrl 为空 -> 目录规则回落 ruleSearch.bookUrl
+        out = apply_request_options(source, "toc", {"webView": True})
+        self.assertEqual(out["path"], "ruleSearch.bookUrl")
+        patched = out["source"]
+        self.assertEqual(patched["ruleSearch"]["bookUrl"],
+                         'class.a@href##$##,{"webView":true}')
+        # 请求身份与生效条件读的是同一个回落落点
+        self.assertTrue(request_context.rule_has_webview(patched, "toc"))
+        ident = request_context.request_identity_from_result(
+            patched, "toc", {"steps": [{"name": "toc", "url": "https://x.com/toc"}]})
+        self.assertTrue(ident.web_view)
+        req = request_context.effective_request(
+            "toc", patched, url="https://x.com/toc", base_url="https://x.com/toc")
+        self.assertTrue(req.web_view)
+        self.assertIn("webView", req.key)
+        # 静态扫描也认这条规则（webJs 误报消失）
+        notes = static_misconfig_notes({**patched, "ruleContent": {"webJs": "return 1"}})
+        self.assertEqual([n for n in notes if "webJs" in n], [])
+        # 引擎复核按同一条规则判 webView 生效
+        step, key, why = webview_verify_key(
+            "toc", patched, keyword="k", toc_url="https://x.com/toc")
+        self.assertEqual((step, why), ("toc", ""))
+        self.assertIn("webView", key)
 
     def test_each_shape_gets_its_own_landing(self):
         """四种形态四种落法 + 两种「不敢改」要如实拒绝。"""

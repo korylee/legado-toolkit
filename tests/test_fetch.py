@@ -71,11 +71,17 @@ class ParseSourceHeaderTests(unittest.TestCase):
 
     def test_non_string_does_not_raise(self):
         """非字符串是真实的脏值来源（书源 JSON 里的类型没人保证）。"""
-        for bad in (123, 1.5, True, [1, 2], {"a": 1}, b"User-Agent: X"):
+        for bad in (123, 1.5, True, [1, 2], b"User-Agent: X"):
             with self.subTest(bad=repr(bad)):
                 h, why = parse_source_header(bad)
                 self.assertEqual(h, {})
                 self.assertTrue(why, "不能静默吞掉：%r" % (bad,))
+
+    def test_dict_header_is_read_by_the_same_parser(self):
+        """草稿对象里已解析好的 header dict 走同一份解析，不另写一条分支。"""
+        h, why = parse_source_header({"User-Agent": "X", "Referer": "https://a.com"})
+        self.assertEqual(h, {"User-Agent": "X", "Referer": "https://a.com"})
+        self.assertEqual(why, "")
 
     def test_bom_json_is_parsed_not_shredded(self):
         """BOM 开头的 JSON 必须先去 BOM。

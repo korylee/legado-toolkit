@@ -1,8 +1,7 @@
 // 运行级能力事实的渲染层：App 实际撞上的 WebView 能力边界（`shadow` 记、侧车带出来）。
 //
-// 与五格决策**分开**是有意的：五格判据在后端一处（`core/agent_plan`），这里只负责
-// 「这条事实怎么显示 + 它对某一步算不算数」。判据要它时，是把**事实**交上去（见
-// `unsupportedForStep`），不是把句子搬过去。
+// 与五格决策**分开**是有意的：五格判据在后端一处（`core/agent_plan`），它对某一步
+// 算不算数由 `backend/jobs/plan_facts` 从任务结果归因；这里只负责「这条事实怎么显示」。
 // 键必须与 `ShadowBackstageWebView.recordUnsupported(...)` 的码逐词一致
 // （`tests/test_jvm_debug_contract.py` 的边界码 parity 会拦住「各改一边」）。
 export const WEBVIEW_UNSUPPORTED_TEXT = {
@@ -50,22 +49,6 @@ export function webviewUnsupportedView(result) {
         : row.urls.join("、"))
       : (row.count > 1 ? `${row.count} 处` : ""),
   }));
-}
-
-/**
- * 交给判据的**事实**：这一步走的页面撞过能力边界吗。
- *
- * 只认能归因的：阶段是 debug（主链）且 URL 与这一步的 URL 相同。归因不了就不说
- * ——把「读不到」当成「有」会给出错误的下一步（AGENTS #12）。
- */
-export function unsupportedForStep(result, stepUrl) {
-  const url = String(stepUrl || "").trim();
-  if (!url || !result || result.source !== "jvm"
-      || !Array.isArray(result.webview_unsupported)) {
-    return false;
-  }
-  return result.webview_unsupported.some((item) => accepted(item)
-    && item.phase === "debug" && String(item.url || "").trim() === url);
 }
 
 /** 标题按阶段分：主链撞边界会让那几段结论不可信，命中回填只是缺了证据。 */

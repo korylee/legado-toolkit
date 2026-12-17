@@ -67,13 +67,9 @@ class RequestIdentity:
 
 
 def step_url_rule(source: Dict[str, Any], stage: str) -> str:
-    from core.autofill import STEP_URL_RULE
+    from core.url_rules import resolve_url_rule
 
-    path = str((STEP_URL_RULE.get(stage) or ("", False))[0])
-    cur: Any = source
-    for part in path.split("."):
-        cur = cur.get(part) if isinstance(cur, dict) else None
-    return str(cur or "")
+    return resolve_url_rule(source, stage).value
 
 
 def rule_has_webview(source: Dict[str, Any], stage: str) -> bool:
@@ -86,10 +82,7 @@ def header_map(source: Dict[str, Any]) -> Dict[str, str]:
     """源级请求头：复用 core.fetch.parse_source_header（JSON/换行/BOM/JS 标注一处判）。"""
     from core.fetch import parse_source_header
 
-    raw = (source or {}).get("header")
-    if isinstance(raw, dict):
-        return {str(k): str(v) for k, v in raw.items() if v is not None}
-    headers, _why = parse_source_header(raw if isinstance(raw, str) else str(raw or ""))
+    headers, _why = parse_source_header((source or {}).get("header"))
     return headers
 
 

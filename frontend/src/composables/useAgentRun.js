@@ -215,12 +215,13 @@ export function useAgentRun() {
    *
    * `keyword` = UI「调试选项」里此刻的关键词：单步调试的任务行没有它，而落
    * webView 改动的整链复核要从搜索起跑——不带这份，正文/目录步的复核必失败。
+   * `source` = 当前草稿源：后端按它算，不再回读调试任务当时的旧源。
    *
    * **拿到任务号就返回**，不等整轮跑完：调用方要拿它去开弹窗；这一轮的进展由
    * `track` 继续推（`running` / `rows` 随事件走）。等整轮结束再返回，弹窗就要等到
    * 分钟后才出现——那时它已经没什么好看的了。
    */
-  async function submit({ debugJobId: parent, step: stepName, only, allFields, keyword = "" }) {
+  async function submit({ debugJobId: parent, step: stepName, only, allFields, keyword = "", source = null }) {
     reset();
     step.value = String(stepName || "");
     debugJobId.value = String(parent || "");
@@ -233,6 +234,7 @@ export function useAgentRun() {
         step: stepName,
         use_ai: true,
         keyword: String(keyword || ""),
+        source,
         ...(Array.isArray(only) && only.length ? { fields: only.map(String) } : {}),
       });
     } catch (e) {

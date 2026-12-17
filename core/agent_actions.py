@@ -367,6 +367,9 @@ def fix_kinds() -> tuple:
     # autofix 也不来自路由：它是缺口码直接触发的确定性修复（`agent_plan._fix_for`）
     if "autofix" not in out:
         out.append("autofix")
+    # regenerate_stage 同样不来自路由：段级结果不可用、材料可读时由缺口码直接触发
+    if "regenerate_stage" not in out:
+        out.append("regenerate_stage")
     return tuple(out)
 
 

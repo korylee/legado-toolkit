@@ -54,33 +54,17 @@ def engine_proxy(payload_proxy: Any = "", source: Any = None) -> str:
     return proxy_for_source(source=source)
 
 
-#: **URL 选项的复核要在哪一步跑、从哪儿看「产出的地址」**。判据是上游结构——产出地址的
-#: 那一步不等于用地址的那一步：`chapterUrl` 在**目录步**逐章求值，`bookUrl` 在**搜索步**
-#: 逐条求值，而 `searchUrl` / `exploreUrl` / `tocUrl` 就是那一步自己的地址。
-#:
-#: ``(跑哪一步, 从 structured 的哪个列表读, 读哪个键)``；后两项为空 = 读那一步的 ``url``。
-_VERIFY_TARGET = {
-    "search": ("search", "", ""),
-    "explore": ("explore", "", ""),
-    "bookUrl": ("search", "items", "book_url"),
-    "toc": ("toc", "", ""),
-    "content": ("toc", "chapters", "chapter_url"),
-    # 引擎还没把「下一页地址」交出来（`StructuredResult` 里没有它）→ 复核无从下手，
-    # 所以这条落点先不启用：**没闸的改动不进源**。
-    "nextContent": ("", "", ""),
-}
-
-
 def webview_verify_key(step: str, source: Dict[str, Any], *, keyword: str = "",
                        toc_url: str = "", explore_url: str = "") -> Tuple[str, str, str]:
     """URL 选项的复核要跑的 ``(引擎 step, key, 原因)``。原因非空 = 跑不了。"""
     from core import request_context
+    from core.url_rules import URL_RULES
 
-    target = _VERIFY_TARGET.get(step)
-    if not target or not target[0]:
-        return "", "", ("引擎现在不产出这一步的地址，复核无从下手（先不自动落）"
-                        if step == "nextContent" else "没有这一步的复核口径")
-    run_step = target[0]
+    spec = URL_RULES.get(str(step or ""))
+    if spec is None or not spec.verify_step:
+        reason = spec.unavailable_reason if spec is not None else "没有这一步的复核口径"
+        return "", "", reason
+    run_step = spec.verify_step
     try:
         if run_step in ("search", "explore"):
             # 搜索/发现步的调试 key 是「关键词 / 发现页 URL」，不是页面地址，没有
@@ -135,12 +119,15 @@ def failed_step_key(step: str, *, keyword: str = "", toc_url: str = "",
 
 
 def _produced_addresses(step: str, row: Dict[str, Any]) -> List[str]:
-    """复核那一步**产出的地址**（位置由 `_VERIFY_TARGET` 定，不在这里另判一遍）。"""
-    _run, bag, field = _VERIFY_TARGET.get(step) or ("", "", "")
-    if not bag:
+    """复核那一步**产出的地址**（位置由 `core.url_rules.URL_RULES` 定）。"""
+    from core.url_rules import URL_RULES
+
+    spec = URL_RULES.get(str(step or ""))
+    if spec is None or not spec.produced_bag:
         return [str(row.get("url") or "")]
-    items = (row.get("structured") or {}).get(bag) or []
-    return [str(it.get(field) or "") for it in items if isinstance(it, dict)]
+    items = (row.get("structured") or {}).get(spec.produced_bag) or []
+    return [str(it.get(spec.produced_field) or "") for it in items
+            if isinstance(it, dict)]
 
 
 def _has_webview_option(url: str) -> bool:

@@ -67,9 +67,11 @@ class ShadowBackstageWebView {
         val lastReason = AtomicReference("")
         /** 本次调试实际撞上的 WebView 能力边界；只记录不支持分支，不把源声明当结论。 */
         val webviewUnsupported = CopyOnWriteArrayList<Map<String, Any?>>()
-        /** 页面填数据填完了吗（图片地址指纹稳定）；`settleSamples` 是等待期采样次数。 */
+        /** 页面安静下来了吗（DOM 静默窗口 + readyState + 资源计数）；并留给未稳定诊断。 */
         val lastSettled = java.util.concurrent.atomic.AtomicBoolean(true)
         val lastSettleSamples = AtomicInteger(1)
+        val lastSettleReason = AtomicReference("")
+        val lastSettleIdleMs = AtomicLong(0)
         val phase = AtomicReference("debug")
 
         private fun recordUnsupported(code: String, url: String) {
@@ -148,6 +150,8 @@ class ShadowBackstageWebView {
             lastRuntimeShape = null
             runtimeProbeArmed.set(false)
             lastCookieLen.set(0); lastCookieNote.set("")
+            lastSettled.set(true); lastSettleSamples.set(1)
+            lastSettleReason.set(""); lastSettleIdleMs.set(0L)
             webviewUnsupported.clear()
             phase.set("debug")
         }
@@ -289,6 +293,8 @@ class ShadowBackstageWebView {
         // 快照。要一路带到侧车 JSON，否则 Python 侧只能拿到材料、看不出它是半成品。
         lastSettled.set(r.settled)
         lastSettleSamples.set(r.settleSamples)
+        lastSettleReason.set(r.settleReason)
+        lastSettleIdleMs.set(r.settleIdleMs)
         if (probe) lastRuntimeShape = r.runtimeShape
         // A3：**渲染完顺手把这一页的 cookie 收进 `CookieStore`**——上游
         // `BackstageWebView.setCookie()` 就是这一步（`onPageFinished` → 取 WebView 的

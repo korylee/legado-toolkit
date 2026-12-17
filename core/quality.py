@@ -807,40 +807,19 @@ def judge_list_step(
 
 # ------------------------------------------------------------------ 静态错配检查
 
-#: 可能是 URL 规则的字段（Legado 的 webView 是 URL 规则的选项，不是 ContentRule 字段）
-#: **URL 规则**在书源里的位置：(容器键, 字段名)，容器键为空串表示在书源顶层。
-#:
-#: webView 是 **URL 规则**的选项（`AnalyzeUrl.kt:254` 的 `option.useWebView()`），
-#: 所以「开没开」必须扫全这些位置——**少扫一处会得出相反的结论**，而错误提示
-#: 比没有提示更糟：用户会照着去改一个本来没问题的源。
-#:
-#: `ruleToc.chapterUrl` 是 2026-09-16 补的：正文请求用的是**它**解析出来的章节 URL
-#: （`WebBook.kt:429`），原来只扫前三个，于是库里 5 条源一直被误报「webJs 不生效」。
-#:
-#: `ruleContent.nextContentUrl` **不在此列**——它是取值规则
-#: （`getStringList(..., isUrl = true)`，`BookContent.kt:257`），不携带 URL 选项。
-#: 加之前先确认它到底是不是 URL 规则，别照着"看起来像 URL"往里塞。
-_URL_RULE_PATHS = (
-    ("", "searchUrl"),
-    ("", "exploreUrl"),
-    ("ruleBookInfo", "tocUrl"),
-    ("ruleToc", "chapterUrl"),
-)
-
 _WEBVIEW_ON_RE = re.compile(r'"?webView"?\s*:\s*(?:true|"true"|1)', re.I)
 
 
 def _any_url_rule_uses_webview(source: Dict[str, Any]) -> bool:
     """扫**所有** URL 规则，看有没有哪条开了 webView（形如 ``url,{"webView":true}``）。
 
-    遍历 `_URL_RULE_PATHS` 而不是硬编码：少扫一处就是静默的**反向结论**。
+    规则全集来自 `core.url_rules.URL_RULES`（唯一表）：少扫一处就是静默的反向结论。
     """
+    from core.url_rules import URL_RULES, rule_path_value
+
     src = source or {}
-    for container, field in _URL_RULE_PATHS:
-        holder = src if not container else (src.get(container) or {})
-        if not isinstance(holder, dict):
-            continue
-        if _WEBVIEW_ON_RE.search(str(holder.get(field, "") or "")):
+    for spec in URL_RULES.values():
+        if _WEBVIEW_ON_RE.search(rule_path_value(src, spec.path)):
             return True
     return False
 
@@ -996,7 +975,7 @@ def segment_usable(stage: str, result: Any, site_url: str = "",
     ``STAGE_ENTRY``）——老调用方零影响，也让「正文形态」这一档的启用点显式可见。
 
     **语义类（关键词命中）不在这里当硬闸**：它只是搜索候选的证据
-    （`backend.jobs.generate_source_job._entry_facts` 的 `keyword_hits`），
+    （`backend.jobs.stage_pipeline._entry_facts` 的 `keyword_hits`），
     因为模糊搜索会让命中率不成立——用它判死会把好源判坏（AGENTS #4）。
     """
     if not isinstance(result, dict):

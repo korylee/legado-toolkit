@@ -532,6 +532,8 @@ def _annotate_render(pages: Any, out: Dict[str, Any]) -> None:
       - 命中页写 `rendered`：这一页就是那次渲染的结果（成功与否）；
       - 失败时写 `render_reason`——原因不写，用户只剩「失败了」三个字（AGENTS #4）；
       - 渲染成功且有 `render_js` 事实时写 `render_js`（响应体是不是脚本求值结果）；
+      - 渲染成功且有 `settled` 事实时写 `render_settled` / `settle_reason` /
+        `settle_idle_ms`（页面安静判据；未稳定也要能走到 plan）；
       - **每一页**都写 `material_kind`（`material_kind()` 一份判据，含 unknown）——
         没有渲染事实的页也写，消费方据此知道「读不到」，不必自己再猜。
     侧车没有渲染键（老侧车）时只跳过渲染事实部分：**读不到 ≠ 没渲染**（AGENTS #12）。
@@ -545,6 +547,9 @@ def _annotate_render(pages: Any, out: Dict[str, Any]) -> None:
         # 扣掉 `render_reason` 才是这一页的事实。
         ok = bool(rendered) and not reason
         render_js = out.get("render_js")
+        settled_fact = out.get("settled")
+        settle_reason = str(out.get("settle_reason") or "")
+        settle_idle = out.get("settle_idle_ms")
         bare_render = RuleCarrier.parse(render_url, strict=False).selector.rstrip("/") if render_url else ""
         for page in pages or []:
             if not isinstance(page, dict):
@@ -556,6 +561,12 @@ def _annotate_render(pages: Any, out: Dict[str, Any]) -> None:
                     page["render_reason"] = reason
                 if ok and render_js is not None:
                     page["render_js"] = bool(render_js)
+                if ok and isinstance(settled_fact, bool):
+                    page["render_settled"] = settled_fact
+                    if settle_reason:
+                        page["settle_reason"] = settle_reason
+                    if isinstance(settle_idle, int) and not isinstance(settle_idle, bool):
+                        page["settle_idle_ms"] = settle_idle
     for page in pages or []:
         if isinstance(page, dict):
             page["material_kind"] = material_kind(page)
@@ -737,15 +748,20 @@ def run_jvm_debug(source: Dict[str, Any],
     #: None：「读不到传没传 JS」不是「没传 JS」（AGENTS #12）。
     out["render_js"] = (int(meta.get("shadow_last_js_len") or 0) > 0
                         if "shadow_last_js_len" in meta else None)
-    #: 页面**填完数据没**（侧车采样「图片地址指纹」判的）。False = 交回的材料是填充中的
-    #: 快照：实测 2026-10-28 发发漫画正文页 25 张图里 22 张还是 `pic_loading.gif`，
-    #: 而**两次张数都是 25**——任何计数类判据都看不出它没填完。老侧车没有这个键 → None
+    #: 页面**安静下来没**（侧车用 MutationObserver + readyState + 资源计数判的）。
+    #: False = 交回的材料是填充中的快照。老侧车没有这个键 → None
     #: （「读不到」不许写成「没稳定」，AGENTS #12）。
     out["settled"] = (bool(meta.get("shadow_last_settled"))
                       if "shadow_last_settled" in meta else None)
-    #: 等待期采样了几次（诊断：1 = 第一次就一致，没白等）。
+    #: 等待期采样了几次（诊断）。
     out["settle_samples"] = (int(meta.get("shadow_settle_samples") or 0)
                              if "shadow_settle_samples" in meta else None)
+    #: 未安静时最后一次变化的类目（mutation / resource / loading / state_error）与
+    #: 已静止时长（毫秒）；安静时 reason 为 quiet。缺键不是结论。
+    out["settle_reason"] = (str(meta.get("shadow_last_settle_reason") or "")
+                            if "shadow_last_settle_reason" in meta else "")
+    out["settle_idle_ms"] = (int(meta.get("shadow_settle_idle_ms") or 0)
+                             if "shadow_settle_idle_ms" in meta else None)
     out["hint"] = str(meta.get("hint") or "")
     # 源级的**静态错配**（与这次抓取结果无关，读 Legado 源码才知道的那些）。
     # 判据一份在 `core.quality.static_misconfig_notes`——这里只是把它**接到用户眼前**：

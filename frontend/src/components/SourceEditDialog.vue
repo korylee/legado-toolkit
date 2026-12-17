@@ -220,6 +220,19 @@ function setPath(path, value) {
     };
 }
 
+/** 规则页签 AI 补全（整段模式）通过验收后的整源回填入口：只改草稿，不保存。 */
+function replaceFormSource(source) {
+    const src = clone(source || {});
+    form.value = { ...blank(), ...src };
+    const parsed = splitSystemUser(form.value.bookSourceGroup || "");
+    systemTags.value = parsed.system;
+    manualStatus.value = workspace.state.statusLocked
+        ? parsed.system.find((t) => isStatusTag(t)) || ""
+        : "";
+    syncRawFromForm();
+    commitDraft();
+}
+
 const systemTags = ref([]);
 const manualStatus = ref("");
 // 锁定状态归 workspace（它是保存参数），这里的 watch 只维护 manualStatus 显示态
@@ -988,6 +1001,7 @@ async function applyGenerated(result) {
                     v-model:active-rule-tab="activeRuleTab"
                     :form="form"
                     :update-field="setPath"
+                    :replace-source="replaceFormSource"
                     @ran="expandTestFailures"
                 />
             </el-tab-pane>

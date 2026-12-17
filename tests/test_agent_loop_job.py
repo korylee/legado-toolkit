@@ -17,6 +17,7 @@ from unittest import mock
 from backend.jobs import agent_loop_job
 from backend.jobs.engine_verify import WebViewOutcome
 from tests.support import (
+    SOURCE,
     fake_rule_try,
     fake_suggest,
     job_store,
@@ -56,7 +57,7 @@ class AgentLoopJobTests(unittest.TestCase):
              mock.patch("core.rule_try.rule_try", _patch_try()):
             return asyncio.run(agent_loop_job.run_agent_loop_job(
                 "job1", _store(),
-                payload or {"debug_job_id": "dbg1", "step": "bookUrl", "fields": []}))
+                payload or {"debug_job_id": "dbg1", "step": "bookUrl", "fields": [], "source": dict(SOURCE)}))
 
     def _events(self):
         raw = (self.run_dir / "events.jsonl").read_text(encoding="utf-8")
@@ -108,7 +109,8 @@ class AgentLoopJobTests(unittest.TestCase):
              mock.patch("core.rule_try.rule_try", _patch_try()):
             out = asyncio.run(agent_loop_job.run_agent_loop_job(
                 "job1", _store(),
-                {"debug_job_id": "dbg1", "step": "bookUrl", "fields": []}))
+                {"debug_job_id": "dbg1", "step": "bookUrl", "fields": [],
+                 "source": dict(SOURCE)}))
         self.assertIn("没有可用的模型", out["budget"]["model_stop"])
         stopped = [e for e in self._events()
                    if e.get("entity") == "ai_call" and e.get("to") == "failed"]
@@ -154,6 +156,9 @@ class NoMaterialWebviewFixTests(unittest.TestCase):
 
         def fake_apply(source, step, **kw):
             self.assertEqual(step, "search")
+            self.assertEqual(source, {"bookSourceUrl": "https://x",
+                                      "searchUrl": "https://x/s?q=k"},
+                             "修复要用当前草稿源，不再回读调试任务当时的旧源")
             self.assertEqual(kw.get("keyword"), "我",
                              "复核关键词要一路走到 _verify_inputs（单步调试没有别的来源）")
             return WebViewOutcome(
@@ -165,7 +170,9 @@ class NoMaterialWebviewFixTests(unittest.TestCase):
              mock.patch.object(agent_loop_job, "_land_webview", fake_apply):
             out = asyncio.run(agent_loop_job.run_agent_loop_job(
                 "job1", st, {"debug_job_id": "dbg1", "step": "search",
-                             "fields": [], "keyword": "我"}))
+                             "fields": [], "keyword": "我",
+                             "source": {"bookSourceUrl": "https://x",
+                                        "searchUrl": "https://x/s?q=k"}}))
         self.assertTrue(out["fixed"])
         self.assertEqual(out["fields"], [])
         self.assertEqual(out["source"], patched)
@@ -187,7 +194,8 @@ class NoMaterialWebviewFixTests(unittest.TestCase):
             with self.assertRaises(HTTPException) as raised:
                 asyncio.run(agent_loop_job.run_agent_loop_job(
                     "job1", st,
-                    {"debug_job_id": "dbg1", "step": "search", "fields": []}))
+                    {"debug_job_id": "dbg1", "step": "search", "fields": [],
+                     "source": {"bookSourceUrl": "https://x"}}))
         self.assertEqual(raised.exception.status_code, 400)
         self.assertIn("没有页面材料", str(raised.exception.detail))
 
@@ -283,7 +291,8 @@ class AttemptsRecordTests(unittest.TestCase):
              mock.patch("core.agent_loop._candidates_for_ai", return_value=[]):
             out = asyncio.run(agent_loop_job.run_agent_loop_job(
                 "job1", _store(),
-                {"debug_job_id": "dbg1", "step": "bookUrl", "fields": ["author"]}))
+                {"debug_job_id": "dbg1", "step": "bookUrl", "fields": ["author"],
+                 "source": dict(SOURCE)}))
         a = out["attempts"]["author"]
         self.assertTrue(a["tried"], "失败的候选要留在尝试记录里")
         self.assertEqual(a["tried"][0]["rule"], "class.x@text")

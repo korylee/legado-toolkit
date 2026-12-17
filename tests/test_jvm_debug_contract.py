@@ -855,20 +855,31 @@ class TestSettleFactsParity(unittest.TestCase):
 
     def test_producer_writes_the_keys_we_read(self):
         debug = (self.SERVICE / "DebugService.kt").read_text(encoding="utf-8")
-        for key in ('"shadow_last_settled"', '"shadow_settle_samples"'):
+        for key in ('"shadow_last_settled"', '"shadow_settle_samples"',
+                    '"shadow_last_settle_reason"', '"shadow_settle_idle_ms"'):
             self.assertIn(key, debug, "侧车没写 %s——Python 侧会静默读不到" % key)
         shadow = (self.SERVICE / "ShadowBackstageWebView.kt").read_text(encoding="utf-8")
-        self.assertIn("lastSettled.set(", shadow)
+        for key in ("lastSettled.set(", "lastSettleReason.set(",
+                    "lastSettleIdleMs.set("):
+            self.assertIn(key, shadow)
         bridge = (self.SERVICE / "BrowserBridge.kt").read_text(encoding="utf-8")
-        # 判据本身：只比**地址集合**（张数相同也分辨得出来），不背占位图词表
-        self.assertIn("PAGE_IMAGE_FINGERPRINT_EXPR", bridge)
+        # 判据本身：DOM 静默 + readyState + 资源完成计数，不再比图片地址指纹
+        self.assertIn("PAGE_QUIET_INSTALL_EXPR", bridge)
+        self.assertIn("PAGE_QUIET_STATE_EXPR", bridge)
+        self.assertIn("MutationObserver", bridge)
+        self.assertIn("performance.getEntriesByType('resource')", bridge)
         self.assertIn("val settled: Boolean = true", bridge)
+        self.assertIn("val settleReason: String", bridge)
+        self.assertIn("val settleIdleMs: Long", bridge)
 
     def test_consumer_keeps_the_three_states_apart(self):
         """读侧：缺键必须落 `None`，不许补成 True/False。"""
         text = self.JVM_DEBUG.read_text(encoding="utf-8")
-        self.assertIn('"shadow_last_settled" in meta', text,
-                      "读侧没有「键在不在」那道闸——缺键会被补成一个结论")
+        for key in ('"shadow_last_settled" in meta',
+                    '"shadow_last_settle_reason" in meta',
+                    '"shadow_settle_idle_ms" in meta'):
+            self.assertIn(key, text,
+                          "读侧没有「键在不在」那道闸——缺键会被补成一个结论")
         self.assertIn('out["settled"] = (bool(', text)
 
 

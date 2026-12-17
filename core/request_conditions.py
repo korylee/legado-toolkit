@@ -75,7 +75,7 @@ def header_option_candidates(entries: Any) -> List[OptionCandidate]:
 
 
 def webview_candidate(evidence: str = "需渲染", cost: int = 20) -> OptionCandidate:
-    """渲染候选：apply_request_options(scope="url") 会复用 core.autofill 的 webView 改写。"""
+    """渲染候选：apply_request_options(scope="url") 会复用 core.url_rules 的 webView 改写。"""
     return OptionCandidate(options={"webView": True}, scope="url", evidence=evidence, cost=cost)
 
 
@@ -116,7 +116,7 @@ def apply_request_options(source: Dict[str, Any], stage: str, options: Dict[str,
                           *, scope: str = "url") -> Dict[str, Any]:
     """把一组请求选项落到源上（唯一写入口，不含复核）。
 
-    scope=url：落到「这一步的 URL 规则」的选项里。webView 复用 core.autofill.patch_url_rule；
+    scope=url：落到「这一步的 URL 规则」的选项里（落点由 core.url_rules.resolve_url_rule 定）。webView 复用 core.url_rules.patch_url_rule；
       其它键（charset/method/body…）用 core.urls.ensure_option，仅支持字面量 URL 模板
       （取值规则形态的通用选项暂不支持，返回原因，不瞎改）。
     scope=source：选项即请求头字典，并进源级 header（复用 core.fetch.merge_header_text）。
@@ -146,15 +146,16 @@ def apply_request_options(source: Dict[str, Any], stage: str, options: Dict[str,
     if scope != "url":
         return _rejected("", "", "未知作用域：%s" % scope)
 
-    from core.autofill import (patch_url_rule, rule_path_value, set_rule_path_value,
-                               webview_rule_is_literal, webview_rule_path)
+    from core.url_rules import (patch_url_rule, resolve_url_rule,
+                               set_rule_path_value)
     from core.urls import ensure_option
 
-    path = webview_rule_path(source, stage)
-    if not path:
-        return _rejected("", "", "这一步的页面地址不是由它自己的 URL 规则产出的，没有可挂的位置")
-    before = rule_path_value(source, path)
-    literal = webview_rule_is_literal(stage)
+    resolved = resolve_url_rule(source, stage)
+    if not resolved.path:
+        return _rejected("", "", resolved.reason)
+    path = resolved.path
+    before = resolved.value
+    literal = resolved.literal
 
     if set(opts) == {"webView"}:
         after, shape, why = patch_url_rule(before, literal=literal)
@@ -215,6 +216,7 @@ class FailureEvidence:
     step: Dict[str, Any] = field(default_factory=dict)
     page_layer: Optional[Dict[str, Any]] = None
     material_kind: str = ""
+    material_verdict: str = ""
     page_error: str = ""
     rendered: Optional[bool] = None
     render_reason: str = ""
@@ -236,7 +238,7 @@ def classify_failure(ev: FailureEvidence) -> Tuple[str, str, Dict[str, Any]]:
     page_layer = ev.page_layer if isinstance(ev.page_layer, dict) else {}
     detail = str(step.get("detail") or step.get("reason") or step.get("error") or "")
     verdict = str(step.get("verdict") or "")
-    pv = material_verdict(page_layer, ev.material_kind)
+    pv = str(ev.material_verdict or "") or material_verdict(page_layer, ev.material_kind)
     evidence: Dict[str, Any] = {"verdict": verdict, "material": pv}
 
     if pv == VERDICT_BLOCKED:

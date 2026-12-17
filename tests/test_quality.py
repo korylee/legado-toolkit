@@ -421,6 +421,18 @@ class StaticMisconfigTests(unittest.TestCase):
         })
         self.assertEqual([n for n in notes if "webJs" in n], [])
 
+    def test_webview_on_book_url_and_next_content_url_is_clean(self):
+        """URL 规则全集来自 `core.url_rules.URL_RULES`：`bookUrl` 与 `nextContentUrl` 也算。"""
+        for rule in (
+            {"ruleSearch": {"bookUrl": 'tag.a@href##$##,{"webView":true}'}},
+            {"ruleContent": {"nextContentUrl": 'tag.a@href##$##,{"webView":true}'}},
+        ):
+            with self.subTest(rule=rule):
+                notes = Q.static_misconfig_notes({
+                    **rule, "ruleContent": {**rule.get("ruleContent", {}), "webJs": "return 1"},
+                })
+                self.assertEqual([n for n in notes if "webJs" in n], [])
+
     def test_webjs_without_webview_on_chapter_url_still_warns(self):
         """反向断言：`chapterUrl` 没开 webView 时**仍要提醒**。
 

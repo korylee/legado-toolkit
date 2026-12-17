@@ -24,13 +24,13 @@ from core.agent_actions import fix_kinds, probe_kinds
 #: 规则空才是主动作（#24③ 的「全局前置」语义是「规则没写，跑调试也读不出东西」）。
 GAP_CODES = (
     "no_engine",  # 还没有真实引擎结果：后面的判断都无从谈起
+    "render_unsettled",  # 渲染结果还没稳定：观测不完整，只提示等待/重试
     "rule_missing",  # 规则为空：跑过之后它就是第一优先
     "page_not_recorded",  # 引擎没为这一步记录页面
     "no_url",  # 引擎没请求这一步的页面，也没有可用的章节链接
     "page_fetch_missing",  # 页面没抓回来
     "webview_unsupported",  # 这一段走的 WebView 能力本机没覆盖：拿不到材料，不是规则错
     "request_condition",  # 编码/渲染/拦截类请求条件失败：换请求条件再复核
-    "no_wanted_nodes",  # 这一页没有目标这类节点（改选择器没用）
     "runtime_missing",  # 动态层 + 本机引擎，缺运行时材料
     "no_hit",  # 规则在这份页面上一条都没选中
     "fail_content",  # 取到了值但判定不达标
@@ -46,21 +46,12 @@ FIX_KINDS = fix_kinds()
 FIX_TARGETS = ("rule", "selector", "layer", "login")
 #: 取证通道（权威来源同上：`core/agent_actions.probe_kinds`）
 PROBE_KINDS = probe_kinds()
-#: AI 提议的材料形状：喂错材料等于让它在错的东西上生成
-MATERIAL_KINDS = {
-    "L1": "page_html",
-    "L2": "runtime_dom",
-    "L3": "runtime_object",
-    "L4": "network_shape",
-    "L5": "session",
-}
 
 #: 需要先取证取材料的缺口：本机引擎拿不到运行时材料的那些
 _PROBE_GAPS = frozenset(
     (
         "no_url",
         "page_fetch_missing",
-        "no_wanted_nodes",
         "runtime_missing",
         "webview_unsupported",
         "unknown",
@@ -93,7 +84,11 @@ def _decision_gaps(context: Mapping[str, Any]) -> List[Dict[str, Any]]:
     def add(code: str) -> None:
         gaps.append({"code": code})
 
+    # 渲染未稳定 = 观测不完整：只提示等待/重试，绝不下「没有节点」或「要改规则」结论。
+    unsettled = context.get("render_settled") is False
     rule_empty = target.get("rule_empty") is True
+    if unsettled:
+        add("render_unsettled")
     if rule_empty:
         add("rule_missing")
     if not engine_ran:
@@ -116,9 +111,12 @@ def _decision_gaps(context: Mapping[str, Any]) -> List[Dict[str, Any]]:
     # 二次推断——它已经有自己的缺口 `runtime_missing`，否则两个判据会互相遮蔽。
     unsure = str(context.get("page_unsure") or "")
     page_layer = {"layer": "", "unsure": unsure} if (not layer and unsure) else None
+    material_verdict = str(context.get("material_verdict") or "")
     _gap, _kind, _ev = classify_failure(FailureEvidence(
         step=dict(step),
         page_layer=page_layer,
+        material_kind=str(context.get("material_kind") or ""),
+        material_verdict=material_verdict,
         rendered=(context.get("page_rendered")
                   if isinstance(context.get("page_rendered"), bool) else None),
         render_reason=str(context.get("render_reason") or ""),
@@ -131,22 +129,31 @@ def _decision_gaps(context: Mapping[str, Any]) -> List[Dict[str, Any]]:
         # 这一段撞了本机没覆盖的 WebView 能力边界，本机引擎**跑不了**它：给取证提示，
         # 不给「改规则」。与上面同族——判据只认显式给的事实（读不到 ≠ 有，见文件头约定）
         add("webview_unsupported")
-    if context.get("has_wanted") is False:
-        add("no_wanted_nodes")
-    if (
-        channel == "jvm"
-        and step.get("verdict") == "unknown"
-        and layer not in ("", "L1")
-    ):
-        add("runtime_missing")
-    if not rule_empty:
-        # 取值类缺口只看引擎给的事实：取到 0 条 = 规则没选中任何节点；取到了但判不达标 =
-        # 问题在内容。**`values_count` 缺失时不给这两档**——没给的事实不当成 0
-        # （AGENTS #12），否则「这一步还没跑到取值」会被说成「一条都没选中」。
-        verdict = str(step.get("verdict") or "")
-        values_raw = step.get("values_count")
-        if verdict in ("fail", "unknown") and values_raw is not None:
-            add("no_hit" if int(values_raw or 0) == 0 else "fail_content")
+    if not unsettled:
+        if (
+            channel == "jvm"
+            and step.get("verdict") == "unknown"
+            and layer not in ("", "L1")
+            and material_verdict != "readable"
+        ):
+            add("runtime_missing")
+        if not rule_empty:
+            # 取值类缺口只看引擎给的事实：取到 0 条 = 规则没选中任何节点；取到了但判不达标 =
+            # 问题在内容。**`values_count` 缺失时不给这两档**——没给的事实不当成 0
+            # （AGENTS #12），否则「这一步还没跑到取值」会被说成「一条都没选中」。
+            verdict = str(step.get("verdict") or "")
+            values_raw = step.get("values_count")
+            stage_unusable = step.get("stage_usable") is False
+            if verdict in ("fail", "unknown") and values_raw is not None:
+                add("no_hit" if int(values_raw or 0) == 0 else "fail_content")
+            elif stage_unusable:
+                # `segment_usable` 说这一段没有产出可用结果（即使引擎 verdict=pass）。
+                # 条数读不到时**不伪造 0**（AGENTS #12）：给 fail_content（段产出不可用），
+                # 不落到 `no_hit` 那句「一条都没选中」。
+                if values_raw is None:
+                    add("fail_content")
+                else:
+                    add("no_hit" if int(values_raw or 0) == 0 else "fail_content")
     if not gaps and step.get("stale") is True:
         add("stale")
     if not gaps and step.get("verdict") == "unknown":
@@ -182,12 +189,21 @@ def _fix_for(
         return {"kind": "edit_rule", "target": "rule"}
     if code == "no_engine":
         return {"kind": "run_debug"}
-    if code in ("no_wanted_nodes", "runtime_missing"):
+    if code == "render_unsettled":
+        return {"kind": "rerun"}
+    if code == "runtime_missing":
         return _layer_fix(layer)
     if code == "request_condition":
         # 确定性修复：按失败种类换请求条件（charset/webView/请求头），
         # 由修复任务复核通过后才把补丁交回草稿（`backend/jobs/repair_job.py`）。
         return {"kind": "autofix"}
+    if code in ("no_hit", "fail_content"):
+        step = _mapping(context.get("step"))
+        if (step.get("stage_usable") is False
+                and str(context.get("material_verdict") or "") == "readable"):
+            # 材料可读、不是请求条件/渲染/拦截缺口，但这一段没产出可用结果：
+            # 规则本身要按这一段重新生成（不是继续调猜选择器）。
+            return {"kind": "regenerate_stage"}
     if code == "no_hit":
         rule = _first_candidate_rule(context)
         if rule:
@@ -214,9 +230,21 @@ def _probe_for(code: str, channel: str,
     return None
 
 
-def ai_slot(context: Mapping[str, Any], layer: str) -> Dict[str, Any]:
+def _material_supported(context: Mapping[str, Any]) -> bool:
+    """这份材料能不能交给模型写规则（按材料种类与判定，不按层码）。"""
+    from core.material import INTENT_CONTENT, blocked_next
+    from core.page_layer import VERDICT_BLOCKED, VERDICT_NEEDS_RENDER
+
+    material_kind = str(context.get("material_kind") or "")
+    verdict = str(context.get("material_verdict") or "")
+    if verdict in (VERDICT_BLOCKED, VERDICT_NEEDS_RENDER):
+        return False
+    return not blocked_next(material_kind, INTENT_CONTENT)
+
+
+def ai_slot(context: Mapping[str, Any]) -> Dict[str, Any]:
     """AI 补足资格：只看材料，与「层判得对不对」无关。"""
-    material = MATERIAL_KINDS.get(layer, "page_html")
+    material = str(context.get("material_kind") or "")
     signals = _mapping(context.get("signals"))
     target = _mapping(context.get("target"))
     step = _mapping(context.get("step"))
@@ -224,6 +252,8 @@ def ai_slot(context: Mapping[str, Any], layer: str) -> Dict[str, Any]:
     def off(reason_code: str, kind: str = "") -> Dict[str, Any]:
         return {"eligible": False, "reason_code": reason_code, "material_kind": kind}
 
+    if context.get("render_settled") is False:
+        return off("render_unsettled", material)
     if target.get("rule_empty") is True:
         return off("rule_missing")
     if signals.get("can_suggest") is False:
@@ -234,7 +264,7 @@ def ai_slot(context: Mapping[str, Any], layer: str) -> Dict[str, Any]:
         return off("no_model", material)
     if step.get("stale") is True:
         return off("stale", material)
-    if layer and layer != "L1":
+    if not _material_supported(context):
         return off("material_mismatch", material)
     return {"eligible": True, "reason_code": "", "material_kind": material}
 
@@ -290,7 +320,7 @@ def build_plan(
         "fix": _fix_for(gap["code"], layer, context) if gap else None,
         "probe": probe,
         "probe_reason": probe_reason,
-        "ai": ai_slot(context, layer),
+        "ai": ai_slot(context),
         "action": str(route.get("action") or ""),
         "reason_code": str(route.get("reason_code") or ""),
         "reason": str(route.get("reason") or ""),
