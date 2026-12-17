@@ -28,9 +28,8 @@ export const JOB_PHASE_TEXT = {
   cancel_requested: "正在取消",
   finished: "已结束",
   starting: "正在拉起引擎",
+  assisting: "AI 补全中",
 };
-
-import { STEP_LABELS } from "./steps.js";
 
 export const FIELD_STATE_TEXT = {
   // 终态码由后端 `stage_pipeline.field_states` 给：verified / empty / unverified / no_rule / blocked。
@@ -57,16 +56,10 @@ export function jobPhaseText(phase) {
   return JOB_PHASE_TEXT[String(phase || "")] || String(phase || "");
 }
 
-/** 任务相位：agent_loop 不套引擎相位，其余按码取词。 */
+/** 任务相位取词。 */
 export function displayJobPhase(row) {
   const phase = String((row && row.phase) || "");
-  const kind = String((row && row.kind) || "");
-  // agent_loop 不走 JVM lane：queued/starting 是引擎任务的相位，不能套到 AI 补全上
-  if (!phase || kind === "agent_loop") return "";
-  if (kind === "regenerate_stage") {
-    const word = STEP_LABELS[phase];
-    return word ? `AI 补全${word}` : jobPhaseText(phase);
-  }
+  if (!phase) return "";
   return jobPhaseText(phase);
 }
 

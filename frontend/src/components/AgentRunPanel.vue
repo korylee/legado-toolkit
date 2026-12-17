@@ -1,6 +1,6 @@
 <!--
   AI 补全明细的主体：身份一行、结论概况、逐字段终态 + 证据 + 一个动作、模型调用账。
-  由任务明细弹窗（TaskDetailDialog）在 kind=agent_loop 时挂。
+  由任务明细弹窗（TaskDetailDialog）在 kind=stage_assistant 时挂。
 
   状态从**这条任务自己的观测帧**算（取词与四态判据在 `utils/agentRun`，唯一一份），
   不走 `useAgentRun` 单例：那一份是「当前这一轮」，它的职责是落输入框——而弹窗能打开
@@ -40,7 +40,8 @@ const started = computed(
 const stepLabel = computed(() => {
   const code =
     (started.value && started.value.stage) ||
-    (props.detail && props.detail.result && props.detail.result.step) ||
+    (props.detail && props.detail.result
+      && (props.detail.result.stage || props.detail.result.step)) ||
     "";
   return STEP_LABELS[code] || code;
 });

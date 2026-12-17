@@ -486,7 +486,7 @@ def run_loop_sync(
     material_facts: Optional[Dict[str, Any]] = None,
     keyword: str = "",
 ) -> Dict[str, Any]:
-    """:func:`run_loop` 的同步版：端点（``/agent-loop`` 走线程池，避免
+    """:func:`run_loop` 的同步版：端点（``/stage-assistant`` 走任务线程，避免
     rule_try 的同步调用卡住事件循环）与测试共用这一份判据。"""
     return asyncio.run(
         run_loop(

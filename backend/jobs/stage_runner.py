@@ -46,6 +46,7 @@ class StageRun:
     start: str = ""
     unverified: bool = False
     fail_codes: List[str] = field(default_factory=list)
+    budget: Dict[str, Any] = field(default_factory=dict)
 
 
 async def prepare_engine(job_id: str, run_dir: pathlib.Path) -> Dict[str, Any]:
@@ -290,11 +291,18 @@ async def run_stage(
     cookie: str = "",
     proxy: str = "",
     retries: int = STAGE_RETRIES,
+    initial_result: Optional[Dict[str, Any]] = None,
+    rejected: Optional[List[Dict[str, Any]]] = None,
+    wants: Optional[List[str]] = None,
+    on_phase: Optional[Any] = None,
+    on_llm: Optional[Any] = None,
 ) -> StageRun:
     """执行一段：材料 → 补全 → 落规则 → 引擎复跑验收（失败带负样本重试）→ 落 webView/头。
 
     ``replace_existing=True``：先清掉该段旧规则字段再补全，所有必需字段重新提议；
     旧规则上的 URL 选项继承到新规则。返回不改数据库。
+    ``initial_result`` 给定时第一次材料从该调试结果取（不再重跑一次引擎取材料）；
+    ``on_phase(code, **data)`` 收统一进度阶段码（文案在消费侧）。
     """
     original_source = copy.deepcopy(source or {})
     working = (clear_stage_rules(original_source, stage)
@@ -303,6 +311,16 @@ async def run_stage(
 
     def _rule_text() -> str:
         return str((working.get("ruleContent") or {}).get("content") or "")
+
+    phase_state = {"round": 1}
+    budget: Dict[str, Any] = {}
+
+    def _emit_phase(code: str, **data: Any) -> None:
+        if on_phase is not None:
+            try:
+                on_phase(code, attempt=phase_state["round"], **data)
+            except Exception:
+                pass
 
     def _fail(reason: str, rows: Optional[List[Dict[str, Any]]] = None,
               result: Optional[Dict[str, Any]] = None, *,
@@ -318,7 +336,8 @@ async def run_stage(
         return StageRun(stage=stage, ok=False, reason=final, source=working,
                         result=dict(result or {}), rows=rows_list,
                         fields=stage_pipeline.field_states(rows_list),
-                        unverified=unverified, fail_codes=fail_codes)
+                        unverified=unverified, fail_codes=fail_codes,
+                        budget=dict(budget))
 
     material: Optional[stage_pipeline.StageMaterial] = None
 
@@ -329,8 +348,10 @@ async def run_stage(
                                stage_pipeline.StageMaterial]:
         mat = material
         if mat is None:
+            _emit_phase("reading_material")
             mat = await stage_pipeline.read_material(
-                working, start, stage, timeout, job_id, run_dir, evidence,
+                working, start, stage, timeout, job_id, run_dir,
+                evidence if evidence is not None else rejected,
                 result=result,
                 guard_html=guard_html if stage == "toc" else "",
                 cookie=cookie, proxy=proxy)
@@ -338,13 +359,14 @@ async def run_stage(
             mat = mat._replace(
                 source=working,
                 rejected=(evidence if evidence is not None else mat.rejected))
-        fill = await stage_pipeline.plan_stage(mat)
+        _emit_phase("proposing_rules")
+        fill = await stage_pipeline.plan_stage(mat, wants=wants, on_llm=on_llm)
         if replace_existing:
             fill = _inherit_fill_options(fill, stage, original_source)
         return fill, mat
 
     try:
-        fill, material = await _plan()
+        fill, material = await _plan(result=initial_result)
     except Exception as exc:  # 原因要走到界面（AGENTS #4）
         return _fail("%s 段补全没跑成：%s: %s"
                      % (stage, type(exc).__name__, str(exc)[:160]))
@@ -394,18 +416,20 @@ async def run_stage(
     render_probed = False
 
     def _take(fill_now: stage_pipeline.StageFill) -> None:
-        nonlocal result, rows, fill_reason, provisional, alternatives, needs_webview
+        nonlocal result, rows, fill_reason, provisional, alternatives, needs_webview, budget
         result = dict(fill_now.result or {})
         rows = list(fill_now.rows or [])
         fill_reason = str(fill_now.reason or "")
         provisional = bool(fill_now.provisional)
         alternatives = tuple(fill_now.alternatives or ())
         needs_webview = bool(needs_webview or fill_now.needs_webview)
+        budget = dict(fill_now.budget or {})
 
     _take(fill)
 
     def _apply_rows() -> str:
         nonlocal working, start
+        _emit_phase("applying_rules")
         working = stage_pipeline._apply_rules(working, stage, rows)
         run_events.append_state(run_dir, 'stage', 'running', stage=stage,
                                 action='rules_applied',
@@ -450,6 +474,7 @@ async def run_stage(
 
     async def _check(rows_now: List[Dict[str, Any]]
                      ) -> Tuple[Dict[str, Any], bool, str, bool]:
+        _emit_phase("verifying")
         checked = await stage_pipeline._debug_once(
             working, start, stage, timeout, job_id, run_dir,
             cookie=cookie, proxy=proxy)
@@ -498,6 +523,8 @@ async def run_stage(
     for retry_round in range(1, int(retries)):
         if ok:
             break
+        phase_state["round"] = retry_round + 1
+        _emit_phase("retrying", detail_code="engine_failed")
         evidence = stage_pipeline._rejected_evidence(stage, rows, result)
         run_events.append_state(
             run_dir, 'stage', 'running', stage=stage, action='retry',
@@ -609,4 +636,4 @@ async def run_stage(
                     provisional=provisional, alternatives=alternatives,
                     content_outcome=content_outcome, header_apply=header_apply,
                     step_url=step_url, needs_webview=needs_webview,
-                    start=start)
+                    start=start, budget=dict(budget))

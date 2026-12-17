@@ -34,6 +34,8 @@ ENTITY_STATES: Dict[str, frozenset] = {
     "chunk": frozenset({"running", "done", "failed", "stalled"}),
     "debug": frozenset({"running", "line", "done", "failed"}),
     "login_check": frozenset({"running", "done", "failed"}),
+    #: 阶段助手对外进度（`data.code` 给阶段码，文案在消费侧）
+    "assistant": frozenset({"running", "done", "failed"}),
 }
 
 

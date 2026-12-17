@@ -107,8 +107,11 @@ _JOB_LIGHT_COLUMNS = (
     # 按源找「最近一次调试」——编辑页要用它的页面材料做快验，而 `result_json` 上百 KB，
     # 逐条 `get_job` 去解析等于让一次查询拖着几十份大对象。
     # 它**不是**归一化过的（AGENTS #5）：比对时两侧都要走 `_normalize_url`。
-    " json_extract(%s, '$.source.bookSourceUrl') AS source_url_raw"
-    % ((_VALID_RESULT,) * 6 + (_VALID_PAYLOAD,) * 4)
+    " json_extract(%s, '$.source.bookSourceUrl') AS source_url_raw,"
+    # 阶段助手/调试关联：刷新后把在跑或刚完成的助手任务挂回对应步骤（仍是零解析投影）
+    " COALESCE(json_extract(%s, '$.stage'), json_extract(%s, '$.step')) AS subject_stage,"
+    " json_extract(%s, '$.debug_job_id') AS subject_debug_job_id"
+    % ((_VALID_RESULT,) * 6 + (_VALID_PAYLOAD,) * 7)
 )
 DB_NAME = "sources.sqlite3"
 

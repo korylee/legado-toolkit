@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""阶段执行共用层（`backend.jobs.stage_runner`）与编辑页重新生成任务（`regenerate_stage`）。
+"""阶段执行共用层（`backend.jobs.stage_runner`）与阶段助手任务（`stage_assistant`）。
 
 钉住两条关键契约：
   - `replace_existing=True` 先清掉本段旧规则再补全，旧规则上的 URL 选项要继承；
   - 快验 `verified=True` 不算数：每一段都必须由引擎复跑 + `segment_usable` 验收；
-  - 重新生成任务只以当前草稿源为种子、只对目标段执行，并且只有验收通过才返回源。
+  - 阶段助手只以当前草稿源为种子、只对目标段执行，并且只有验收通过才返回源。
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from unittest import mock
 
 from fastapi import HTTPException
 
-from backend.jobs import regenerate_stage_job, stage_pipeline, stage_runner
+from backend.jobs import stage_assistant_job, stage_pipeline, stage_runner
 
 
 def _material(source, url, stage, job_id, run_dir):
@@ -62,7 +62,7 @@ class StageRunnerTests(unittest.TestCase):
             seen["read"].append(copy.deepcopy(source))
             return _material(source, url, stage, job_id, run_dir)
 
-        async def _plan(_material):
+        async def _plan(_material, **kw):
             return fill
 
         async def _debug(source, url, stage, timeout, job_id, run_dir, **kw):
@@ -114,7 +114,7 @@ class StageRunnerTests(unittest.TestCase):
                         rejected=None, **kw):
             return _material(source, url, stage, job_id, run_dir)
 
-        async def _plan(_material):
+        async def _plan(_material, **kw):
             return fill
 
         async def _debug(source, url, stage, timeout, job_id, run_dir, **kw):
@@ -155,7 +155,7 @@ class StageRunnerTests(unittest.TestCase):
                         rejected=None, **kw):
             return _material(source, url, stage, job_id, run_dir)
 
-        async def _plan(mat):
+        async def _plan(mat, **kw):
             seen["plans"].append(mat)
             if mat.rendered:
                 return stage_pipeline.StageFill(_toc_result(), rows_rendered, "")
@@ -204,7 +204,7 @@ class StageRunnerTests(unittest.TestCase):
                         rejected=None, **kw):
             return _material(source, url, stage, job_id, run_dir)
 
-        async def _plan(mat):
+        async def _plan(mat, **kw):
             rows = [{"field": "chapter_list", "rule": "sel-%s" % mat.rendered}]
             return stage_pipeline.StageFill(_toc_result(), rows, "")
 
@@ -253,7 +253,7 @@ class StageRunnerTests(unittest.TestCase):
                         rejected=None, **kw):
             return _material(source, url, stage, job_id, run_dir)
 
-        async def _plan(_material):
+        async def _plan(_material, **kw):
             return fill
 
         async def _debug(source, url, stage, timeout, job_id, run_dir, **kw):
@@ -279,9 +279,9 @@ class StageRunnerTests(unittest.TestCase):
         self.assertEqual(captured["stage"], "toc")
         self.assertEqual(captured["toc_url"], "https://example.com/book/1")
 
-    def test_regenerate_stage_uses_draft_source_and_only_returns_accepted_source(self):
-        from backend.api.rules import regenerate_stage
-        from backend.schemas import RegenerateStageRequest
+    def test_stage_assistant_route_uses_draft_source_and_only_returns_accepted_source(self):
+        from backend.api.rules import stage_assistant
+        from backend.schemas import StageAssistantRequest
 
         draft = {
             "bookSourceUrl": "https://example.com", "bookSourceType": 2,
@@ -290,25 +290,31 @@ class StageRunnerTests(unittest.TestCase):
         submitted = {}
 
         def fake_submit(kind, payload=None, **kw):
-            submitted.update({"kind": kind, "payload": payload or {}})
-            return "rw-job"
+            submitted.update({"kind": kind, "payload": payload or {}, "kw": kw})
+            return "sa-job"
 
         with mock.patch("backend.api.rules.runner.submit", side_effect=fake_submit):
-            out = asyncio.run(regenerate_stage(RegenerateStageRequest(
+            out = asyncio.run(stage_assistant(StageAssistantRequest(
                 source=draft, stage="toc", debug_job_id="dbg1", timeout=5)))
             with self.assertRaises(HTTPException) as raised:
-                asyncio.run(regenerate_stage(RegenerateStageRequest(
+                asyncio.run(stage_assistant(StageAssistantRequest(
                     source=draft, stage="nope", debug_job_id="dbg1")))
-        self.assertEqual(out.get("job_id"), "rw-job")
+        self.assertEqual(out.get("job_id"), "sa-job")
         self.assertEqual(raised.exception.status_code, 400)
-        self.assertEqual(submitted["kind"], "regenerate_stage")
+        self.assertEqual(submitted["kind"], "stage_assistant")
+        self.assertEqual(submitted["kw"].get("lane"), "jvm")
         payload = submitted["payload"]
         self.assertEqual(payload["source"], draft)
         self.assertEqual(payload["stage"], "toc")
-        self.assertIs(payload["replace_existing"], True)
+        self.assertNotIn("replace_existing", payload, "模式由后端按事实决定")
 
-        result_json = json.dumps({"steps": [
-            {"name": "toc", "url": "https://example.com/book/1"}]})
+        result_json = json.dumps({
+            "steps": [{"name": "toc", "page_id": "detail", "verdict": "fail",
+                       "url": "https://example.com/book/1", "structured": {}}],
+            "pages": [{"id": "detail", "url": "https://example.com/book/1",
+                       "html": "<html><ul class='ch'><li>1</li></ul></html>",
+                       "page_layer": {"layer": "L1"}}],
+        })
 
         class _St:
             def get_job(self, _job_id):
@@ -332,16 +338,14 @@ class StageRunnerTests(unittest.TestCase):
                                          reason="验不过：没有取到章节")
 
         with tempfile.TemporaryDirectory() as tmp:
-            run_dir = pathlib.Path(tmp) / "rw"
-            with mock.patch.object(regenerate_stage_job, "run_dir_of",
-                                   return_value=run_dir), \
-                 mock.patch.object(regenerate_stage_job, "prepare_engine",
-                                   new=mock.AsyncMock(return_value={"outcome": "ready"})), \
-                 mock.patch.object(regenerate_stage_job, "run_stage", side_effect=_run_stage):
-                ok_out = asyncio.run(regenerate_stage_job.run_regenerate_stage_job(
-                    "rw1", _St(), payload))
-                bad_out = asyncio.run(regenerate_stage_job.run_regenerate_stage_job(
-                    "rw2", _St(), payload))
+            run_dir = pathlib.Path(tmp) / "sa"
+            with mock.patch.object(stage_assistant_job, "run_dir_of",
+                                   return_value=run_dir),                  mock.patch.object(stage_assistant_job.stage_runner, "run_stage",
+                                   side_effect=_run_stage):
+                ok_out = asyncio.run(stage_assistant_job.run_stage_assistant_job(
+                    "sa1", _St(), payload))
+                bad_out = asyncio.run(stage_assistant_job.run_stage_assistant_job(
+                    "sa2", _St(), payload))
 
         first = calls[0]
         self.assertEqual(first["stage"], "toc")
@@ -352,13 +356,16 @@ class StageRunnerTests(unittest.TestCase):
         self.assertIn("User-Agent", json.loads(first["source"]["header"]))
         self.assertEqual(first["cookie"], "sid=1")
         self.assertEqual(first["proxy"], "http://p.test")
-        self.assertIs(first["replace_existing"], True)
+        self.assertIs(first["replace_existing"], True,
+                      "旧规则不可用 + 材料可读 → 整段替换")
         self.assertTrue(ok_out["ok"])
+        self.assertEqual(ok_out["stage"], "toc")
         self.assertEqual(ok_out["source"]["ruleToc"]["chapterList"], "ul.ch > li")
+        self.assertTrue(any(c["path"] == "ruleToc.chapterList"
+                            for c in ok_out["changes"]))
         self.assertFalse(bad_out["ok"])
         self.assertIn("没有取到章节", bad_out["reason"])
         self.assertNotIn("source", bad_out)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -131,7 +131,7 @@ const stripText = computed(() => {
 /** 当前（或最近一次）运行的明细指向哪一个任务。 */
 function currentDetailTarget() {
     if (running.value) return ["jvm_debug", String(runId.value || "")];
-    if (aiRunning.value) return ["agent_loop", String(agent.jobId.value || "")];
+    if (aiRunning.value) return ["stage_assistant", String(agent.jobId.value || "")];
     if (generating.value) return ["generate_source", genJobId.value];
     const l = lastRun.value || {};
     return [l.kind, l.id];
@@ -163,7 +163,7 @@ watch([running, runId], ([on, id]) => {
     if (on && id) openDetailNow("jvm_debug", id);
 });
 watch([aiRunning, () => agent.jobId.value], ([on, id]) => {
-    if (on && id) openDetailNow("agent_loop", id);
+    if (on && id) openDetailNow("stage_assistant", id);
 });
 
 function onGenStarted(id) {
@@ -201,7 +201,7 @@ watch(running, (v, old) => {
 });
 watch(aiRunning, (v, old) => {
     if (old && !v && agent.jobId.value)
-        void snapshotTerminal("agent_loop", agent.jobId.value);
+        void snapshotTerminal("stage_assistant", agent.jobId.value);
 });
 
 /** 字段写入的唯一入口：规则页签拿它当 `updateField`（AI 建议值与 AI 补全落框都走这里） */

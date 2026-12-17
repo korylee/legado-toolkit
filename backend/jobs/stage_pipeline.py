@@ -45,6 +45,8 @@ class StageFill(NamedTuple):
     provisional: bool = False
     #: toc 其余已通过引擎的候选规则（正文失败时回退）。
     alternatives: Tuple[List[Dict[str, Any]], ...] = ()
+    #: 这一轮模型调用的预算/停止原因（`core.agent_loop` 的 `budget`；确定性路径为空）。
+    budget: Optional[Dict[str, Any]] = None
 
 
 class StageMaterial(NamedTuple):
@@ -914,12 +916,13 @@ async def _fill_model(st: _Stage, *, on_event: Optional[Callable[..., None]] = N
                 seen.append(why)
         reason = "；".join(seen)
     # webJs 是正文在页面运行时求值的唯一入口；Legado 只有 URL 规则带 webView 才执行它。
-    # 这个事实由 StageFill 统一交给 job 处理，别在 agent_loop_job 再按字段判一次。
+    # 这个事实由 StageFill 统一交给 job 处理，别在具体 job 再按字段判一次。
     needs_webview = stage == "content" and any(
         str(r.get("field") or "") == "webJs" and str(r.get("rule") or "").strip()
         for r in rows)
     return StageFill(st.result2, rows, reason, verified=bool(derived_ok),
-                     needs_webview=needs_webview)
+                     needs_webview=needs_webview,
+                     budget=(out.get("budget") or {}))
 
 
 

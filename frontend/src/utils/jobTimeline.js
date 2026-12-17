@@ -27,6 +27,15 @@ const ENGINE_STAGE_TEXT = {
   queue_wait: "等待空闲引擎",
 };
 
+const ASSISTANT_PHASE_TEXT = {
+  starting: "准备中",
+  reading_material: "读取页面材料",
+  proposing_rules: "生成规则候选",
+  applying_rules: "写入规则",
+  verifying: "引擎验收",
+  retrying: "重试",
+};
+
 const secText = (v) => (v != null ? `${v} 秒` : "");
 
 const JOB_EVENT_TEXT = {
@@ -40,10 +49,10 @@ const JOB_EVENT_TEXT = {
     },
     failed: (d) => ({ text: `调试中止${d.reason ? "：" + String(d.reason).replace(/^本机调试：/, "") : ""}`, tone: "error" }),
   },
-  agent_loop: {
+  stage_assistant: {
     running: () => ({ text: "AI 补全进行中", tone: "info" }),
-    done: () => ({ text: "AI 补全完成", tone: "info" }),
-    failed: (d) => ({ text: `AI 补全失败${d.reason ? "：" + d.reason : ""}`, tone: "error" }),
+    done: (d) => ({ text: d.ok === false ? `AI 补全未通过${d.reason ? "：" + d.reason : ""}` : "AI 补全完成", tone: d.ok === false ? "warn" : "info" }),
+    failed: (d) => ({ text: `AI 补全未通过${d.reason ? "：" + d.reason : ""}`, tone: "error" }),
   },
   generate_source: {
     running: (d) => ({ text: `开始生成：${d.keyword ? "关键词「" + d.keyword + "」" : d.url || ""}`, tone: "info" }),
@@ -52,17 +61,7 @@ const JOB_EVENT_TEXT = {
       : { text: "生成完成：四段全部通过", tone: "info" },
     failed: (d) => ({ text: `生成失败${d.reason ? "：" + d.reason : ""}`, tone: "error" }),
   },
-  regenerate_stage: {
-    running: (d) => {
-      const stage = STEP_LABELS[d.stage_name] || "";
-      return { text: stage ? `AI 补全${stage}` : "开始 AI 补全", tone: "info" };
-    },
-    done: (d) => ({ text: d.passed === false ? `AI 补全未通过${d.stop ? "：" + d.stop : ""}` : "AI 补全完成", tone: d.passed === false ? "error" : "info" }),
-    failed: (d) => {
-      const why = d.stop || d.reason || "";
-      return { text: `AI 补全失败${why ? "：" + why : ""}`, tone: "error" };
-    },
-  },
+
   jvm_run: {
     running: (d) => ({ text: `开始校验${d.sources != null ? "：" + d.sources + " 条源" : ""}${d.chunks != null ? "，分 " + d.chunks + " 块" : ""}`, tone: "info" }),
     done: (d) => ({ text: `校验完成${d.count != null ? "：共 " + d.count + " 条" : ""}${d.cost_sec != null ? " · " + d.cost_sec + " 秒" : ""}`, tone: "info" }),
@@ -92,6 +91,12 @@ function formatStateEvent(ev, opts = {}) {
   if (entity === "job") {
     const line = jobEventText(String(opts.jobKind || ""), to, data);
     if (line) return line;
+  }
+  if (entity === "assistant") {
+    const phase = ASSISTANT_PHASE_TEXT[String(data.code || "")] || String(data.code || "");
+    if (to === "running") return { text: `${head}AI 补全${phase ? "：" + phase : ""}`, tone: "info" };
+    if (to === "done") return { text: `${head}AI 补全完成`, tone: "info" };
+    if (to === "failed") return { text: `${head}AI 补全未通过${data.reason ? "：" + data.reason : ""}`, tone: "error" };
   }
   if (entity === "stage") {
     if (to === "running") {

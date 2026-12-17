@@ -249,6 +249,9 @@ def submit(kind: str, payload: Optional[Dict[str, Any]] = None,
     """
     if kind not in HANDLERS:
         raise ValueError("未知任务类型: %s（可用: %s）" % (kind, ", ".join(sorted(HANDLERS))))
+    # 会跑本机引擎的任务统一走 JVM lane：重试（jobs.retry）与通用 create_job 也不能漏。
+    if lane is None and kind in ("jvm_debug", "generate_source", "stage_assistant", "repair"):
+        lane, lane_kind = "jvm", "debug"
     job_id = uuid.uuid4().hex[:12]
     payload = payload or {}
     if kind == "jvm_run":
@@ -382,8 +385,8 @@ def _run_dir_job_id(entry: pathlib.Path) -> str:
             return str(data["job_id"])
     except (OSError, ValueError):
         pass
-    # 前缀即 kind（``debug-<job_id>`` / ``agent-<job_id>``）：目录名里就带着任务号
-    if entry.name.startswith(("debug-", "agent-")):
+    # 前缀即 kind（``debug-<job_id>`` / ``assistant-<job_id>``）：目录名里就带着任务号
+    if entry.name.startswith(("debug-", "assistant-")):
         return entry.name.split("-", 1)[1]
     return ""
 
@@ -395,7 +398,7 @@ def sweep_run_dirs() -> int:
     正在跑的）就留着——时间线读的就是目录里的两本账，按"目录个数上限"删会让
     任务列表里那条的时间线凭空空掉。没有任务行的目录按 mtime 超期删。
 
-    只认本工具链创建的 ``batch-*`` / ``debug-*`` / ``agent-*``，不碰别的目录。
+    只认本工具链创建的 ``batch-*`` / ``debug-*`` / ``assistant-*``，不碰别的目录。
     """
     root = runs_dir(data_dir())
     if not root.is_dir():
@@ -410,7 +413,7 @@ def sweep_run_dirs() -> int:
                     continue
             except OSError:
                 continue
-            if not entry.name.startswith(("batch-", "debug-", "agent-")):
+            if not entry.name.startswith(("batch-", "debug-", "assistant-")):
                 continue
             try:
                 job_id = _run_dir_job_id(entry)

@@ -210,6 +210,9 @@ def _job_row(job: Dict[str, Any]) -> Dict[str, Any]:
         "expires_at": job.get("expires_at", ""),
         "created_at": job.get("created_at", ""),
         "updated_at": job.get("updated_at", ""),
+        "source_url_raw": str(job.get("source_url_raw") or ""),
+        "subject_stage": str(job.get("subject_stage") or ""),
+        "subject_debug_job_id": str(job.get("subject_debug_job_id") or ""),
         #: 失败/部分失败的原因。**要有界**：它可能是一整段 Gradle 报错
         "error": _error_text(job.get("result_error"), job.get("result_ok_flag"),
                              job.get("result_reason")),
@@ -361,6 +364,10 @@ def _job_detail(job: Dict[str, Any], raw: bool = False) -> Dict[str, Any]:
         from backend.jobs.generate_source_job import STAGES
 
         detail["stages"] = [s[0] for s in STAGES]
+    if job.get("kind") == "stage_assistant":
+        payload = _job_payload(job)
+        detail["subject_stage"] = str(payload.get("stage") or "")
+        detail["subject_debug_job_id"] = str(payload.get("debug_job_id") or "")
     if job.get("kind") == "jvm_run" and isinstance(parsed, dict):
         detail["skipped_rule_incomplete"] = int(parsed.get("skipped_rule_incomplete") or 0)
         detail.update(_chunk_detail_reports(parsed))

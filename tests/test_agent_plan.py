@@ -166,6 +166,11 @@ class DecisionGapTests(unittest.TestCase):
         self.assertEqual(plan["fix"], {"kind": "edit_rule", "target": "rule"})
         self.assertIsNone(plan["probe"], "规则没写，跑调试也读不出东西")
         self.assertEqual(plan["ai"]["reason_code"], "rule_missing")
+        self.assertEqual(plan["primary_action"]["kind"], "ai_assist",
+                         "规则缺失正是 AI 补全要补的，不被 ai_slot.rule_missing 挡住")
+        self.assertEqual(plan["primary_action"]["mode"], "model")
+        self.assertTrue(plan["primary_action"]["uses_model"])
+        self.assertFalse(plan["primary_action"]["replace_existing"])
 
     def test_rule_empty_also_routes_to_editing_the_rule(self):
         """层策略也必须先认这一档：不然 L3 上会给出「先取运行时材料」。"""
@@ -222,6 +227,7 @@ class DecisionGapTests(unittest.TestCase):
                          "page": {"present": True, "has_wanted": True}})
         self.assertEqual(plan["gap"]["code"], "stale")
         self.assertEqual(plan["fix"], {"kind": "rerun"})
+        self.assertEqual(plan["primary_action"]["kind"], "rerun")
 
     def test_missing_facts_are_not_read_as_false(self):
         """没给的事实不当成假（AGENTS #12）。
@@ -233,6 +239,7 @@ class DecisionGapTests(unittest.TestCase):
         plan = build_plan(build_agent_context({}))
         self.assertEqual(plan["gap"]["code"], "no_engine")
         self.assertEqual(plan["fix"], {"kind": "run_debug"})
+        self.assertEqual(plan["primary_action"]["kind"], "debug")
         self.assertIsNone(plan["probe"])
         self.assertEqual(
             [g["code"] for g in plan["deferred_gaps"]],
@@ -292,6 +299,9 @@ class DecisionGapTests(unittest.TestCase):
                 })
                 self.assertEqual(plan["gap"]["code"], code)
                 self.assertEqual(plan["fix"], {"kind": "regenerate_stage"})
+                self.assertEqual(plan["primary_action"]["kind"], "ai_assist")
+                self.assertTrue(plan["primary_action"]["replace_existing"],
+                                "旧规则不可用 + 材料可读 → AI 补全整段替换")
 
     def test_unsettled_render_only_asks_to_wait_and_rerun(self):
         """渲染未稳定 = 观测不完整：不许据此判无节点，也不许断言规则要重写。"""
@@ -356,6 +366,8 @@ class AiMaterialTests(unittest.TestCase):
                         page={"present": True, "has_wanted": True},
                         signals={"can_suggest": True, "llm_ready": False})
         self.assertEqual(plan["ai"]["reason_code"], "no_model")
+        self.assertEqual(plan["primary_action"]["kind"], "edit")
+        self.assertEqual(plan["primary_action"]["blocked_reason_code"], "no_model")
 
     def test_login_wall_blocks_ai_before_the_model_check(self):
         plan = plan_for(POCKET_COMIC, layer="L1", target={"step": "search", "want": "list"},
@@ -363,6 +375,8 @@ class AiMaterialTests(unittest.TestCase):
                         signals={"can_suggest": True, "llm_ready": True,
                                  "login_wall": True})
         self.assertEqual(plan["ai"]["reason_code"], "login_wall")
+        self.assertEqual(plan["primary_action"]["kind"], "human")
+        self.assertEqual(plan["primary_action"]["blocked_reason_code"], "login_wall")
 
 
 def _job_row(source, result):

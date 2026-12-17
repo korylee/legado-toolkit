@@ -87,8 +87,8 @@ app.include_router(settings.router, prefix="/api/settings", tags=["settings"])
 app.include_router(jvm.router, prefix="/api/jvm", tags=["jvm"])
 
 # 导入即注册 job handler：ops 生成验证、JVM 调试与 AI 补全。
-from backend.jobs import (agent_loop_job, generate_source_job,  # noqa: E402,F401  导入即注册
-                            jvm_debug_job, regenerate_stage_job)
+from backend.jobs import (generate_source_job, jvm_debug_job,  # noqa: E402,F401  导入即注册
+                            stage_assistant_job)
 import backend.jobs.repair_job  # noqa: E402,F401  导入即注册
 _ = ops
 

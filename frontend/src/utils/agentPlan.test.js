@@ -26,7 +26,7 @@ test("fixView 按 fix.kind 给动作与对象文案，未知 kind 原样显示",
     assert.ok(fixView({ fix: { kind } }, { stepLabel: "正文" }).action, kind);
   }
   const regen = fixView({ fix: { kind: "regenerate_stage" } }, { stepLabel: "正文" });
-  assert.equal(regen.action, "regenerate_stage");
+  assert.equal(regen.action, "ai_fill");
   assert.equal(regen.label, "AI 补全正文");
   assert.equal(fixView({ fix: { kind: "regenerate_stage" } }).label, "AI 补全");
   assert.equal(fixView({ fix: { kind: "edit_rule" } }, { stepLabel: "目录" }).label,

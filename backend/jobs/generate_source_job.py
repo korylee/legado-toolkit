@@ -55,7 +55,7 @@ STAGES: Tuple[Tuple[str, str, str, str], ...] = (
 
 
 def run_dir_of(job_id: str) -> pathlib.Path:
-    """这个任务的运行目录（同 `agent_loop_job` 的约定：`runs/generate-<job_id>`）。"""
+    """这个任务的运行目录（约定：`runs/generate-<job_id>`）。"""
     return job_run_dir("generate", job_id, data_dir())
 
 

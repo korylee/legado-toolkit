@@ -197,7 +197,7 @@ export function mergeResultRows(events, result, fields) {
 
 /** 把结果体的 attempts[field] 贴到行上：终态 + 试过什么 + 观测。
  *
- * 数据源是后端的尝试记录（agent_loop_job 从事件归出），前端不再自己从事件里推终态——
+ * 数据源是后端的尝试记录（stage_assistant_job 从事件归出），前端不再自己从事件里推终态——
  * 事件只给过程，结论以结果体为准（事件漏了也兜得住）。
  */
 function applyAttempts(rows, result) {

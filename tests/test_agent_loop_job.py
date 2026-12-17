@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""AI 补全任务（``kind="agent_loop"``）的断言：过程写事件、调用写账本。
+"""AI 补全任务（``kind="stage_assistant"``）的断言：过程写事件、调用写账本。
 
 钉住的是「为什么它必须是个任务」那两条：**逐字段过程**要能从事件账本读出来
 （界面吃流就有真进度），**模型调用的输入输出**要能从 ``llm.jsonl`` 按行号取回
@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from backend.jobs import agent_loop_job
+from backend.jobs import stage_assistant_job
 from backend.jobs.engine_verify import WebViewOutcome
 from tests.support import (
     SOURCE,
@@ -47,17 +47,27 @@ class AgentLoopJobTests(unittest.TestCase):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
         self.run_dir = self.tmp / "agent-job1"
-        patcher = mock.patch.object(agent_loop_job, "run_dir_of",
+        patcher = mock.patch.object(stage_assistant_job, "run_dir_of",
                                     lambda _job_id: self.run_dir)
         patcher.start()
         self.addCleanup(patcher.stop)
 
     def _run(self, payload=None):
+        async def _engine(*_a, **_kw):
+            return {"steps": [{"name": "bookUrl", "verdict": "pass",
+                               "url": "http://x/d",
+                               "structured": {"name": "甲书"}}],
+                    "pages": []}
+
         with mock.patch("core.repair.suggest.suggest", _patch_suggest()), \
-             mock.patch("core.rule_try.rule_try", _patch_try()):
-            return asyncio.run(agent_loop_job.run_agent_loop_job(
+             mock.patch("core.rule_try.rule_try", _patch_try()), \
+             mock.patch("backend.jobs.stage_pipeline._debug_once", side_effect=_engine), \
+             mock.patch("backend.jobs.stage_pipeline.probe_render",
+                        new=mock.AsyncMock(return_value=None)):
+            return asyncio.run(stage_assistant_job.run_stage_assistant_job(
                 "job1", _store(),
-                payload or {"debug_job_id": "dbg1", "step": "bookUrl", "fields": [], "source": dict(SOURCE)}))
+                payload or {"debug_job_id": "dbg1", "stage": "bookUrl",
+                            "fields": ["author"], "source": dict(SOURCE)}))
 
     def _events(self):
         raw = (self.run_dir / "events.jsonl").read_text(encoding="utf-8")
@@ -88,14 +98,22 @@ class AgentLoopJobTests(unittest.TestCase):
         self.assertEqual(first["response"], "{\"fields\":[]}")
         self.assertEqual(first["usage"]["prompt_tokens"], 7)
         self.assertTrue(first["fields"], "这一次调用要问的字段")
-        summary = agent_loop_job.llm_calls(self.run_dir)
+        summary = stage_assistant_job.llm_calls(self.run_dir)
         self.assertEqual(len(summary["items"]), len(records))
         self.assertNotIn("prompt", summary["items"][0], "列表不背全文")
-        self.assertIn("PROMPT-", agent_loop_job.llm_call(self.run_dir, 1)["prompt"])
-        self.assertIsNone(agent_loop_job.llm_call(self.run_dir, 99))
+        self.assertIn("PROMPT-", stage_assistant_job.llm_call(self.run_dir, 1)["prompt"])
+        self.assertIsNone(stage_assistant_job.llm_call(self.run_dir, 99))
         # 任务结果体仍是前端写入用的形状（不带提示词那种大对象）
         self.assertIn("fields", out)
         self.assertIn("budget", out)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["stage"], "bookUrl")
+        self.assertIn("source", out)
+        self.assertIn("changes", out)
+        assistant = [(e.get("to"), (e.get("data") or {}).get("code"))
+                     for e in self._events() if e.get("entity") == "assistant"]
+        self.assertIn(("running", "starting"), assistant)
+        self.assertIn("done", [to for to, _code in assistant])
 
     def test_failure_reason_is_recorded_not_swallowed(self):
         """模型没配：原因原样进事件与预算（AGENTS #4），任务不装成功。"""
@@ -105,11 +123,18 @@ class AgentLoopJobTests(unittest.TestCase):
         # `rule_try` 也要打桩（同 `_run`）：**免费段那次「引擎真跑」**会走
         # `core.rule_try` → `ensure()` —— 机器上没有热着的 daemon 时它会**真起一个**
         # （28s + 三个 JVM ≈1.2GB，实测；有热 daemon 时又变成复用，结论随机器而变）。
+        async def _engine(*_a, **_kw):
+            return {"steps": [{"name": "bookUrl", "verdict": "pass",
+                               "url": "http://x/d", "structured": {}}], "pages": []}
+
         with mock.patch("core.repair.suggest.suggest", fake_off), \
-             mock.patch("core.rule_try.rule_try", _patch_try()):
-            out = asyncio.run(agent_loop_job.run_agent_loop_job(
+             mock.patch("core.rule_try.rule_try", _patch_try()), \
+             mock.patch("backend.jobs.stage_pipeline._debug_once", side_effect=_engine), \
+             mock.patch("backend.jobs.stage_pipeline.probe_render",
+                        new=mock.AsyncMock(return_value=None)):
+            out = asyncio.run(stage_assistant_job.run_stage_assistant_job(
                 "job1", _store(),
-                {"debug_job_id": "dbg1", "step": "bookUrl", "fields": [],
+                {"debug_job_id": "dbg1", "stage": "bookUrl", "fields": ["author"],
                  "source": dict(SOURCE)}))
         self.assertIn("没有可用的模型", out["budget"]["model_stop"])
         stopped = [e for e in self._events()
@@ -129,7 +154,7 @@ class NoMaterialWebviewFixTests(unittest.TestCase):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
         self.run_dir = self.tmp / "fix-job1"
-        patcher = mock.patch.object(agent_loop_job, "run_dir_of",
+        patcher = mock.patch.object(stage_assistant_job, "run_dir_of",
                                     lambda _job_id: self.run_dir)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -156,9 +181,10 @@ class NoMaterialWebviewFixTests(unittest.TestCase):
 
         def fake_apply(source, step, **kw):
             self.assertEqual(step, "search")
-            self.assertEqual(source, {"bookSourceUrl": "https://x",
-                                      "searchUrl": "https://x/s?q=k"},
-                             "修复要用当前草稿源，不再回读调试任务当时的旧源")
+            self.assertEqual(source.get("bookSourceUrl"), "https://x")
+            self.assertEqual(source.get("searchUrl"), "https://x/s?q=k")
+            self.assertIn("User-Agent", json.loads(source.get("header") or "{}"),
+                          "修复用当前草稿（源壳补默认 header），不再回读旧源")
             self.assertEqual(kw.get("keyword"), "我",
                              "复核关键词要一路走到 _verify_inputs（单步调试没有别的来源）")
             return WebViewOutcome(
@@ -167,13 +193,14 @@ class NoMaterialWebviewFixTests(unittest.TestCase):
                 source=patched)
 
         with mock.patch("core.repair.suggest.suggest", no_model), \
-             mock.patch.object(agent_loop_job, "_land_webview", fake_apply):
-            out = asyncio.run(agent_loop_job.run_agent_loop_job(
-                "job1", st, {"debug_job_id": "dbg1", "step": "search",
+             mock.patch.object(stage_assistant_job, "_land_webview", fake_apply):
+            out = asyncio.run(stage_assistant_job.run_stage_assistant_job(
+                "job1", st, {"debug_job_id": "dbg1", "stage": "search",
                              "fields": [], "keyword": "我",
                              "source": {"bookSourceUrl": "https://x",
                                         "searchUrl": "https://x/s?q=k"}}))
-        self.assertTrue(out["fixed"])
+        self.assertTrue(out["ok"])
+        self.assertTrue(out.get("fixed"))
         self.assertEqual(out["fields"], [])
         self.assertEqual(out["source"], patched)
         self.assertEqual(suggest_calls, [], "修复是确定改动，不许花模型调用")
@@ -190,34 +217,34 @@ class NoMaterialWebviewFixTests(unittest.TestCase):
         def boom(*_a, **_k):
             raise AssertionError("不可修不该落任何改动")
 
-        with mock.patch.object(agent_loop_job, "_land_webview", boom):
+        with mock.patch.object(stage_assistant_job, "_land_webview", boom):
             with self.assertRaises(HTTPException) as raised:
-                asyncio.run(agent_loop_job.run_agent_loop_job(
+                asyncio.run(stage_assistant_job.run_stage_assistant_job(
                     "job1", st,
-                    {"debug_job_id": "dbg1", "step": "search", "fields": [],
+                    {"debug_job_id": "dbg1", "stage": "search", "fields": [],
                      "source": {"bookSourceUrl": "https://x"}}))
         self.assertEqual(raised.exception.status_code, 400)
         self.assertIn("没有页面材料", str(raised.exception.detail))
 
 
 class HandlerRegistrationTests(unittest.TestCase):
-    """`kind="agent_loop"` 必须注册的是**那个协程**，不是别人。
+    """`kind="stage_assistant"` 必须注册的是**那个协程**，不是别人。
 
     这条是补的，因为踩过：把辅助函数插到 `@runner.register(...)` 和真正的 job 之间，
     装饰器就落到了辅助函数上——任务一跑 `await HANDLERS[kind](...)`，拿到的是
     辅助函数的**返回值**（一个 str），报 `'str' object can't be awaited`。
-    而当时所有用例都直接调 `run_agent_loop_job`，**绕过了 HANDLERS**，所以全绿。
+    而当时所有用例都直接调 `run_stage_assistant_job`，**绕过了 HANDLERS**，所以全绿。
     """
 
     def test_handler_is_the_async_job(self):
         import inspect
 
         from backend.jobs import runner
-        from backend.jobs import agent_loop_job
+        from backend.jobs import stage_assistant_job
 
-        handler = runner.HANDLERS.get("agent_loop")
-        self.assertIs(handler, agent_loop_job.run_agent_loop_job,
-                      "HANDLERS['agent_loop'] 不是那个 job 函数——装饰器被别的函数拿走了")
+        handler = runner.HANDLERS.get("stage_assistant")
+        self.assertIs(handler, stage_assistant_job.run_stage_assistant_job,
+                      "HANDLERS['stage_assistant'] 不是那个 job 函数——装饰器被别的函数拿走了")
         self.assertTrue(inspect.iscoroutinefunction(handler),
                         "job 必须是协程函数，否则 `await HANDLERS[kind](...)` 会失败")
 
@@ -225,8 +252,8 @@ class HandlerRegistrationTests(unittest.TestCase):
 class RejectedFeedbackTests(unittest.TestCase):
     """P4：反馈从上一轮结果体 attempts 重建（不解析事件账本）。"""
 
-    def _prev_store(self, kind="agent_loop", *, debug="dbg1", step="bookUrl", attempts=None):
-        result = json.dumps({"debug_job_id": debug, "step": step, "attempts": attempts or {}})
+    def _prev_store(self, kind="stage_assistant", *, debug="dbg1", stage="bookUrl", attempts=None):
+        result = json.dumps({"debug_job_id": debug, "stage": stage, "attempts": attempts or {}})
 
         class _St:
             def get_job(self, _job_id):
@@ -243,28 +270,28 @@ class RejectedFeedbackTests(unittest.TestCase):
             ], "observed": "取到 0 条"},
             "author": {"tried": [{"rule": "class.x@text", "ok": False, "count": 0}]},
         }
-        out, note = agent_loop_job._rejected_from_prev_job(
+        out, note = stage_assistant_job._rejected_from_prev_job(
             "prev", ["name"], self._prev_store(attempts=attempts),
-            debug_job_id="dbg1", step="bookUrl")
+            debug_job_id="dbg1", stage="bookUrl")
         self.assertEqual(out, [{"rule": "class.nav@text", "count": 0, "samples": ["取到 0 条"]}])
         self.assertEqual(note, "")
         # 同源守卫：结果体自带的 debug_job_id/step 与本次不一致 → 不采用
         same = {"name": {"tried": [{"rule": "class.nav@text", "ok": False, "count": 0}]}}
-        out, note = agent_loop_job._rejected_from_prev_job(
-            "prev", ["name"], self._prev_store(step="search", attempts=same),
-            debug_job_id="dbg1", step="bookUrl")
+        out, note = stage_assistant_job._rejected_from_prev_job(
+            "prev", ["name"], self._prev_store(stage="search", attempts=same),
+            debug_job_id="dbg1", stage="bookUrl")
         self.assertEqual((out, note), ([], "wrong_source"))
 
     def test_feedback_missing_reports_reason_code(self):
         """不是补全任务 / 首轮 / 没尝试记录：空 + 原因码，不静默重放。"""
-        self.assertEqual(agent_loop_job._rejected_from_prev_job(
+        self.assertEqual(stage_assistant_job._rejected_from_prev_job(
             "prev", ["name"], self._prev_store(kind="jvm_debug"),
-            debug_job_id="dbg1", step="bookUrl"), ([], "not_agent_loop"))
-        self.assertEqual(agent_loop_job._rejected_from_prev_job(
-            "", ["name"], self._prev_store(), debug_job_id="dbg1", step="bookUrl"), ([], ""))
-        self.assertEqual(agent_loop_job._rejected_from_prev_job(
+            debug_job_id="dbg1", stage="bookUrl"), ([], "not_stage_assistant"))
+        self.assertEqual(stage_assistant_job._rejected_from_prev_job(
+            "", ["name"], self._prev_store(), debug_job_id="dbg1", stage="bookUrl"), ([], ""))
+        self.assertEqual(stage_assistant_job._rejected_from_prev_job(
             "prev", ["name"], self._prev_store(attempts={}),
-            debug_job_id="dbg1", step="bookUrl"), ([], "no_attempts"))
+            debug_job_id="dbg1", stage="bookUrl"), ([], "no_attempts"))
 
 
 class AttemptsRecordTests(unittest.TestCase):
@@ -274,7 +301,7 @@ class AttemptsRecordTests(unittest.TestCase):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
         self.run_dir = self.tmp / "agent-job1"
-        patcher = mock.patch.object(agent_loop_job, "run_dir_of", lambda _id: self.run_dir)
+        patcher = mock.patch.object(stage_assistant_job, "run_dir_of", lambda _id: self.run_dir)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -288,10 +315,12 @@ class AttemptsRecordTests(unittest.TestCase):
         with mock.patch("core.repair.suggest.suggest", fake), \
              mock.patch("core.rule_try.rule_try",
                         fake_rule_try([{"ok": False, "values": [], "count": 0, "error": ""}])), \
-             mock.patch("core.agent_loop._candidates_for_ai", return_value=[]):
-            out = asyncio.run(agent_loop_job.run_agent_loop_job(
+             mock.patch("core.agent_loop._candidates_for_ai", return_value=[]), \
+             mock.patch("backend.jobs.stage_pipeline.probe_render",
+                        new=mock.AsyncMock(return_value=None)):
+            out = asyncio.run(stage_assistant_job.run_stage_assistant_job(
                 "job1", _store(),
-                {"debug_job_id": "dbg1", "step": "bookUrl", "fields": ["author"],
+                {"debug_job_id": "dbg1", "stage": "bookUrl", "fields": ["author"],
                  "source": dict(SOURCE)}))
         a = out["attempts"]["author"]
         self.assertTrue(a["tried"], "失败的候选要留在尝试记录里")

@@ -28,7 +28,7 @@ ACTIONS = (
 
 #: 每个动作的**预算类**——每轮 Agent 循环的计数维度。
 #: free 不计数；evidence 消耗取证次数（打真实引擎 / 读证据）；
-#: model_call 发模型请求（花钱的动作只能由用户显式触发，见 ``/rules/agent-loop``
+#: model_call 发模型请求（花钱的动作只能由用户显式触发，见 ``/rules/stage-assistant``
 #: 与 ``/rules/generate-source``）。
 #: ``rule_try`` 是 free 但**限次**（RULE_TRY_PER_TURN）：daemon 路径不发网络、
 #: 不调模型，可 Agent 自查用；拿它刷页面等于变相取证，超限要转 evidence。

@@ -180,81 +180,55 @@ class AgentLoopTests(unittest.TestCase):
                          agent_actions.MODEL_CALLS_PER_TURN)
 
 
-class AgentLoopRouteTests(unittest.TestCase):
-    """端点按 ``use_ai`` 分流：false 免费段同步返回，**不发模型请求**；
-    true 提交成 ``agent_loop`` 任务（花钱动作由用户显式点，且要能看进度/重挂）。"""
+class StageAssistantRouteTests(unittest.TestCase):
+    """`/rules/stage-assistant`：阶段助手唯一入口（提交成 stage_assistant 任务，走 JVM lane）。
 
-    def _store(self):
-        """一条任务行、一步（带 structured）、一页：材料从这里取。"""
-        return one_step_job(HTML, structured={"name": "甲书"})
+    模式（补字段 / 整段替换）由后端按当前草稿与调试事实决定，请求体里没有 use_ai /
+    replace_existing 这类客户端开关；端点不调模型、不跑引擎。
+    """
 
-    def _call(self, use_ai):
-        from backend.api.rules import agent_loop
-        from backend.schemas import AutofillRunRequest
+    def _call(self, **over):
+        from backend.api.rules import stage_assistant
+        from backend.schemas import StageAssistantRequest
 
-        calls = {"model": 0, "engine": 0, "submit": []}
+        calls = {"submit": []}
 
-        async def fake_suggest(_ctx):
-            calls["model"] += 1
-            return {"llm": "off", "fields": {}, "error": "没有可用的模型"}
-
-        def fake_try(*_args, **_kw):
-            calls["engine"] += 1
-            return {"ok": True, "values": ["甲书"], "count": 1, "error": ""}
-
-        def fake_submit(kind, payload=None, **_kw):
-            calls["submit"].append((kind, payload or {}))
+        def fake_submit(kind, payload=None, **kw):
+            calls["submit"].append((kind, payload or {}, kw))
             return "job-1"
 
-        with mock.patch("core.repair.suggest.suggest", fake_suggest), \
-                mock.patch("core.rule_try.rule_try", fake_try), \
-                mock.patch("backend.api.rules.runner.submit", fake_submit):
-            out = asyncio.run(agent_loop(
-                AutofillRunRequest(job_id="j1", step="bookUrl", use_ai=use_ai,
-                                   source={"bookSourceUrl": "https://x"}),
-                st=self._store()))
+        body = dict(source={"bookSourceUrl": "https://x"}, stage="bookUrl",
+                    debug_job_id="j1", keyword="我", timeout=5)
+        body.update(over)
+        with mock.patch("backend.api.rules.runner.submit", fake_submit):
+            out = asyncio.run(stage_assistant(StageAssistantRequest(**body)))
         return out, calls
 
-    def test_free_segment_never_calls_the_model(self):
-        out, calls = self._call(False)
-        self.assertEqual(calls["model"], 0, "免费段不许发模型请求")
-        self.assertEqual(calls["engine"], 0, "免费段不许拉引擎")
-        self.assertEqual(calls["submit"], [], "免费段不起任务")
-        self.assertIn("fields", out)
-        self.assertNotIn("budget", out, "免费段没有预算概念")
-
-    def test_ai_segment_submits_a_job(self):
-        """AI 段提交任务并回任务号：材料按 debug 任务号现取（payload 只放引用），
-        进度/取消/重挂走那条观测流。"""
-        out, calls = self._call(True)
+    def test_stage_assistant_submits_a_job_on_jvm_lane(self):
+        out, calls = self._call()
         self.assertEqual(len(calls["submit"]), 1)
-        kind, payload = calls["submit"][0]
-        self.assertEqual(kind, "agent_loop")
+        kind, payload, kw = calls["submit"][0]
+        self.assertEqual(kind, "stage_assistant")
         self.assertEqual(payload.get("debug_job_id"), "j1")
-        self.assertEqual(payload.get("step"), "bookUrl")
+        self.assertEqual(payload.get("stage"), "bookUrl")
         self.assertEqual(payload.get("source"), {"bookSourceUrl": "https://x"})
+        self.assertEqual(kw.get("lane"), "jvm")
+        self.assertEqual(kw.get("lane_kind"), "debug")
+        self.assertNotIn("replace_existing", payload)
         self.assertEqual(out.get("job_id"), "job-1")
-        self.assertEqual(calls["model"], 0, "模型调用在任务体里，端点不做")
+        self.assertEqual(out.get("kind"), "stage_assistant")
 
-    def test_ai_segment_passes_field_filter(self):
-        """单字段「AI 重议」：fields 跟着进 payload（一颗按钮只影响一行）。"""
-        from backend.api.rules import agent_loop
-        from backend.schemas import AutofillRunRequest
+    def test_stage_assistant_validates_source_stage_and_fields(self):
+        from fastapi import HTTPException
 
-        seen = {}
-
-        def fake_submit(kind, payload=None, **_kw):
-            seen.update(payload or {})
-            return "job-2"
-
-        with mock.patch("backend.api.rules.runner.submit", fake_submit):
-            asyncio.run(agent_loop(
-                AutofillRunRequest(job_id="j1", step="bookUrl", use_ai=True,
-                                   fields=["author"],
-                                   source={"bookSourceUrl": "https://x"}),
-                st=self._store()))
-        self.assertEqual(seen.get("fields"), ["author"])
-
+        with self.assertRaises(HTTPException) as bad_stage:
+            self._call(stage="nope")
+        self.assertEqual(bad_stage.exception.status_code, 400)
+        with self.assertRaises(HTTPException) as bad_source:
+            self._call(source={})
+        self.assertEqual(bad_source.exception.status_code, 400)
+        _out, calls = self._call(fields=["author"])
+        self.assertEqual(calls["submit"][0][1].get("fields"), ["author"])
 
 if __name__ == "__main__":
     unittest.main()

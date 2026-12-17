@@ -11,13 +11,49 @@
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional
 
 from backend.jobs import debug_materials
 from core.autofill import FIELD_RULE_PATH, REQUIRED_FIELDS
+from core.debug_result import page_of, step_of
 from core.debug_steps import PAGE_IDS, want_of_page
 from core.quality import safe_int
 from core.url_rules import URL_RULES, resolve_url_rule, rule_path_value
+
+#: 解析过的任务事实（result/payload/source）——同一份大 result_json 不要每次 plan 重解析。
+#: LRU 有界；只按 (job_id, updated_at) 缓存，没有 updated_at 的测试行不缓存（避免脏读）。
+_JOB_CACHE: "OrderedDict[tuple, Dict[str, Any]]" = OrderedDict()
+_JOB_CACHE_MAX = 16
+
+
+def _job_facts(job: Any) -> Dict[str, Any]:
+    if not isinstance(job, dict):
+        return {"result": {}, "job_src": {}, "payload": {}}
+    job_id = str(job.get("id") or "")
+    updated = str(job.get("updated_at") or "")
+    raw_result = str(job.get("result_json") or "")
+    key = ((job_id, updated, str(job.get("status") or ""), len(raw_result))
+           if (job_id and updated) else None)
+    if key is not None and key in _JOB_CACHE:
+        _JOB_CACHE.move_to_end(key)
+        return _JOB_CACHE[key]
+    try:
+        result = json.loads(raw_result or "{}")
+    except ValueError:
+        result = {}
+    if not isinstance(result, dict):
+        result = {}
+    facts = {
+        "result": result,
+        "job_src": _job_source(job),
+        "payload": _payload(job),
+    }
+    if key is not None:
+        _JOB_CACHE[key] = facts
+        while len(_JOB_CACHE) > _JOB_CACHE_MAX:
+            _JOB_CACHE.popitem(last=False)
+    return facts
 
 #: `segment_usable` 接受的分段（正文/列表/详情；explore 不在其判据表里）。
 _SEGMENT_STAGES = ("search", "bookUrl", "toc", "content")
@@ -218,16 +254,23 @@ def plan_snapshot(*, store: Any, debug_job_id: str = "", step: str = "",
     result: Any = {}
     step_row: Dict[str, Any] = {}
     page: Optional[Dict[str, Any]] = None
+    job_src: Dict[str, Any] = {}
+    payload: Dict[str, Any] = {}
     if str(debug_job_id or "").strip():
         job = store.get_job(debug_job_id)
-        found = debug_materials.find_step_page(job, step) if isinstance(job, dict) else None
-        if found is not None:
-            step_row, page, result = found
+        facts = _job_facts(job) if isinstance(job, dict) else {}
+        result_all = facts.get("result") or {}
+        step_row = step_of(result_all, step, {}) if result_all else {}
+        if step_row:
+            page = page_of(result_all, step_row)
+            result = result_all
+        else:
+            step_row, page, result = {}, None, {}
         step_row = step_row if isinstance(step_row, dict) else {}
         page = page if isinstance(page, dict) else None
-    job_src = _job_source(job) if job else {}
+        job_src = facts.get("job_src") or {}
+        payload = facts.get("payload") or {}
     current = draft or job_src
-    payload = _payload(job) if job else {}
 
     source_type = safe_int((job_src or current).get("bookSourceType", 0))
     want = want_of_page(PAGE_IDS.get(step, ""), source_type)

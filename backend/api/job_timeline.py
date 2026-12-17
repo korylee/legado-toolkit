@@ -187,8 +187,8 @@ def _run_dir_of(row: Dict[str, Any]) -> pathlib.Path:
     if job_id and kind == "jvm_debug":
         from backend.jobs.jvm_debug_job import run_dir_of
         return run_dir_of(job_id)
-    if job_id and kind == "agent_loop":
-        from backend.jobs.agent_loop_job import run_dir_of
+    if job_id and kind == "stage_assistant":
+        from backend.jobs.stage_assistant_job import run_dir_of
         return run_dir_of(job_id)
     if job_id and kind == "repair":
         from backend.jobs.repair_job import run_dir_of
@@ -197,9 +197,6 @@ def _run_dir_of(row: Dict[str, Any]) -> pathlib.Path:
         # 一键生成也有一本账（`runs/generate-<job_id>`，四段的起跑/验收都写进去）：
         # 不登记的话它的观测流永远是空的，界面上只看得到 phase 在变、看不到跑到哪一步。
         from backend.jobs.generate_source_job import run_dir_of
-        return run_dir_of(job_id)
-    if job_id and kind == "regenerate_stage":
-        from backend.jobs.regenerate_stage_job import run_dir_of
         return run_dir_of(job_id)
     return pathlib.Path("<none>")
 
@@ -292,7 +289,7 @@ def job_llm_calls(job_id: str, after: int = 0, st: Store = Depends(get_store)):
 
     列表不带全文：提示词几十 KB，塞进每次轮询等于让轮询背着一坨历史。
     """
-    from backend.jobs.agent_loop_job import llm_calls
+    from backend.jobs.stage_assistant_job import llm_calls
 
     row = st.get_job_summary(job_id)
     if not row:
@@ -303,7 +300,7 @@ def job_llm_calls(job_id: str, after: int = 0, st: Store = Depends(get_store)):
 @router.get("/{job_id}/llm-calls/{seq}")
 def job_llm_call_detail(job_id: str, seq: int, st: Store = Depends(get_store)):
     """一次模型调用的**全文**：发出去的提示词 + 模型原样输出（排查「它为什么这么说」）。"""
-    from backend.jobs.agent_loop_job import llm_call
+    from backend.jobs.stage_assistant_job import llm_call
 
     row = st.get_job_summary(job_id)
     if not row:

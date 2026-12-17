@@ -91,6 +91,13 @@ class JobRowProjectionTests(unittest.TestCase):
         self.assertIsNone(row["summary"])
         self.assertEqual(row["progress"], 3)
 
+    def test_assistant_subject_fields_are_projected(self):
+        row = _job_row(_row(subject_stage="toc", subject_debug_job_id="dbg1",
+                            source_url_raw="https://a.example"))
+        self.assertEqual(row["subject_stage"], "toc")
+        self.assertEqual(row["subject_debug_job_id"], "dbg1")
+        self.assertEqual(row["source_url_raw"], "https://a.example")
+
     def test_failure_reason_reaches_the_list_row(self):
         """列表里必须看得到「为什么失败」——否则要逐条点开弹窗才知道。"""
         row = _job_row(_row({"error": "环境就绪检查未通过：App 源码目录不存在"},

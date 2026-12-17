@@ -57,7 +57,7 @@ export const FIX_ACTIONS = {
   run_debug: "run_debug",
   rerun: "rerun",
   autofix: "autofix",
-  regenerate_stage: "regenerate_stage",
+  regenerate_stage: "ai_fill",
 };
 
 const FIX_TEXT = {

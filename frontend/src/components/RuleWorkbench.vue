@@ -10,7 +10,7 @@ import { ElMessage } from "element-plus";
 import { QuestionFilled } from "@element-plus/icons-vue";
 
 import { getJobDetail } from "../api/jobs";
-import { agentPlan, applyHeader, imageProbe, regenerateStage, repair } from "../api/rules";
+import { agentPlan, applyHeader, imageProbe, repair } from "../api/rules";
 import { useMobile } from "../composables/useMobile";
 import { useJobs } from "../composables/useJobs";
 import RuleField from "./RuleField.vue";
@@ -228,28 +228,15 @@ async function commitPendingHeader() {
 
 function applyAiResult(result) {
   if (!result) return;
-  if (result.source && typeof result.source === "object") workspace.updateDraft(result.source);
-  const map = AUTOFILL_RULE_FIELDS[evidenceStepName.value] || {};
-  const outcome = result && result.content_outcome;
-  for (const row of result.fields || []) {
-    const path = map[row.field];
-    if (!path || !row.rule) continue;
-    // 正文三态：unverifiable/failed 不写规则（无法判定不等于可用）
-    if (outcome && (row.field === "content" || row.field === "webJs")
-        && outcome.status !== "usable") continue;
-    // 结论只有后端给（state）：verified 直接落；unverified 也落但不覆盖用户已填；
-    // empty / no_rule / blocked 不落规则。
-    if (row.state === "verified") {
-      props.updateField(path, String(row.rule));
-      continue;
-    }
-    if (row.state === "unverified") {
-      if (String(pathValue(path) || "").trim()) continue;
-      props.updateField(path, String(row.rule));
-      continue;
-    }
+  if (!result.ok) {
+    actionHint.value = String(result.reason || "AI 补全未通过");
+    return;
+  }
+  if (result.source && typeof result.source === "object") {
+    props.replaceSource(result.source);
   }
   maybeWriteRequiredHeader(result);
+  actionHint.value = "AI 补全已通过引擎验收，改动已回填草稿（未保存）";
 }
 
 /** 刷新后重挂那一轮还在跑的 AI 补全；终态才落框（在跑时没有结果体可写） */
@@ -408,7 +395,6 @@ onUnmounted(() => {
   verifyTimers.clear();
   if (planTimer) { clearTimeout(planTimer); planTimer = null; }
   if (stopAutofixWatch) { stopAutofixWatch(); stopAutofixWatch = null; }
-  if (stopRegenerateWatch) { stopRegenerateWatch(); stopRegenerateWatch = null; }
 });
 
 //: 「下一步做什么」只由后端判（`core/agent_plan`）。**判据每步都问**：按钮出不出看
@@ -419,6 +405,21 @@ const planLine = ref(null);
 const planError = ref("");
 let planSeq = 0;                     // 换步/换材料后迟到的旧应答不得覆盖
 let planTimer = null;
+//: 只有真正影响判据的草稿字段进入 plan 请求与触发（改名/备注/分组不会让判据重算）
+const planSource = computed(() => {
+  const f = props.form || {};
+  return {
+    bookSourceUrl: String(f.bookSourceUrl || ""),
+    bookSourceType: Number(f.bookSourceType || 0),
+    enabledCookieJar: !!f.enabledCookieJar,
+    searchUrl: String(f.searchUrl || ""),
+    exploreUrl: String(f.exploreUrl || ""),
+    ruleSearch: f.ruleSearch || {},
+    ruleBookInfo: f.ruleBookInfo || {},
+    ruleToc: f.ruleToc || {},
+    ruleContent: f.ruleContent || {},
+  };
+});
 async function loadPlan({ clear = false } = {}) {
   const seq = ++planSeq;
   if (clear) {
@@ -437,7 +438,7 @@ async function loadPlan({ clear = false } = {}) {
     const got = await agentPlan({
       debug_job_id: evidenceJobId.value,
       step,
-      source: props.form,
+      source: planSource.value,
     });
     if (seq !== planSeq) return;
     plan.value = got;
@@ -464,11 +465,11 @@ function schedulePlan(delay = 300) {
 const planAction = computed(() => fixView(plan.value, { stepLabel: stepLabel.value }));
 const aiPlanAction = computed(() => {
   const v = planAction.value;
-  return v && ["ai_fill", "regenerate_stage"].includes(v.action) ? v : null;
+  return v && v.action === "ai_fill" ? v : null;
 });
 const sidePlanAction = computed(() => {
   const v = planAction.value;
-  return v && !["ai_fill", "regenerate_stage"].includes(v.action) ? v : null;
+  return v && v.action !== "ai_fill" ? v : null;
 });
 
 const evidence = ref(null);          // 这次调试的完整结果体（按任务号懒取）
@@ -524,8 +525,8 @@ watch([() => props.activeRuleTab, evidenceJobId, evidence], () => {
   if (planTimer) { clearTimeout(planTimer); planTimer = null; }
   void loadPlan({ clear: true });
 });
-//: 草稿规则/URL 规则变了：防抖重问（stale / rule_empty / 材料可用性都会跟着变）
-watch(() => props.form, () => schedulePlan(), { deep: true });
+//: 影响判据的草稿规则/URL 规则变了：防抖重问（stale / rule_empty / 材料可用性跟着变）
+watch(planSource, () => schedulePlan(), { deep: true });
 
 const evidenceStep = computed(() => {
   const name = evidenceStepName.value;
@@ -630,8 +631,6 @@ const evidencePage = computed(() => {
 /** 点「自动修复」：提交修复任务；候选与结论走任务事件流，终态按补丁落草稿（不保存）。 */
 const { watchJob } = useJobs();
 let stopAutofixWatch = null;
-let stopRegenerateWatch = null;
-const regenerateLoading = ref(false);
 
 function applyRepairResult(result) {
   const status = String((result && result.status) || "");
@@ -704,81 +703,8 @@ async function runAutofix() {
   });
 }
 
-function applyRegenerateResult(result) {
-  if (!result || !result.ok || !result.source) {
-    actionHint.value = String((result && result.reason) || "AI 补全没有产出可回填的源");
-    return;
-  }
-  props.replaceSource(result.source);
-  actionHint.value = "AI 补全已回填草稿（未保存）";
-}
-
-/** AI 补全的整段模式：以当前草稿为种子重跑这一段；通过验收才回填草稿。 */
-async function runRegenerateStage(stage) {
-  if (!stage || regenerateLoading.value) return;
-  if (stopRegenerateWatch) { stopRegenerateWatch(); stopRegenerateWatch = null; }
-  regenerateLoading.value = true;
-  actionHint.value = "";
-  const revision = workspace.state.draftRevision;
-  let jobId = "";
-  try {
-    const submitted = await regenerateStage({
-      source: props.form,
-      stage,
-      debug_job_id: evidenceJobId.value,
-      keyword: debugQuery.value,
-    });
-    jobId = String((submitted && submitted.job_id) || "");
-  } catch (e) {
-    actionHint.value = String((e && e.message) || e);
-    regenerateLoading.value = false;
-    return;
-  }
-  if (!jobId) {
-    actionHint.value = "没有拿到任务号，AI 补全没跑起来";
-    regenerateLoading.value = false;
-    return;
-  }
-  stopRegenerateWatch = watchJob(jobId, async (state) => {
-    const status = String((state && state.job && state.job.status) || "");
-    if (!["done", "failed", "cancelled", "unknown"].includes(status)) return;
-    if (stopRegenerateWatch) { stopRegenerateWatch(); stopRegenerateWatch = null; }
-    try {
-      const detail = await getJobDetail(jobId);
-      const result = (detail && detail.result) || null;
-      const jobStatus = String((detail && detail.status) || status);
-      if (result && jobStatus === "done" && result.ok) {
-        if (workspace.state.draftRevision !== revision) {
-          actionHint.value = "草稿在任务期间已有新改动，AI 补全结果未自动回填";
-        } else {
-          applyRegenerateResult(result);
-        }
-      } else {
-        actionHint.value = String(
-          (result && result.reason)
-          || (state && state.job && state.job.error)
-          || (detail && detail.error)
-          || jobStatus
-          || "AI 补全没有结果"
-        );
-      }
-    } catch (e) {
-      actionHint.value = "AI 补全结果读取失败：" + String((e && e.message) || e);
-    } finally {
-      regenerateLoading.value = false;
-    }
-  });
-}
-
-/** 唯一的「AI 补全」入口：按 plan 的内部动作决定补字段还是整段替换（对用户是同一件事）。 */
+/** 唯一的「AI 补全」入口：补字段/整段替换由后端按当前事实决定。 */
 async function runAiAction() {
-  if (aiRunning.value || regenerateLoading.value) return;
-  const view = aiPlanAction.value;
-  if (view && view.action === "regenerate_stage") {
-    const step = evidenceStepName.value;
-    if (!step) return undefined;
-    return runRegenerateStage(step);
-  }
   return aiFillStep();
 }
 
@@ -985,8 +911,8 @@ onMounted(() => {
             <!-- 动作是**步骤级**的（成本与粒度都按步骤算），字段行上不再有按钮。
                  「快验」（整组一次调用）等后端那一轮再上：现在改完一条会自动验那一条 -->
             <!-- 唯一 AI 入口：内部按 plan 决定补字段或整段替换，用户只看到一个「AI 补全」。 -->
-            <el-button size="small" :loading="aiRunning || regenerateLoading"
-                       :disabled="!canAiFill && aiPlanAction?.action !== 'regenerate_stage'"
+            <el-button size="small" :loading="aiRunning"
+                       :disabled="!canAiFill"
                        :title="aiPlanAction?.title || '花钱、分钟级：按当前页面材料生成/修复本段规则，引擎验收通过才写入草稿'"
                        @click="runAiAction">
               AI 补全

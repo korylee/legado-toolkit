@@ -395,50 +395,24 @@ class AgentPlanRequest(BaseModel):
     model_available: Optional[bool] = None
 
 
-class AutofillRunRequest(BaseModel):
-    """一键填充 / AI 补全的输入：**只报引用，不传材料**。
+class StageAssistantRequest(BaseModel):
+    """阶段助手（AI 补全）的输入：**只报当前草稿与引用**，材料从调试任务行取。
 
-    材料在后端：本机引擎调试的 steps/pages 存在任务行 ``result_json``
-    （``get_job(job_id)``），按 ``job_id + step`` 取；前端只传任务号与步骤。
-    """
-
-    job_id: str = ""
-    step: str = "bookUrl"
-    #: AI 段开关：false 只出免费段（不发模型请求），true 才进 Agent 循环。
-    #: **默认 false**：花钱动作必须由调用方显式传 true（用户点击触发的花钱边界）
-    #: ——省略 = 不花钱，不许「忘传就花钱」。
-    use_ai: bool = False
-    #: 只提议这些字段（FILL_SPECS 的蛇形键，如 ``["author"]``）。空 = 整组。
-    #: 单字段「AI 重议」用：一颗按钮只影响一个字段的行。
-    fields: Optional[List[str]] = None
-    #: 复核要重跑整链时**从搜索起跑用的关键词**。单步调试（如只跑正文）的任务行里
-    #: key 就是那一步的 URL，没有关键词——不带这份，正文/目录步的 webView 改动
-    #: 整链复核必失败（「没有可用的搜索关键词」），改动就永远落不进源。
-    #: 前端把「调试选项」里此刻的关键词带上（那是用户刚用过的真事实）。
-    keyword: str = ""
-    #: 手动 loop 的**上一轮** ``agent_loop`` 任务号：重试时据此从它的**结果体 attempts**
-    #: 重建负样本（``attempts[field].tried`` 里试过、引擎没选中的规则 + observed），
-    #: 让这一轮的提示词与上一轮不同。空 = 首轮（无反馈）。重建判据只在后端
-    #: ``agent_loop_job._rejected_from_prev_job``。
-    prev_job_id: str = ""
-    #: 当前草稿源（用户刚改过的那份）。AI 补全按它算，不再回读调试任务当时的旧源。
-    source: Optional[Dict[str, Any]] = None
-
-
-class RegenerateStageRequest(BaseModel):
-    """编辑页 AI 补全的整段模式（``kind="regenerate_stage"``）：只重新生成**当前草稿源**的目标段，所有段都走引擎复跑验收。
-
-    材料与起跑地址来自 ``debug_job_id`` 的结果（或显式 ``url``/``keyword``）；返回通过
-    验收后的源，不改数据库。
+    ``stage`` 取 STAGES（search / bookUrl / toc / content）；补字段还是整段替换由后端
+    按当前草稿与调试事实决定，调用方不传模式。
     """
 
     source: Dict[str, Any]
     stage: str
     debug_job_id: str = ""
+    #: 显式起跑入口（没有调试结果时可用；相对地址需要可解析的基准）
     url: str = ""
     keyword: str = ""
+    #: 只提议这些字段（FILL_SPECS 的蛇形键）；空 = 整段按必需字段裁
+    fields: Optional[List[str]] = None
+    #: 上一轮 stage_assistant 任务号：重试时从它的结果体 attempts 重建负样本
+    prev_job_id: str = ""
     timeout: int = 120
-    replace_existing: bool = True
 
 
 class OutlineRequest(BaseModel):
@@ -472,7 +446,7 @@ class RepairRequest(BaseModel):
 
 
 class RuleTryRequest(BaseModel):
-    """轻量验证（rule_try）的输入：**只报引用**——材料从任务行取（同 `/agent-loop`）。
+    """轻量验证（rule_try）的输入：**只报引用**——材料从任务行取（同 `/stage-assistant`）。
 
     试一条建议规则：引擎在该步的整页 HTML 上直跑它（不跑调试链），返回取到的值。
     它只回答「选不选得中」，不替代整步验收（AGENTS #3）。

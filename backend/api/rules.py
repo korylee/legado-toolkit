@@ -14,15 +14,14 @@ from backend.jobs import debug_materials, runner
 from backend.schemas import (
     AgentPlanRequest,
     RepairRequest,
-    AutofillRunRequest,
     CandidatesRequest,
     CandidateVerifyRequest,
     GenerateSourceRequest,
     ImageProbeRequest,
     JvmDebugRequest,
     OutlineRequest,
-    RegenerateStageRequest,
     RuleTryRequest,
+    StageAssistantRequest,
 )
 
 router = APIRouter()
@@ -287,10 +286,15 @@ async def repair(body: RepairRequest):
     """提交一次修复任务（kind="repair"）：过程与结论走任务事件流，工作台按补丁落草稿。"""
     if not (body.source and body.stage and body.debug_job_id):
         raise HTTPException(400, "缺 source / stage / debug_job_id")
-    return {"job_id": runner.submit("repair", {
-        "source": body.source, "stage": body.stage,
-        "debug_job_id": body.debug_job_id, "keyword": body.keyword,
-        "timeout": body.timeout, "cookie": body.cookie, "proxy": body.proxy})}
+    try:
+        job_id = runner.submit("repair", {
+            "source": body.source, "stage": body.stage,
+            "debug_job_id": body.debug_job_id, "keyword": body.keyword,
+            "timeout": body.timeout, "cookie": body.cookie, "proxy": body.proxy},
+            lane="jvm", lane_kind="debug")
+    except runner.JvmLaneBusyError as exc:
+        raise HTTPException(409, str(exc))
+    return {"job_id": job_id}
 
 
 @router.post("/outline")
@@ -423,45 +427,45 @@ async def rule_try(body: RuleTryRequest, st=Depends(get_store)):
     return refusal_result(after) if after else out
 
 
-@router.post("/agent-loop")
-async def agent_loop(body: AutofillRunRequest, st=Depends(get_store)):
-    """免费段同步返回，AI 段**提交成任务**（``kind="agent_loop"``，返回 ``job_id``）。
+@router.post("/stage-assistant", status_code=202)
+async def stage_assistant(body: StageAssistantRequest):
+    """阶段助手（AI 补全）：一个入口，后端按当前草稿与调试事实决定补字段或整段替换。
 
-    免费段（:func:`core.autofill.autofill_detail`）不发模型请求、不动引擎，秒级返回；
-    AI 段（:func:`core.agent_loop.run_loop`）花模型调用，**只能由用户显式点**
-    （同其它花钱入口的边界）。两条路都从任务行取材料，前端只报引用。
-
-    验收仍是「单步调试验证」（AGENTS #3）：rule_try 只回答「选不选得中」。
+    所有路径落到 ``stage_runner.run_stage``（引擎复跑 + ``segment_usable`` 验收）；
+    返回 ``{job_id, kind: "stage_assistant"}``，结果体形状见
+    ``backend/jobs/stage_assistant_job.py`` 顶部契约。
     """
-    job = st.get_job(body.job_id)
-    if not body.use_ai:
-        # 免费段是纯计算（不发请求、不调模型），秒级返回，不值得起一个任务
-        html, base_url, _result, kind, structured, _runtime = (
-            debug_materials.debug_step_material(job, body.job_id, body.step))
-        from core.autofill import autofill_detail
-        return await asyncio.to_thread(autofill_detail, html, structured,
-                                       step=body.step, material_kind=kind)
-    # AI 段的材料由任务体自己取（含「这一步没有页面材料」时的修复分支，判据也在那）——
-    # 这里不先取：握手那类错误从没有页面开始，提交层照旧判材料就永远 400 在闸外
-    # （实测 2026-10-30 发发漫画：搜索段死于 TLS，点「AI 补全」连任务都提交不了）。
-    # 材料在 debug 任务行里，任务体按 job_id 取（payload 里不放几十万字符的页面）。
-    # `fields` 为空 = **整段补全**：字段清单由任务体的 `plan_stage` 按
-    # `propose_fields(required_only=True)` 裁（判据一份）；这里不要把 `segment_fields`
-    # 全表塞进去——可选字段会把模型问垮，也会让 tocUrl 这类导航元数据被乱补。
+    from backend.jobs import stage_assistant_job
+
     if not isinstance(body.source, dict) or not body.source:
         raise HTTPException(400, "缺少当前草稿源")
-    fields = list(body.fields or [])
-    return {"job_id": runner.submit(
-        "agent_loop",
-        {"debug_job_id": body.job_id, "step": body.step,
-         "fields": fields, "keyword": body.keyword,
-         "prev_job_id": body.prev_job_id, "source": body.source})}
+    stage = str(body.stage or "").strip()
+    if stage not in stage_assistant_job.STAGES:
+        raise HTTPException(400, "未知的段名：%s" % (stage or "（空）"))
+    if int(body.timeout or 0) <= 0:
+        raise HTTPException(400, "timeout 必须是正数")
+    try:
+        job_id = runner.submit("stage_assistant", {
+            "source": body.source,
+            "stage": stage,
+            "debug_job_id": str(body.debug_job_id or ""),
+            "url": str(body.url or "").strip(),
+            "keyword": str(body.keyword or "").strip(),
+            "fields": list(body.fields or []),
+            "prev_job_id": str(body.prev_job_id or ""),
+            "timeout": int(body.timeout or 120),
+        }, lane="jvm", lane_kind="debug")
+    except runner.JvmLaneBusyError as exc:
+        raise HTTPException(409, str(exc))
+    return {"job_id": job_id, "kind": "stage_assistant",
+            "events": "/api/jobs/%s/stream" % job_id}
+
 
 @router.post("/generate-source", status_code=202)
 async def generate_source(body: GenerateSourceRequest):
     """**一键生成源**：给搜索页地址，四段逐步补全与验收（``kind="generate_source"``）。
 
-    与 `/agent-loop` 的分工：那边补**一步**（要先把 debug 任务跑出来），这边从零跑
+    与 `/stage-assistant` 的分工：那边补**一步**（要先把 debug 任务跑出来），这边从零跑
     **四段**（搜索 → 详情 → 目录 → 正文），任一段验收不过就停在那里并交回原因。
 
     立刻返回任务号：四段串起来几十秒到几分钟，过程走
@@ -500,36 +504,4 @@ async def generate_source(body: GenerateSourceRequest):
     except runner.JvmLaneBusyError as exc:
         raise HTTPException(409, str(exc))
     return {"job_id": job_id, "kind": "generate_source",
-            "events": "/api/jobs/%s/stream" % job_id}
-
-
-@router.post("/regenerate-stage", status_code=202)
-async def regenerate_stage(body: RegenerateStageRequest):
-    """编辑页 AI 补全的整段模式：以当前草稿源为种子只重新生成目标段（kind="regenerate_stage"）。
-
-    所有段都由同一个 ``run_stage`` 走引擎复跑验收；返回任务号，终态结果体里是
-    **通过验收后的源**，不改数据库。
-    """
-    from backend.jobs import regenerate_stage_job
-
-    if not isinstance(body.source, dict) or not body.source:
-        raise HTTPException(400, "缺少当前草稿源")
-    stage = str(body.stage or "").strip()
-    if stage not in regenerate_stage_job.STAGES:
-        raise HTTPException(400, "未知的段名：%s" % (stage or "（空）"))
-    if int(body.timeout or 0) <= 0:
-        raise HTTPException(400, "timeout 必须是正数")
-    try:
-        job_id = runner.submit("regenerate_stage", {
-            "source": body.source,
-            "stage": stage,
-            "debug_job_id": str(body.debug_job_id or ""),
-            "url": str(body.url or "").strip(),
-            "keyword": str(body.keyword or "").strip(),
-            "timeout": int(body.timeout or 120),
-            "replace_existing": bool(body.replace_existing),
-        }, lane="jvm", lane_kind="debug")
-    except runner.JvmLaneBusyError as exc:
-        raise HTTPException(409, str(exc))
-    return {"job_id": job_id, "kind": "regenerate_stage",
             "events": "/api/jobs/%s/stream" % job_id}

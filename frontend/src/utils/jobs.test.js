@@ -25,7 +25,7 @@ import {
 
 test("类目映射：登记的 kind 归类，没登记的落「其他」而不是被藏掉", () => {
   assert.equal(jobCategoryOf("jvm_debug"), "debug");
-  assert.equal(jobCategoryOf("agent_loop"), "ai");
+  assert.equal(jobCategoryOf("stage_assistant"), "ai");
   assert.equal(jobCategoryOf("jvm_run"), "check");
   assert.equal(jobCategoryOf("add"), null, "没登记的 kind 落「其他」，页签才推得出来");
   assert.equal(categoryKinds("check"), "jvm_run,check");
@@ -67,8 +67,8 @@ test("其他类型的取消说明不借用批量校验那套说法", () => {
 test("状态与类型都有中文词，未知值原样透出不伪装", () => {
   assert.equal(jobStatusText("running"), "运行中");
   assert.equal(jobKindLabel("jvm_run"), "本机引擎校验");
-  assert.equal(jobKindLabel("regenerate_stage"), "AI 补全");
-  assert.equal(jobCategoryOf("regenerate_stage"), "ai");
+  assert.equal(jobKindLabel("stage_assistant"), "AI 补全");
+  assert.equal(jobCategoryOf("stage_assistant"), "ai");
   assert.equal(jobStatusText("weird"), "weird");
   assert.equal(jobKindLabel("weird"), "weird");
   assert.equal(jobStatusType("done"), "success");

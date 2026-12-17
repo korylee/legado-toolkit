@@ -44,6 +44,15 @@ GAP_CODES = (
 FIX_KINDS = fix_kinds()
 #: 改源时改哪儿：补规则 / 换选择器 / 按层模板 / 登录
 FIX_TARGETS = ("rule", "selector", "layer", "login")
+#: 唯一主动作的种类（前端按钮只认这一种输出）
+PRIMARY_ACTION_KINDS = (
+    "debug",    # 跑一次调试（可带 render=True 取证）
+    "auto_fix", # 确定性修复请求条件
+    "ai_assist",# AI 补全（mode/model 由后端决定补字段或整段替换）
+    "rerun",    # 重跑调试
+    "edit",     # 人工改规则
+    "human",    # 需要人处理（登录/验证/模型配置/能力边界）
+)
 #: 取证通道（权威来源同上：`core/agent_actions.probe_kinds`）
 PROBE_KINDS = probe_kinds()
 
@@ -287,6 +296,83 @@ def _route(context: Mapping[str, Any], model_available: bool) -> Mapping[str, An
         }
 
 
+def _ai_block_reason(context: Mapping[str, Any]) -> str:
+    """AI 补全当前能不能跑（返回阻塞码；空串 = 可以）。
+
+    与 `ai_slot` 分开：`rule_missing` 是缺口不是 AI 阻塞——规则缺失正是 AI 要补的；
+    这里只看材料/登录/模型/过期这些真正让模型跑不了的条件。
+    """
+    material = str(context.get("material_kind") or "")
+    signals = _mapping(context.get("signals"))
+    step = _mapping(context.get("step"))
+    if context.get("render_settled") is False:
+        return "render_unsettled"
+    if signals.get("can_suggest") is False:
+        return "no_page"
+    if signals.get("login_wall") is True:
+        return "login_wall"
+    if signals.get("llm_ready") is False:
+        return "no_model"
+    if step.get("stale") is True:
+        return "stale"
+    if not _material_supported(context):
+        return "material_mismatch"
+    return ""
+
+
+def _primary_action(
+    context: Mapping[str, Any], gap: Optional[Mapping[str, Any]],
+    fix: Optional[Mapping[str, Any]], probe: Optional[Mapping[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """五格 → 界面唯一主动作（前端只渲染它，不再自己组合 fix / ai / probe）。"""
+    if not gap:
+        return None
+    code = str(gap.get("code") or "")
+    fix_kind = str((fix or {}).get("kind") or "")
+    target = str((fix or {}).get("target") or "")
+
+    def make(kind: str, *, mode: str = "deterministic", uses_model: bool = False,
+             replace_existing: bool = False, blocked_reason: str = "",
+             render: bool = False) -> Dict[str, Any]:
+        return {
+            "kind": kind,
+            "mode": mode,
+            "uses_model": bool(uses_model),
+            "replace_existing": bool(replace_existing),
+            "reason_code": code,
+            "target": target,
+            "blocked_reason_code": blocked_reason,
+            "render": bool(render),
+        }
+
+    if fix_kind == "autofix":
+        return make("auto_fix")
+    if fix_kind == "run_debug":
+        return make("debug")
+    if fix_kind == "rerun":
+        return make("rerun")
+    if fix_kind in ("edit_rule", "regenerate_stage", "apply_candidate"):
+        block = _ai_block_reason(context)
+        if not block:
+            return make("ai_assist", mode="model", uses_model=True,
+                        replace_existing=(fix_kind == "regenerate_stage"))
+        if block == "stale":
+            return make("rerun", blocked_reason=block)
+        if block in ("material_mismatch", "no_page") and probe:
+            return make("debug", render=bool(probe.get("render")),
+                        blocked_reason=block)
+        if block == "no_model":
+            return make("edit", blocked_reason=block)
+        if block in ("login_wall", "render_unsettled", "material_mismatch", "no_page"):
+            return make("human", blocked_reason=block)
+        return make("edit", blocked_reason=block)
+    if probe:
+        return make("debug", render=bool(probe.get("render")))
+    if code in ("stale", "render_unsettled"):
+        return make("rerun")
+    return make("human", blocked_reason=code)
+
+
 def build_plan(
     context: Mapping[str, Any] | None,
     *,
@@ -309,6 +395,9 @@ def build_plan(
     if gap and probe is None and channel == "jvm" and gap["code"] in _PROBE_GAPS:
         # 本机取证能力不具备：不给点了没用的按钮，把原因交给界面取词（AGENTS #4）。
         probe_reason = "no_probe_channel"
+    fix = _fix_for(gap["code"], layer, context) if gap else None
+    ai = ai_slot(context)
+    primary_action = _primary_action(context, gap, fix, probe)
     return {
         "layer": layer,
         "target": {
@@ -317,10 +406,11 @@ def build_plan(
         },
         "gap": gap,
         "deferred_gaps": gaps[1:],
-        "fix": _fix_for(gap["code"], layer, context) if gap else None,
+        "primary_action": primary_action,
+        "fix": fix,
         "probe": probe,
         "probe_reason": probe_reason,
-        "ai": ai_slot(context),
+        "ai": ai,
         "action": str(route.get("action") or ""),
         "reason_code": str(route.get("reason_code") or ""),
         "reason": str(route.get("reason") or ""),

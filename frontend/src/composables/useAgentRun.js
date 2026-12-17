@@ -1,4 +1,4 @@
-// 一轮 AI 补全（`kind="agent_loop"`）的观测与收尾——**唯一一份**。
+// 一轮 AI 补全（`kind="stage_assistant"`）的观测与收尾——**唯一一份**。
 //
 // 提交任务 → 吃观测流逐字段处理 → 结束时取结果体写回输入框。AI 补全弹窗要同一个任务的
 // 状态与逐字段四态，读的就是这一份——抄一份的后果不是报错，是「弹窗说补上了 2 个，
@@ -15,7 +15,7 @@
 // 弹窗里看不到」（2026-10-20 真发生过一次）。
 import { computed, watch } from "vue";
 
-import { agentLoop } from "../api/rules";
+import { stageAssistant } from "../api/rules";
 import { cancelJob, getJobDetail, listJobs } from "../api/jobs";
 import { useJobs } from "../composables/useJobs";
 import {
@@ -229,12 +229,11 @@ export function useAgentRun() {
     running.value = true;
     let submitted = null;
     try {
-      submitted = await agentLoop({
-        job_id: String(parent || ""),
-        step: stepName,
-        use_ai: true,
-        keyword: String(keyword || ""),
+      submitted = await stageAssistant({
         source,
+        stage: stepName,
+        debug_job_id: String(parent || ""),
+        keyword: String(keyword || ""),
         ...(Array.isArray(only) && only.length ? { fields: only.map(String) } : {}),
       });
     } catch (e) {
@@ -261,7 +260,7 @@ export function useAgentRun() {
   async function resume({ debugJobId: parent = "", step: stepName = "", onDone = null } = {}) {
     if (running.value || jobId.value) return null;
     try {
-      const page = await listJobs({ kind: "agent_loop", status: "active" });
+      const page = await listJobs({ kind: "stage_assistant", status: "active" });
       const row = ((page && page.items) || [])[0] || null;
       if (!row || !row.id) return null;
       if (stepName) step.value = stepName;

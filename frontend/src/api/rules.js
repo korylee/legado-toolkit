@@ -84,12 +84,12 @@ export const applyHeader = (body) =>
 export const repair = (body) =>
   api.post("/rules/repair", body);
 
-// Agent 循环（一轮）：**AI 段是一次任务**——提交后返回 {job_id}，过程从那条观测流
-// 看（events 里有 ai_family / ai_try / ai_accepted / ai_failed），模型调用的输入输出
-// 落该任务的 llm.jsonl（`/api/jobs/{id}/llm-calls`）。跑完的结果体走 getJobDetail。
-// use_ai=false 时仍是免费段的同步返回（纯计算，秒级）。花钱动作，用户显式点击触发。
-export const agentLoop = (body) =>
-  api.post("/rules/agent-loop", body);
+// 阶段助手（AI 补全）：单一任务类型 kind="stage_assistant"。
+// 提交 { source, stage, debug_job_id, keyword } → 后端按当前草稿与调试事实决定补字段或整段替换；
+// 过程走 assistant.phase / ai_call / candidate 事件，模型调用账在 llm.jsonl；
+// 终态结果体在 getJobDetail：{ok, stage, reason, source?, changes[], fields[], attempts, budget}。
+export const stageAssistant = (body) =>
+  api.post("/rules/stage-assistant", body);
 
 // **一键生成源**：给一个带关键词的搜索页地址，四段（搜索 → 详情 → 目录 → 正文）
 // 逐步 AI 补全、每段落规则后重跑验收，任一段不过就停在那里。
@@ -99,13 +99,6 @@ export const agentLoop = (body) =>
 // （{passed, stop_reason, stages[], source}）。
 export const generateSource = (body) =>
   api.post("/rules/generate-source", body);
-
-// **AI 补全的整段模式**（内部 kind=regenerate_stage）：以当前草稿源为种子重跑目标段，
-// 清掉本段旧规则并由引擎复跑验收。前端与「AI 补全」共用一个业务入口，不再单独出按钮。
-// 提交即返回 {job_id}；终态结果体在 getJobDetail：{ok, stage, reason, source?, fields}；
-// 只有 ok 且带 source 才回填草稿（不保存）。
-export const regenerateStage = (body) =>
-  api.post("/rules/regenerate-stage", body);
 
 // 这次 AI 补全用过的模型调用（摘要列表；全文按 seq 单取 `/llm-calls/{seq}`）。
 export const jobLlmCalls = (jobId, after = 0) =>

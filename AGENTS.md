@@ -142,6 +142,7 @@
     不同的先做）；② 改源与引擎取证分栏，取证不占主动作位；③ 规则为空是全局前置，跑调试也
     读不出；④ 后端只出缺口码与动作种类（`core/agent_plan`/`core/agent_actions`），取词在消费侧
     （契约 `tests/test_agent_plan.py`）。判据分散＝同一件事说三遍、动作互相覆盖。
+    `primary_action` 是界面唯一主动作（后端合并 fix / ai / probe / 阻塞原因），前端只渲染它。
 
 25. **运行观测只有一条读法：状态与事件从一个生产者出，界面不许自己取数。**
     `GET /api/jobs/{id}/timeline`（拉）与 `/stream`（SSE）渲染**同一帧**；事件与失败是
@@ -166,6 +167,9 @@
     只定起跑顺序/地址；材料→补全→落规则→引擎复跑验收→重试→webView/请求头落源都走它。
     所有段必须 `_debug_once` + `segment_usable` 验收，`fill.verified` 不算通过；
     `replace_existing` 先清本段 `FIELD_RULE_PATH` 旧字段并继承旧 URL 选项；任务只收当前草稿源。
+    AI 补全只有一个任务入口（`backend/jobs/stage_assistant_job.py`，`kind="stage_assistant"`）：
+    补字段还是整段替换由后端按草稿与调试事实决定，结果体统一 `{ok, stage, reason, source?,
+    changes[], fields[], attempts, budget}`，进度事件统一 `assistant.*`；前端不再分两条链。
 
 29. **新书源壳只有一处构造（`core.build.new_source_shell`）：四组空规则 + 默认 `header`。**
     缺默认 header 时 App 与本地验收各补各的 UA，验收用的请求头不等于保存后发出去的；
