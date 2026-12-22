@@ -171,7 +171,7 @@ const pendingCheckUrls = ref([]);
 watch(checkDialog, (v) => {
   if (!v) return;
   nextTick(() => {
-    if (jvmFormRef.value) jvmFormRef.value.reload();
+    jvmFormRef.value?.reload();
   });
 });
 
@@ -287,7 +287,7 @@ async function runJvmBatch() {
   // 三种范围各自的入参：勾选给 urls、筛选给 filter、全量什么都不给
   // 本次参数（关键词 / 超时 / 并发 / 挡位）跟着请求走、**不写回设置**：
   // 形状同本地校验的 `check: {...}`，表单那边已经把它们做成可编辑的
-  const params = jvmFormRef.value ? jvmFormRef.value.params() : {};
+  const params = jvmFormRef.value?.params() ?? {};
   const payload =
     scope === "selected"
       ? { urls: pendingCheckUrls.value, params }
@@ -406,7 +406,7 @@ const { runningCount: jobRunning, activeJobs, upsertJob, watchJob } = useJobs();
 function openJobDetail(jobId = "") {
   const id = String(
     jobId ||
-    (checkResult.value && checkResult.value.jobId) ||
+    (checkResult.value?.jobId) ||
     checkJobId.value ||
     jvmJobId.value ||
     "");
@@ -973,7 +973,7 @@ onUnmounted(() => {
     </div>
 
     <!-- 桌面：筛选一行、操作一行。显式分行，不靠 flex-wrap 决定断点 -->
-    <div class="bar bar-rows page-toolbar desktop-only" v-if="!isMobile">
+    <div v-if="!isMobile" class="bar bar-rows page-toolbar desktop-only">
       <div class="bar-row">
         <!-- 六个筛选字段 + 查询/重置：与移动端底部抽屉**同一个组件**（那一处是 sheet） -->
         <SourceFilterForm variant="bar" :query="query" :tags="tags" @search="search" @reset="reset" />
@@ -1171,14 +1171,14 @@ onUnmounted(() => {
           <template #default="{ row }">
             <a href="#" @click.prevent="openEdit(row)">{{
               row.name || "（无名）"
-            }}</a>
+              }}</a>
             <span v-if="isDisabled(row)" class="muted disabled-note">已停用</span>
           </template>
         </el-table-column>
         <el-table-column label="类型" width="88" align="center">
           <template #default="{ row }">{{
             typeLabel(row.source_type)
-          }}</template>
+            }}</template>
         </el-table-column>
         <el-table-column label="状态" min-width="170" align="center">
           <template #default="{ row }">
@@ -1192,7 +1192,7 @@ onUnmounted(() => {
               </template>
               <el-tag size="small" :type="healthCell(row).type">{{
                 healthCell(row).label
-              }}</el-tag>
+                }}</el-tag>
             </el-tooltip>
             <el-tag v-else-if="healthCell(row)" size="small" :type="healthCell(row).type">
               {{ healthCell(row).label }}
@@ -1200,7 +1200,7 @@ onUnmounted(() => {
             <span v-else class="muted">未校验</span>
             <el-tag v-for="t in requirementCells(row)" :key="t.key" size="small" :type="t.type" class="req-tag">{{
               t.label
-            }}</el-tag>
+              }}</el-tag>
           </template>
         </el-table-column>
         <!-- 「验证」是**一列一结论**：引擎只剩一台，所以不再并排一列「JVM」。
@@ -1295,7 +1295,7 @@ onUnmounted(() => {
               <!-- 显示**验到哪一步**与实际结果；详细证据收进同一个 tooltip -->
               <span v-if="row.probe_depth" :class="depthClass(row)">{{
                 depthText(row)
-              }}</span>
+                }}</span>
               <span v-else class="muted">未校验</span>
             </el-tooltip>
           </template>

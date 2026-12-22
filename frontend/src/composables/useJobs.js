@@ -8,7 +8,7 @@
 //    明细弹窗、时间线面板、列表页在跑条、生成弹窗盯着——各开一条 SSE 就会撞浏览器
 //    的同源连接上限，各存一份状态就会出现"弹窗说在跑、时间线说完了"。所以按
 //    **引用计数**共用一条流与一份合并后的状态；没人看时关流。
-import { ref, computed } from "vue";
+import { computed, ref } from "vue";
 
 import { openJobStream } from "../api/jobs";
 import { emptyRun, mergeFrame } from "../utils/runStream";
@@ -105,7 +105,7 @@ function noteFrame(frame) {
  */
 function watchJob(id, onDone) {
   const key = String(id || "");
-  if (!key) return () => {};
+  if (!key) return () => { };
   let entry = streams.get(key);
   if (!entry) {
     entry = { refs: 0, stop: null, done: false, callbacks: new Set() };
@@ -134,7 +134,7 @@ function watchJob(id, onDone) {
  *  给「关掉调试弹窗但任务还在跑」用——这是任务生命周期，不是某个组件的副作用。 */
 function retainJob(id) {
   const key = String(id || "");
-  if (!key) return () => {};
+  if (!key) return () => { };
   let stop = null;
   stop = watchJob(key, (state) => {
     const status = String((state && state.job && state.job.status) || "");
@@ -144,6 +144,8 @@ function retainJob(id) {
 }
 
 export function useJobs() {
-  return { active, activeJobs, runningCount, upsertJob, jobById, removeJob,
-           runs, frameOf, watchJob, retainJob };
+  return {
+    active, activeJobs, runningCount, upsertJob, jobById, removeJob,
+    runs, frameOf, watchJob, retainJob
+  };
 }
