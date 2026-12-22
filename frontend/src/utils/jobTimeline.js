@@ -10,6 +10,7 @@ import { STEP_LABELS } from "./steps.js";
 // `ai_*` 不在这里取词：那一轮的字段名与四态是 AI 补全弹窗的读者，取词在
 // `utils/agentRun`（唯一一份），这里只分派。
 import { agentEventLine } from "./agentRun.js";
+import { ASSISTANT_PHASE_TEXT } from "./assistant.js";
 
 // 「这一块走的是哪条引擎」的取词（**唯一一份**）：块开始/结束/失败三处都说它。
 // 各写一遍时，分歧正好落在不报错的地方——同一块开头说 Gradle、结尾说常驻引擎。
@@ -27,14 +28,6 @@ const ENGINE_STAGE_TEXT = {
   queue_wait: "等待空闲引擎",
 };
 
-const ASSISTANT_PHASE_TEXT = {
-  starting: "准备中",
-  reading_material: "读取页面材料",
-  proposing_rules: "生成规则候选",
-  applying_rules: "写入规则",
-  verifying: "引擎验收",
-  retrying: "重试",
-};
 
 const secText = (v) => (v != null ? `${v} 秒` : "");
 
@@ -160,6 +153,28 @@ function formatStateEvent(ev, opts = {}) {
     if (to === "running") return { text: "开始调试", tone: "info" };
     if (to === "done") return { text: `调试完成${sec(data.cost_sec)}`, tone: "info" };
     if (to === "failed") return { text: `调试中止：${data.reason || "原因未记录"}`, tone: "error" };
+  }
+  if (entity === "repair") {
+    if (to === "diagnosed") return { text: `${head}定位请求条件`, tone: "info" };
+    if (to === "candidate") {
+      const scope = data.scope === "source" ? "源级请求条件" : "URL 请求条件";
+      const ok = data.ok === true || data.status === "applied" || data.status === "already";
+      return {
+        text: `${head}复核${scope}：${ok ? "通过" : "未通过"}${!ok && data.reason ? "（" + data.reason + "）" : ""}`,
+        tone: ok ? "info" : "warn",
+      };
+    }
+    if (to === "done") {
+      return data.applied
+        ? { text: `${head}自动修复通过引擎复核`, tone: "info" }
+        : { text: `${head}没有可落地的修复${data.reason ? "：" + data.reason : ""}`, tone: "warn" };
+    }
+    if (to === "needs_evidence") {
+      return { text: `${head}自动修复需要补充证据${data.reason ? "：" + data.reason : ""}`, tone: "warn" };
+    }
+    if (to === "failed") {
+      return { text: `${head}自动修复失败${data.reason ? "：" + data.reason : ""}`, tone: "error" };
+    }
   }
   if (entity === "login_check") {
     if (to === "running") return { text: `${head}生成过验证规则`, tone: "info" };

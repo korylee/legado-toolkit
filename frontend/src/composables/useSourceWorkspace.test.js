@@ -98,6 +98,25 @@ test("另存为腾空草稿地址，取消还原；保存后落新基线", () =>
   assert.equal(workspace.dirty.value, false);
 });
 
+test("助手改动可撤销，手动改字段只撤掉该字段的高亮", () => {
+  const workspace = createSourceWorkspace();
+  workspace.open({ source });
+  workspace.recordAssistantChange({
+    beforeSource: source,
+    afterSource: { ...source, ruleSearch: { bookList: ".new" } },
+    changes: [{ path: "ruleSearch.bookList" }, { path: "ruleToc.chapterList" }],
+    step: "search",
+  });
+  assert.deepEqual(workspace.state.assistantChanged,
+                   ["ruleSearch.bookList", "ruleToc.chapterList"]);
+  workspace.ackAssistantField("ruleSearch.bookList");
+  assert.deepEqual(workspace.state.assistantChanged, ["ruleToc.chapterList"]);
+  assert.ok(workspace.state.assistantUndo);
+  workspace.clearAssistantChange();
+  assert.equal(workspace.state.assistantUndo, null);
+  assert.deepEqual(workspace.state.assistantChanged, []);
+});
+
 test("setUserTags 去重去空", () => {
   const workspace = createSourceWorkspace();
   workspace.setUserTags(["精排", "精排", "", "  跟读  "]);

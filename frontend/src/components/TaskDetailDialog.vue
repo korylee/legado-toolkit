@@ -102,12 +102,13 @@ const inFlight = computed(() => jobIsInFlight(job.value.status));
 const kind = computed(() => String(job.value.kind || ""));
 const isDebug = computed(() => kind.value === "jvm_debug");
 const isAgent = computed(() => kind.value === "stage_assistant");
+const isRepair = computed(() => kind.value === "repair");
 const isGenerate = computed(() => kind.value === "generate_source");
 //: 有没有**自带的 body**（骨架之外它总有可看的东西）。没有的 kind（导入、连通性检查这类）
 //: 才轮到说「没有可展示的结果」——判据按 kind，不按「有没有 summary」：调试跑完
 //: 没有 summary，照旧判据会在结果正上方说这句自相矛盾的话。
 const hasOwnBody = computed(() =>
-  ["jvm_run", "check", "jvm_debug", "stage_assistant",
+  ["jvm_run", "check", "jvm_debug", "stage_assistant", "repair",
    "generate_source"].includes(kind.value),
 );
 const title = computed(() => {
@@ -117,6 +118,12 @@ const title = computed(() => {
       || job.value.phase || "");
     const word = STEP_LABELS[stage];
     return "AI 补全" + (word || "段落") + (inFlight.value ? "进行中" : "明细");
+  }
+  if (isRepair.value) {
+    const stage = String((detail.value && detail.value.subject_stage)
+      || job.value.phase || "");
+    const word = STEP_LABELS[stage];
+    return "自动修复" + (word ? " · " + word : "") + (inFlight.value ? "进行中" : "明细");
   }
   return jobDetailTitle(kind.value, inFlight.value);
 });
@@ -418,7 +425,7 @@ async function deleteJob() {
            它决定这次会不会慢，与逐块明细是同一件事。`job-kind` 让取词按 lane 分派
            （调试那条线是引擎原文，不另摆时间戳列）。AI 补全的线在 `AgentRunPanel` 里。 -->
       <JobTimeline
-        v-if="['jvm_run', 'jvm_debug', 'generate_source', 'stage_assistant'].includes(kind)"
+        v-if="['jvm_run', 'jvm_debug', 'generate_source', 'stage_assistant', 'repair'].includes(kind)"
         :job-id="jobId"
         :job-kind="kind"
         :status="job.status"

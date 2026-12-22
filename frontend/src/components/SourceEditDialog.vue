@@ -41,7 +41,7 @@ import { dotClass, verdictTagType } from "../utils/stepStrip";
 import { debugRunState } from "../utils/debugRun";
 import { SOURCE_WORKSPACE_KEY } from "../composables/useSourceWorkspace";
 // 一轮 AI 补全的在途状态（模块级单例）：运行条要能看见它、也能开它的明细
-import { useAgentRun } from "../composables/useAgentRun";
+import { useStageAssistant } from "../composables/useStageAssistant";
 // 壳顶 alert 的三档都读这一份观测（取数还是那条流，本件只认任务行）
 import { useJobs } from "../composables/useJobs";
 import { getJobDetail } from "../api/jobs";
@@ -79,12 +79,17 @@ const debugSources = computed(() => ({
 //: 运行条那一行字：相位码与事实来自后端，词在 `utils/debugRun`（与批量校验共用同一份）
 const runLine = computed(() => debugRunState(runStatus.value, elapsedMs.value));
 
-//: AI 补全在跑：那一轮只有一个事实（在跑），逐字段的四态在规则页签的过程条上
-const agent = useAgentRun();
-const aiRunning = computed(() => agent.running.value);
-const aiRunningText = "AI 补全执行中";
+//: AI 补全/自动修复在跑：那一轮只有一个事实（在跑），逐字段的四态在规则页签的过程条上
+const assistant = useStageAssistant();
+const activeAssistant = computed(() => assistant.activeJob());
+const aiRunning = computed(() => activeAssistant.value.running);
+const aiRunningText = computed(() => {
+    const kind = activeAssistant.value.kind;
+    if (kind === "repair") return "自动修复执行中";
+    return "AI 补全执行中";
+});
 function cancelAiRun() {
-    return agent.cancel();
+    return assistant.cancelActive();
 }
 
 // —— 壳顶 alert：三档异步任务**同一条路子**（在途一行字 + 明细 + 取消；终态保留「明细」）——
@@ -120,7 +125,7 @@ const genRunText = computed(() => {
 
 const stripText = computed(() => {
     if (running.value) return runLine.value.text;
-    if (aiRunning.value) return aiRunningText;
+    if (aiRunning.value) return aiRunningText.value;
     if (generating.value) return genRunText.value;
     const l = lastRun.value || {};
     const word = jobStatusText(l.status) || "已结束";
@@ -131,7 +136,10 @@ const stripText = computed(() => {
 /** 当前（或最近一次）运行的明细指向哪一个任务。 */
 function currentDetailTarget() {
     if (running.value) return ["jvm_debug", String(runId.value || "")];
-    if (aiRunning.value) return ["stage_assistant", String(agent.jobId.value || "")];
+    if (aiRunning.value) {
+        const active = activeAssistant.value;
+        return [String(active.kind || ""), String(active.jobId || "")];
+    }
     if (generating.value) return ["generate_source", genJobId.value];
     const l = lastRun.value || {};
     return [l.kind, l.id];
@@ -161,9 +169,6 @@ function openDetailNow(kind, id) {
 // 同样命中（重挂会置这两个 ref），符合「跑着的东西必须看得见」。
 watch([running, runId], ([on, id]) => {
     if (on && id) openDetailNow("jvm_debug", id);
-});
-watch([aiRunning, () => agent.jobId.value], ([on, id]) => {
-    if (on && id) openDetailNow("stage_assistant", id);
 });
 
 function onGenStarted(id) {
@@ -200,8 +205,12 @@ watch(running, (v, old) => {
     if (runId.value) void snapshotTerminal("jvm_debug", runId.value);
 });
 watch(aiRunning, (v, old) => {
-    if (old && !v && agent.jobId.value)
-        void snapshotTerminal("stage_assistant", agent.jobId.value);
+    if (old && !v) {
+        const last = assistant.lastJobInfo() || {};
+        const id = String(last.id || "");
+        const kind = String(last.kind || "");
+        if (id && kind) void snapshotTerminal(kind, id);
+    }
 });
 
 /** 字段写入的唯一入口：规则页签拿它当 `updateField`（AI 建议值与 AI 补全落框都走这里） */
@@ -220,9 +229,23 @@ function setPath(path, value) {
     };
 }
 
-/** 规则页签 AI 补全（整段模式）通过验收后的整源回填入口：只改草稿，不保存。 */
-function replaceFormSource(source) {
-    const src = clone(source || {});
+/** 助手结果回填草稿的唯一入口：修订号冲突保护 + workspace 记录撤销/高亮。 */
+function applyAssistantResult(payload = {}) {
+    const { source, changes = [], step = "", label = "", kind = "",
+            baseRevision = null, force = false } = payload;
+    if (!source || typeof source !== "object") {
+        return { applied: false, reason: "结果里没有可回填的源" };
+    }
+    if (!force && baseRevision != null
+        && workspace.state.draftRevision !== baseRevision) {
+        return {
+            applied: false,
+            conflict: true,
+            reason: "草稿在任务期间已有新改动，结果未自动回填",
+        };
+    }
+    const before = clone(form.value);
+    const src = clone(source);
     form.value = { ...blank(), ...src };
     const parsed = splitSystemUser(form.value.bookSourceGroup || "");
     systemTags.value = parsed.system;
@@ -231,6 +254,32 @@ function replaceFormSource(source) {
         : "";
     syncRawFromForm();
     commitDraft();
+    workspace.recordAssistantChange({
+        beforeSource: before,
+        afterSource: form.value,
+        changes,
+        step,
+        label,
+        kind,
+    });
+    return { applied: true };
+}
+
+/** 撤销最近一次助手改动（只在当前编辑会话内有效）。 */
+function undoAssistant() {
+    const undo = workspace.state.assistantUndo;
+    if (!undo) return false;
+    const src = clone(undo.beforeSource || {});
+    form.value = { ...blank(), ...src };
+    const parsed = splitSystemUser(form.value.bookSourceGroup || "");
+    systemTags.value = parsed.system;
+    manualStatus.value = workspace.state.statusLocked
+        ? parsed.system.find((t) => isStatusTag(t)) || ""
+        : "";
+    syncRawFromForm();
+    commitDraft();
+    workspace.clearAssistantChange();
+    return true;
 }
 
 const systemTags = ref([]);
@@ -1001,7 +1050,8 @@ async function applyGenerated(result) {
                     v-model:active-rule-tab="activeRuleTab"
                     :form="form"
                     :update-field="setPath"
-                    :replace-source="replaceFormSource"
+                    :apply-assistant-result="applyAssistantResult"
+                    :undo-assistant="undoAssistant"
                     @ran="expandTestFailures"
                 />
             </el-tab-pane>

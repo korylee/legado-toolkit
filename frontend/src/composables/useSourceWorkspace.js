@@ -53,6 +53,8 @@ export function createSourceWorkspace() {
     state.statusLocked = false;
     state.saveAsMode = false;
     state.savedUrl = "";
+    state.assistantUndo = null;
+    state.assistantChanged = [];
     state.visible = true;
   }
 
@@ -65,6 +67,8 @@ export function createSourceWorkspace() {
     state.sourceUrl = String(state.source?.bookSourceUrl || state.sourceUrl || "");
     state.savedUrl = String(state.source?.bookSourceUrl || "");
     state.savedRevision = state.draftRevision;
+    state.assistantUndo = null;
+    state.assistantChanged = [];
   }
 
   function updateDraft(source) {
@@ -77,7 +81,6 @@ export function createSourceWorkspace() {
   }
 
   function markSaved(source = state.source) {
-
     state.source = clone(source || null);
     state.baseSnapshot = clone(state.source);
     state.sourceUrl = String(state.source?.bookSourceUrl || state.sourceUrl || "");
@@ -85,6 +88,8 @@ export function createSourceWorkspace() {
     state.savedRevision = state.draftRevision;
     state.savedAt = Date.now();
     state.saveAsMode = false;
+    state.assistantUndo = null;
+    state.assistantChanged = [];
   }
 
   function setUserTags(tags) {
@@ -152,6 +157,38 @@ export function createSourceWorkspace() {
     state.draftRevision += 1;
     state.savedRevision = state.draftRevision;
     state.saveAsMode = false;
+    state.assistantUndo = null;
+    state.assistantChanged = [];
+  }
+
+  /** 记下一次助手改动（applyAssistantResult 成功后才调）：供撤销与字段高亮。 */
+  function recordAssistantChange({ beforeSource, afterSource, changes = [], step = "",
+                                  label = "", kind = "" } = {}) {
+    state.assistantUndo = {
+      beforeSource: clone(beforeSource || {}),
+      afterSource: clone(afterSource || {}),
+      changes: Array.isArray(changes) ? changes : [],
+      step: String(step || ""),
+      label: String(label || ""),
+      kind: String(kind || ""),
+      at: Date.now(),
+    };
+    state.assistantChanged = (Array.isArray(changes) ? changes : [])
+      .map((c) => String((c && c.path) || "")).filter(Boolean);
+  }
+
+  function clearAssistantChange() {
+    state.assistantUndo = null;
+    state.assistantChanged = [];
+  }
+
+  /** 用户手动改了某条规则：这条字段的「AI 修改」高亮消掉（撤销仍保留）。 */
+  function ackAssistantField(path) {
+    const target = String(path || "");
+    if (!target || !state.assistantChanged.length) return;
+    state.assistantChanged = state.assistantChanged.filter((p) => (
+      p !== target && !p.startsWith(target + ".") && !target.startsWith(p + ".")
+    ));
   }
 
   /**
@@ -183,6 +220,8 @@ export function createSourceWorkspace() {
     state.saveAsMode = false;
     state.savedUrl = "";
     state.loading = false;
+    state.assistantUndo = null;
+    state.assistantChanged = [];
   }
 
   return {
@@ -202,6 +241,9 @@ export function createSourceWorkspace() {
     setDebugMaterial,
     pageOfStep,
     hasDebugMaterial,
+    recordAssistantChange,
+    clearAssistantChange,
+    ackAssistantField,
     discard,
     requestClose,
     close,

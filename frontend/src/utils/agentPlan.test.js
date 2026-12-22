@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { FIX_ACTIONS, fixView, gapLine } from "./agentPlan.js";
+import { gapLine, primaryView } from "./agentPlan.js";
 
 test("gapLine speaks one sentence per gap code, unknown codes show raw", () => {
   // 请求条件这一档指向**能替人做的动作**（自动修复会落成源改动并复核）；选项语法
@@ -21,16 +21,31 @@ test("gapLine speaks one sentence per gap code, unknown codes show raw", () => {
   assert.equal(gapLine({ gap: { code: "x_new" } }).text, "x_new");
 });
 
-test("fixView 按 fix.kind 给动作与对象文案，未知 kind 原样显示", () => {
-  for (const kind of Object.keys(FIX_ACTIONS)) {
-    assert.ok(fixView({ fix: { kind } }, { stepLabel: "正文" }).action, kind);
-  }
-  const regen = fixView({ fix: { kind: "regenerate_stage" } }, { stepLabel: "正文" });
-  assert.equal(regen.action, "ai_fill");
-  assert.equal(regen.label, "AI 补全正文");
-  assert.equal(fixView({ fix: { kind: "regenerate_stage" } }).label, "AI 补全");
-  assert.equal(fixView({ fix: { kind: "edit_rule" } }, { stepLabel: "目录" }).label,
-               "AI 补全目录");
-  assert.equal(fixView({ fix: { kind: "x_new" } }, { stepLabel: "目录" }).label, "x_new");
-  assert.equal(fixView({ fix: null }), null);
+test("primaryView 只读后端 primary_action 决定按钮与阻塞文案", () => {
+  const ai = primaryView({ primary_action: { kind: "ai_assist", uses_model: true,
+    replace_existing: true, reason_code: "fail_content" } }, { stepLabel: "正文" });
+  assert.equal(ai.label, "AI 补全");
+  assert.equal(ai.kind, "ai_assist");
+  assert.match(ai.title, /重写本段旧规则/);
+  const fix = primaryView({ primary_action: { kind: "auto_fix",
+    reason_code: "request_condition" } }, { stepLabel: "目录" });
+  assert.equal(fix.label, "自动修复");
+  const blocked = primaryView({ primary_action: { kind: "human",
+    blocked_reason_code: "login_wall", reason_code: "request_condition" } });
+  assert.equal(blocked.label, "");
+  assert.match(blocked.blockedReason, /登录或验证/);
+  const render = primaryView({ primary_action: { kind: "debug", render: true } },
+    { stepLabel: "正文" });
+  assert.equal(render.label, "渲染并调试正文");
+  const script = primaryView({
+    primary_action: { kind: "ai_assist", target: "script", uses_model: true,
+                      reason_code: "script_error" },
+  }, { stepLabel: "搜索" });
+  assert.match(script.title, /脚本/);
+  assert.equal(script.target, "script");
+  const line = gapLine({ gap: { code: "script_error", detail: "ReferenceError: x" } },
+                       { stepLabel: "搜索" });
+  assert.match(line.text, /报错/);
+  assert.equal(line.detail, "ReferenceError: x");
+  assert.equal(primaryView({}), null);
 });

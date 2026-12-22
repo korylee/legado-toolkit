@@ -2,10 +2,8 @@
 //
 // 判据一份在 `core/agent_plan.build_plan`（后端只出缺口码与动作种类），事实由后端
 // `backend/jobs/plan_facts` 从任务行读；前端只送 `debug_job_id + 当前草稿`。
-// 这里做两件事：`gapLine(plan)` 按缺口码取一句人话，`fixView(plan)` 按 fix.kind
-// 给出动作与按钮文案。认不出的码**原样显示**：那是对端多了一个码，藏起来就没人
-// 知道要补这一条（AGENTS #4）。两个 AI 模式（补字段 / 整段替换）都收进同一个
-// 「AI 补全」动作，不再各起一个业务按钮名。
+// 这里把 `gap` 取成一句人话、把 `primary_action` 取成按钮文案。认不出的码
+// **原样显示**：那是对端多了一个码，藏起来就没人知道要补这一条（AGENTS #4）。
 
 //: 缺口码 → 一句话。**必须与 `core/agent_plan.GAP_CODES` 逐码对齐**（契约测试钉住）。
 //: 句子里带可执行的东西（加什么、点哪里），不解释机制。`{step}` 是**当前步骤名**
@@ -45,61 +43,86 @@ const STEP_FALLBACK = "该步";
  * `stepLabel` = 当前步骤名（`utils/steps.STEP_LABELS` 的取值），填进句子里的 `{step}`。
  */
 export function gapLine(plan, { stepLabel = "" } = {}) {
-  const code = String(((plan || {}).gap || {}).code || "");
+  const gap = (plan && plan.gap) || {};
+  const code = String(gap.code || "");
   if (!code) return null;
   const text = (GAP_TEXT[code] || code)
     .replaceAll("{step}", stepLabel || STEP_FALLBACK);
-  return { code, text };
+  const detail = String(gap.detail || "");
+  return detail ? { code, text, detail } : { code, text };
 }
 
-//: fix.kind → 前端执行动作。**必须与 `core.agent_actions.fix_kinds()` 逐码对齐**
-//: （契约测试钉住）：后端只出码，动作和文案都在这一层。
-export const FIX_ACTIONS = {
-  edit_rule: "ai_fill",
-  run_debug: "run_debug",
-  rerun: "rerun",
-  autofix: "autofix",
-  regenerate_stage: "ai_fill",
-};
-
-const FIX_TEXT = {
-  edit_rule: "AI 补全{step}",
-  run_debug: "开始调试{step}",
+//: 唯一主动作的按钮文案（与 `core.agent_plan.PRIMARY_ACTION_KINDS` 逐码对齐）
+export const PRIMARY_ACTION_LABELS = {
+  debug: "调试{step}",
+  auto_fix: "自动修复",
+  ai_assist: "AI 补全",
   rerun: "重新调试{step}",
-  autofix: "自动修复",
-  regenerate_stage: "AI 补全{step}",
+  edit: "修改{step}规则",
+  human: "",
 };
 
-const FIX_TITLES = {
-  edit_rule: "让 AI 按当前页面材料补全{step}规则",
-  run_debug: "跑一次调试取得页面材料",
+const PRIMARY_ACTION_TITLES = {
+  debug: "跑一次本机引擎调试取得页面材料",
+  auto_fix: "换一种请求条件再复核，引擎通过才写回草稿",
+  ai_assist: "让 AI 按当前页面材料补全{step}规则，引擎验收通过才写入草稿",
   rerun: "重新调试{step}，旧结论作废",
-  autofix: "换一种请求条件再复核，引擎通过才写回草稿",
-  regenerate_stage: "当前{step}规则未通过验收：AI 会重写本段旧规则并用引擎验收，通过后才回填草稿",
+  edit: "在当前规则表单里手动修改{step}规则",
+  human: "查看页面证据并手动处理",
+};
+
+const blockedReasonText = {
+  no_model: "还没有配置可用模型：先到设置里配置模型后再用 AI 补全",
+  login_wall: "页面要求登录或验证：先完成验证再继续",
+  render_unsettled: "页面渲染还没稳定：等页面加载完再重新调试",
+  material_mismatch: "当前材料不足以让 AI 写规则：先重新调试取页面",
+  no_page: "这一步还没有页面材料：先调试这一步",
+  stale: "规则改过，旧结论不作数：先重新调试",
+  webview_unsupported: "这一段用到本机不支持的 WebView 能力：改规则绕开或人工核对",
+  unknown: "暂时无法判断：先看页面证据或重新调试",
+  no_probe_channel: "本机没有可用的取证能力：先检查引擎环境",
+  engine_error: "本机引擎这次没跑成：先查看原因，必要时重试",
+  script_error: "规则脚本执行报错：按报错修改规则",
 };
 
 /**
- * plan.fix → 可执行动作与按钮文案（消费侧唯一一份）。
+ * plan.primary_action → 卡片唯一主动作的消费侧视图。
  *
- * `stepLabel` 是当前步骤中文名（搜索/详情/目录/正文）：文案要带对象，界面才知道
- * 跑的是哪一段。没有步骤名时，AI 类动作只给通用词「AI 补全」。
+ * 前端不再自己组合 gap / fix / ai / probe：出不出按钮、按钮叫什么、是否调用模型，
+ * 全由后端 `primary_action` 决定。`human` 没有可点的按钮，只显示阻塞原因。
  */
-export function fixView(plan, { stepLabel = "" } = {}) {
-  const fix = (plan && plan.fix) || null;
-  const kind = String((fix && fix.kind) || "");
+export function primaryView(plan, { stepLabel = "" } = {}) {
+  const action = (plan && plan.primary_action) || null;
+  if (!action) return null;
+  const kind = String(action.kind || "");
   if (!kind) return null;
-  const step = stepLabel || STEP_FALLBACK;
-  const rawLabel = FIX_TEXT[kind] || kind;
-  const isAi = kind === "edit_rule" || kind === "regenerate_stage";
-  const label = isAi && !stepLabel
-    ? "AI 补全"
-    : rawLabel.replaceAll("{step}", step);
-  const titleStep = stepLabel || "当前步骤";
+  const step = stepLabel || "该步";
+  let label = (PRIMARY_ACTION_LABELS[kind] ?? kind).replaceAll("{step}", step);
+  if (kind === "debug" && action.render) {
+    label = stepLabel ? `渲染并调试${stepLabel}` : "渲染并调试";
+  }
+  if (kind === "human") label = "";
+  const blockedCode = String(action.blocked_reason_code || "");
+  const blockedReason = blockedReasonText[blockedCode] || blockedCode || "";
+  let title = (PRIMARY_ACTION_TITLES[kind] || "").replaceAll("{step}", step);
+  if (kind === "ai_assist" && action.target === "script") {
+    title = `让 AI 按引擎报错修复${step}规则脚本，引擎复跑通过才写入草稿`;
+  }
+  if (kind === "ai_assist" && action.replace_existing) {
+    title = `当前${step}规则未通过验收：AI 会重写本段旧规则并用引擎验收，通过后才回填草稿`;
+  }
+  if (blockedReason) title = blockedReason;
   return {
     kind,
-    action: FIX_ACTIONS[kind] || "",
+    action: kind,
     label,
-    title: (FIX_TITLES[kind] || "").replaceAll("{step}", titleStep),
-    fix,
+    title,
+    blockedReason,
+    blockedReasonCode: blockedCode,
+    target: String(action.target || ""),
+    usesModel: !!action.uses_model,
+    replaceExisting: !!action.replace_existing,
+    render: !!action.render,
+    reasonCode: String(action.reason_code || ""),
   };
 }

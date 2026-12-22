@@ -17,6 +17,9 @@ test("状态事件按实体/to 取词", () => {
   ).text, "引擎：常驻引擎校验 · 10.79 秒");
   assert.equal(formatTimelineEvent(J("engine", "stage", { cost_sec: 2 }, "queue_wait")).text,
                "引擎：等待空闲引擎 · 2 秒");
+  assert.equal(formatTimelineEvent(
+    J("repair", "done", { applied: true }, "toc"),
+  ).text, "目录 · 自动修复通过引擎复核");
 });
 
 test("失败源一行：名字优先、理由收尾", () => {

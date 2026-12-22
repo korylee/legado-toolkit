@@ -26,6 +26,7 @@ const KIND_LABELS = {
   jvm_run: "本机引擎校验",
   jvm_debug: "本机引擎调试",
   stage_assistant: "AI 补全",
+  repair: "自动修复",
   generate_source: "AI 生成",
   add: "添加书源",
   ping: "连通性检查",
@@ -161,6 +162,7 @@ const TITLE_WORDS = {
   jvm_run: "校验",
   jvm_debug: "调试",
   stage_assistant: "AI 补全",
+  repair: "自动修复",
   generate_source: "AI 生成",
 };
 

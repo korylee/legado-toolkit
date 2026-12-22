@@ -26,6 +26,10 @@ const fact = computed(() => (facts ? facts.factOf(props.field) : null));
 const suggested = computed(
   () => (facts ? facts.isSuggested(props.field, props.modelValue) : false),
 );
+const assistantChanged = computed(
+  () => (facts && typeof facts.isAssistantChanged === "function"
+    ? facts.isAssistantChanged(props.field) : false),
+);
 
 function onInput(value) {
   emit("update:modelValue", value);
@@ -44,7 +48,7 @@ function onFocus() {
   <el-form-item :label="label">
     <el-input
       :model-value="modelValue"
-      :class="{ 'is-suggested': suggested }"
+      :class="{ 'is-suggested': suggested, 'is-ai-changed': assistantChanged }"
       :type="type === 'textarea' ? 'textarea' : 'text'"
       :rows="rows"
       :autosize="type === 'textarea' ? { minRows: rows, maxRows: 8 } : false"
@@ -57,11 +61,12 @@ function onFocus() {
          而且那一行和输入框一样重，读起来像「第二个值」。
          仍要显示的只有两种：**错误原因**（右栏没有它的落点，AGENTS #4 要求它可见）
          与 AI 建议标记。 -->
-    <div v-if="fact || suggested" class="rf-bar">
+    <div v-if="fact || suggested || assistantChanged" class="rf-bar">
       <template v-if="fact">
         <span v-if="fact.error" class="rf-fact is-bad">{{ fact.error }}</span>
         <span v-if="suggested" class="rf-suggest" title="当前值就是 AI 的建议值；你一改，这个标记就消失">建议</span>
       </template>
+      <span v-if="assistantChanged" class="rf-ai" title="本次助手修改过这条规则；保存后清掉标记">AI 修改</span>
       <slot />
     </div>
   </el-form-item>
@@ -113,5 +118,16 @@ function onFocus() {
 .is-suggested :deep(.el-textarea__inner) {
   background: #f0f9eb;
   box-shadow: 0 0 0 1px #c2e7b0 inset;
+}
+.rf-ai {
+  font-size: 12px;
+  padding: 0 6px;
+  border-radius: 3px;
+  background: #ecf5ff;
+  color: var(--el-color-primary);
+}
+.is-ai-changed :deep(.el-input__wrapper),
+.is-ai-changed :deep(.el-textarea__inner) {
+  box-shadow: 0 0 0 1px var(--el-color-primary-light-5) inset;
 }
 </style>

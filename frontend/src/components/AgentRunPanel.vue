@@ -3,9 +3,8 @@
   由任务明细弹窗（TaskDetailDialog）在 kind=stage_assistant 时挂。
 
   状态从**这条任务自己的观测帧**算（取词与四态判据在 `utils/agentRun`，唯一一份），
-  不走 `useAgentRun` 单例：那一份是「当前这一轮」，它的职责是落输入框——而弹窗能打开
-  任何一条历史补全，读单例会把正在跑的那一轮显示成历史那一轮（两侧各取一半时，
-  分歧落在不报错的一侧）。
+  不走阶段助手的当前轮状态：弹窗能打开任何一条历史补全，读「当前这一轮」会把
+  正在跑的那一轮显示成历史那一轮（两侧各取一半时，分歧落在不报错的一侧）。
 -->
 <script setup>
 import { computed, ref, watch } from "vue";
@@ -22,7 +21,7 @@ import { STEP_LABELS } from "../utils/steps";
 
 const props = defineProps({
   jobId: { type: String, default: "" },
-  //: 详情投影：结果体是事件到齐前的兜底（同 useAgentRun 的那条判据）
+  //: 详情投影：结果体是事件到齐前的兜底
   detail: { type: Object, default: null },
 });
 
