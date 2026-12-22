@@ -53,6 +53,17 @@ class JobDetailShapeTests(unittest.TestCase):
             **over,
         }
 
+    def test_repair_detail_projects_subject_stage_and_debug_job(self):
+        job = {
+            **self._job({}),
+            "kind": "repair",
+            "payload": json.dumps({"stage": "toc", "debug_job_id": "dbg1"},
+                                  ensure_ascii=False),
+        }
+        detail = _job_detail(job)
+        self.assertEqual(detail["subject_stage"], "toc")
+        self.assertEqual(detail["subject_debug_job_id"], "dbg1")
+
     def test_jvm_debug_detail_projects_persisted_run_input_only(self):
         job = {
             **self._job({}),

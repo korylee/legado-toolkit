@@ -301,7 +301,8 @@ _CAUSE_PATTERNS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     # **必须排在 rule 之前**：Rhino 把它包成 ScriptException，消息里同时有 `ScriptException`
     # 与我们的类名；顺序反了就会判成"源的规则有问题，下一步是修"（实测 2026-10-09）
     (CAUSE_BROWSER, ("BrowserRequiredException",)),
-    (CAUSE_RULE, ("ScriptException", "EcmaError", "搜索url不能为空",
+    (CAUSE_RULE, ("ScriptException", "EcmaError", "ReferenceError",
+                  "is not defined", "搜索url不能为空",
                   "PathNotFoundException", "Expected URL scheme",
                   "json string can not be null")),
     (CAUSE_CERT, ("CertPathValidatorException", "CertificateException",

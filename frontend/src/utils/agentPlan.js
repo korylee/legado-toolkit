@@ -13,7 +13,9 @@
 //: 动作名不点对象的话，没人知道要跑的是哪一步。
 const GAP_TEXT = {
   no_engine: "{step}还没跑过：点「从搜索开始调试」",
+  engine_error: "本机引擎这次没跑成：查看原因后重试",
   render_unsettled: "{step}的渲染结果还没稳定：等页面加载完再重新调试",
+  script_error: "{step}规则脚本执行报错：按报错修改规则，或让 AI 按报错修复",
   rule_missing: "{step}规则还没生成：点「AI 补全」",
   page_not_recorded: "引擎没为{step}记录页面：先把它跑起来",
   no_url: "引擎没请求{step}的页面，也没有可用的上游链接：先检查上一步",

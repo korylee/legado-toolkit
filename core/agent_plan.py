@@ -16,15 +16,15 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Dict, List, Optional
 
-from core.agent_actions import fix_kinds, probe_kinds
-
 #: 缺口码：**元组顺序就是优先级**。前端按这些码取中文句子，契约测试逐码比对。
 #: `no_engine` 压过 `rule_missing`：下一步动作不同才分先后——还没跑时唯一能说的
 #: 是「先跑一次调试」（跑起来才拿得到页面证据，规则空也会被真实验证）；跑过之后
 #: 规则空才是主动作（#24③ 的「全局前置」语义是「规则没写，跑调试也读不出东西」）。
 GAP_CODES = (
     "no_engine",  # 还没有真实引擎结果：后面的判断都无从谈起
+    "engine_error",  # 引擎这次没跑成（环境/自身异常），不是源规则结论
     "render_unsettled",  # 渲染结果还没稳定：观测不完整，只提示等待/重试
+    "script_error",  # 规则/脚本执行报错：修改脚本后由引擎复跑验收
     "rule_missing",  # 规则为空：跑过之后它就是第一优先
     "page_not_recorded",  # 引擎没为这一步记录页面
     "no_url",  # 引擎没请求这一步的页面，也没有可用的章节链接
@@ -38,10 +38,6 @@ GAP_CODES = (
     "unknown",  # 引擎暂时无法判定
 )
 
-#: `fix` 的动作种类（前端据此映射到现成事件；不认识的一律不渲染）。
-#: **权威来源在 `core/agent_actions.fix_kinds`**——这里只导入，别处不再抄一份
-#: （AGENTS #10：同一份清单只在一处维护，另一处留指针）。
-FIX_KINDS = fix_kinds()
 #: 改源时改哪儿：补规则 / 换选择器 / 按层模板 / 登录
 FIX_TARGETS = ("rule", "selector", "layer", "login")
 #: 唯一主动作的种类（前端按钮只认这一种输出）
@@ -53,8 +49,6 @@ PRIMARY_ACTION_KINDS = (
     "edit",     # 人工改规则
     "human",    # 需要人处理（登录/验证/模型配置/能力边界）
 )
-#: 取证通道（权威来源同上：`core/agent_actions.probe_kinds`）
-PROBE_KINDS = probe_kinds()
 
 #: 需要先取证取材料的缺口：本机引擎拿不到运行时材料的那些
 _PROBE_GAPS = frozenset(
@@ -90,17 +84,25 @@ def _decision_gaps(context: Mapping[str, Any]) -> List[Dict[str, Any]]:
     engine_ran = bool(str(step.get("verdict") or "").strip())
     gaps: List[Dict[str, Any]] = []
 
-    def add(code: str) -> None:
-        gaps.append({"code": code})
+    def add(code: str, detail: str = "") -> None:
+        if any(item["code"] == code for item in gaps):
+            return
+        item = {"code": code}
+        if str(detail or "").strip():
+            item["detail"] = str(detail).strip()[:200]
+        gaps.append(item)
 
+    engine_error = str(context.get("engine_error") or "").strip()
     # 渲染未稳定 = 观测不完整：只提示等待/重试，绝不下「没有节点」或「要改规则」结论。
     unsettled = context.get("render_settled") is False
     rule_empty = target.get("rule_empty") is True
+    if engine_error:
+        add("engine_error", engine_error)
     if unsettled:
         add("render_unsettled")
     if rule_empty:
         add("rule_missing")
-    if not engine_ran:
+    if not engine_ran and not engine_error:
         add("no_engine")
     if engine_ran:
         if "page_id" in step and not str(step.get("page_id") or "").strip():
@@ -112,7 +114,8 @@ def _decision_gaps(context: Mapping[str, Any]) -> List[Dict[str, Any]]:
     # 请求条件类失败（解码/渲染/拦截）：判据、失败种类与证据都在
     # `core.request_conditions.classify_failure`，这里不再自己筛 detail/values。
     # 只交上下文里**已经拿到**的事实；读不到的留空（AGENTS #12）。
-    from core.request_conditions import (GAP_REQUEST_CONDITION, FailureEvidence,
+    from core.request_conditions import (GAP_ENGINE_ERROR, GAP_SCRIPT_ERROR,
+                                         GAP_REQUEST_CONDITION, FailureEvidence,
                                          classify_failure)
 
     # 拦截页是显式事实（空层 + 为什么不是站点本身）：这条上下文没有 page_layer，
@@ -134,6 +137,10 @@ def _decision_gaps(context: Mapping[str, Any]) -> List[Dict[str, Any]]:
     ))
     if _gap == GAP_REQUEST_CONDITION:
         add("request_condition")
+    if _gap == GAP_ENGINE_ERROR:
+        add("engine_error", str((_ev or {}).get("detail") or ""))
+    if _gap == GAP_SCRIPT_ERROR:
+        add("script_error", str((_ev or {}).get("detail") or ""))
     if context.get("webview_unsupported") is True:
         # 这一段撞了本机没覆盖的 WebView 能力边界，本机引擎**跑不了**它：给取证提示，
         # 不给「改规则」。与上面同族——判据只认显式给的事实（读不到 ≠ 有，见文件头约定）
@@ -194,6 +201,8 @@ def _layer_fix(layer: str) -> Dict[str, Any]:
 def _fix_for(
     code: str, layer: str, context: Mapping[str, Any]
 ) -> Optional[Dict[str, Any]]:
+    if code == "script_error":
+        return {"kind": "repair_script", "target": "script"}
     if code == "rule_missing":
         return {"kind": "edit_rule", "target": "rule"}
     if code == "no_engine":
@@ -251,33 +260,6 @@ def _material_supported(context: Mapping[str, Any]) -> bool:
     return not blocked_next(material_kind, INTENT_CONTENT)
 
 
-def ai_slot(context: Mapping[str, Any]) -> Dict[str, Any]:
-    """AI 补足资格：只看材料，与「层判得对不对」无关。"""
-    material = str(context.get("material_kind") or "")
-    signals = _mapping(context.get("signals"))
-    target = _mapping(context.get("target"))
-    step = _mapping(context.get("step"))
-
-    def off(reason_code: str, kind: str = "") -> Dict[str, Any]:
-        return {"eligible": False, "reason_code": reason_code, "material_kind": kind}
-
-    if context.get("render_settled") is False:
-        return off("render_unsettled", material)
-    if target.get("rule_empty") is True:
-        return off("rule_missing")
-    if signals.get("can_suggest") is False:
-        return off("no_page")
-    if signals.get("login_wall") is True:
-        return off("login_wall", material)
-    if signals.get("llm_ready") is False:
-        return off("no_model", material)
-    if step.get("stale") is True:
-        return off("stale", material)
-    if not _material_supported(context):
-        return off("material_mismatch", material)
-    return {"eligible": True, "reason_code": "", "material_kind": material}
-
-
 def _route(context: Mapping[str, Any], model_available: bool) -> Mapping[str, Any]:
     """层策略仍由 `core/agent_router` 给（同一份，别在这儿再写一遍）。"""
     from core.agent_router import route_agent_context
@@ -299,7 +281,7 @@ def _route(context: Mapping[str, Any], model_available: bool) -> Mapping[str, An
 def _ai_block_reason(context: Mapping[str, Any]) -> str:
     """AI 补全当前能不能跑（返回阻塞码；空串 = 可以）。
 
-    与 `ai_slot` 分开：`rule_missing` 是缺口不是 AI 阻塞——规则缺失正是 AI 要补的；
+    `rule_missing` 是缺口不是 AI 阻塞——规则缺失正是 AI 要补的；
     这里只看材料/登录/模型/过期这些真正让模型跑不了的条件。
     """
     material = str(context.get("material_kind") or "")
@@ -317,6 +299,14 @@ def _ai_block_reason(context: Mapping[str, Any]) -> str:
         return "stale"
     if not _material_supported(context):
         return "material_mismatch"
+    return ""
+
+
+def _script_block_reason(context: Mapping[str, Any]) -> str:
+    """脚本修复不依赖页面材料，只受模型可用性阻塞。"""
+    signals = _mapping(context.get("signals"))
+    if signals.get("llm_ready") is False:
+        return "no_model"
     return ""
 
 
@@ -345,6 +335,11 @@ def _primary_action(
             "render": bool(render),
         }
 
+    if fix_kind == "repair_script":
+        block = _script_block_reason(context)
+        if not block:
+            return make("ai_assist", mode="model", uses_model=True)
+        return make("edit", blocked_reason=block)
     if fix_kind == "autofix":
         return make("auto_fix")
     if fix_kind == "run_debug":
@@ -391,12 +386,7 @@ def build_plan(
     route = routed if isinstance(routed, Mapping) else _route(context, model_available)
     target = _mapping(context.get("target"))
     probe = _probe_for(gap["code"], channel, context.get("capabilities")) if gap else None
-    probe_reason = ""
-    if gap and probe is None and channel == "jvm" and gap["code"] in _PROBE_GAPS:
-        # 本机取证能力不具备：不给点了没用的按钮，把原因交给界面取词（AGENTS #4）。
-        probe_reason = "no_probe_channel"
     fix = _fix_for(gap["code"], layer, context) if gap else None
-    ai = ai_slot(context)
     primary_action = _primary_action(context, gap, fix, probe)
     return {
         "layer": layer,
@@ -407,10 +397,6 @@ def build_plan(
         "gap": gap,
         "deferred_gaps": gaps[1:],
         "primary_action": primary_action,
-        "fix": fix,
-        "probe": probe,
-        "probe_reason": probe_reason,
-        "ai": ai,
         "action": str(route.get("action") or ""),
         "reason_code": str(route.get("reason_code") or ""),
         "reason": str(route.get("reason") or ""),

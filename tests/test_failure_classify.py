@@ -2,10 +2,13 @@
 """失败分类的 golden 表：事实 -> (缺口码, 失败种类)。不联网、不碰引擎。"""
 import unittest
 
-from core.request_conditions import (FailureEvidence, GAP_OK, GAP_REQUEST_CONDITION,
-                                     GAP_RULE_MISSING, GAP_UNKNOWN, KIND_BLOCKED,
-                                     KIND_DECODE_FAILED, KIND_NEEDS_RENDER, KIND_OK,
-                                     KIND_RULE_MISSING, KIND_UNKNOWN, classify_failure)
+from core.request_conditions import (FailureEvidence, GAP_ENGINE_ERROR, GAP_OK,
+                                     GAP_REQUEST_CONDITION, GAP_SCRIPT_ERROR,
+                                     GAP_UNKNOWN, KIND_BLOCKED,
+                                     KIND_DECODE_FAILED, KIND_ENGINE_ERROR,
+                                     KIND_NEEDS_RENDER, KIND_OK,
+                                     KIND_SCRIPT_ERROR, KIND_UNKNOWN,
+                                     classify_failure)
 
 
 class FailureClassifyTests(unittest.TestCase):
@@ -22,7 +25,15 @@ class FailureClassifyTests(unittest.TestCase):
             (FailureEvidence(step={
                 "verdict": "fail",
                 "detail": 'ReferenceError: "bhost" is not defined'}),
-             GAP_RULE_MISSING, KIND_RULE_MISSING),
+             GAP_SCRIPT_ERROR, KIND_SCRIPT_ERROR),
+            (FailureEvidence(step={
+                "verdict": "fail",
+                "detail": "com.script.ScriptException: Error: boom"}),
+             GAP_SCRIPT_ERROR, KIND_SCRIPT_ERROR),
+            (FailureEvidence(step={
+                "verdict": "fail",
+                "detail": "java.lang.Exception: Koin MissingDefinitionFoundException"}),
+             GAP_ENGINE_ERROR, KIND_ENGINE_ERROR),
             (FailureEvidence(step={"verdict": "fail"},
                              page_layer={"navigation": {"needs_url_encoding": True}}),
              GAP_REQUEST_CONDITION, KIND_DECODE_FAILED),

@@ -190,18 +190,19 @@ KIND_OK = "ok"
 KIND_BLOCKED = "blocked"
 KIND_DECODE_FAILED = "decode_failed"
 KIND_NEEDS_RENDER = "needs_render"
-KIND_RULE_MISSING = "rule_missing"
+KIND_SCRIPT_ERROR = "script_error"
+KIND_ENGINE_ERROR = "engine_error"
 KIND_UNKNOWN = "unknown"
 
 #: 缺口码：与 `core.agent_plan.GAP_CODES` 同一套词。请求条件类失败统一成一档——
 #: 编码、渲染、拦截页的下一步动作相同（换请求条件再复核），不该拆成三个码。
 GAP_REQUEST_CONDITION = "request_condition"
-GAP_RULE_MISSING = "rule_missing"
+GAP_SCRIPT_ERROR = "script_error"
+GAP_ENGINE_ERROR = "engine_error"
 GAP_OK = "ok"
 GAP_UNKNOWN = "unknown"
 
 DECODE_MARKERS = ("Malformed UTF-8", "Malformed input")
-MISSING_SYMBOL_MARKERS = ("is not defined", "ReferenceError")
 
 
 @dataclass(frozen=True)
@@ -228,15 +229,18 @@ def classify_failure(ev: FailureEvidence) -> Tuple[str, str, Dict[str, Any]]:
     """一步没通过时返回 ``(缺口码, 失败种类, evidence)``。
 
     缺口码属于 agent_plan 的 GAP_CODES；失败种类决定候选（charset/webView/header）。
-    结构证据优先（page_layer/material），错误文本标记兜底；判不准给 unknown，不猜。
-    Malformed UTF-8 -> decode_failed；ReferenceError/is not defined -> rule_missing。
+    结构证据优先（page_layer/material），错误归因复用 `core.jvm_health.classify_cause`；
+    判不准给 unknown，不猜。
+    Malformed UTF-8 -> decode_failed；规则脚本执行异常 -> script_error；
+    引擎自身异常 -> engine_error。
     """
     from core.page_layer import (VERDICT_BLOCKED, VERDICT_NEEDS_RENDER,
                                  material_verdict)
 
     step = ev.step if isinstance(ev.step, dict) else {}
     page_layer = ev.page_layer if isinstance(ev.page_layer, dict) else {}
-    detail = str(step.get("detail") or step.get("reason") or step.get("error") or "")
+    detail = str(step.get("detail") or step.get("reason")
+                 or step.get("error") or step.get("rule_error") or "")
     verdict = str(step.get("verdict") or "")
     pv = str(ev.material_verdict or "") or material_verdict(page_layer, ev.material_kind)
     evidence: Dict[str, Any] = {"verdict": verdict, "material": pv}
@@ -263,11 +267,15 @@ def classify_failure(ev: FailureEvidence) -> Tuple[str, str, Dict[str, Any]]:
             evidence["marker"] = marker
             evidence["detail"] = detail[:160]
             return GAP_REQUEST_CONDITION, KIND_DECODE_FAILED, evidence
-    for marker in MISSING_SYMBOL_MARKERS:
-        if marker.lower() in low:
-            evidence["marker"] = marker
-            evidence["detail"] = detail[:160]
-            return GAP_RULE_MISSING, KIND_RULE_MISSING, evidence
+    from core.jvm_health import CAUSE_RULE, CAUSE_SELF, classify_cause
+
+    cause = classify_cause({"reason": probe_text})
+    if cause == CAUSE_SELF:
+        evidence["detail"] = detail[:160] or probe_text[:160]
+        return GAP_ENGINE_ERROR, KIND_ENGINE_ERROR, evidence
+    if cause == CAUSE_RULE:
+        evidence["detail"] = detail[:160] or probe_text[:160]
+        return GAP_SCRIPT_ERROR, KIND_SCRIPT_ERROR, evidence
     if pv == VERDICT_NEEDS_RENDER:
         # 渲染试过但失败了（浏览器不可用等）：同一个修复再跑一遍只会得到同一条原因。
         # 原因是事实，原样交给上层，不冒充「还没走渲染」（AGENTS #4）。

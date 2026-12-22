@@ -364,7 +364,7 @@ def _job_detail(job: Dict[str, Any], raw: bool = False) -> Dict[str, Any]:
         from backend.jobs.generate_source_job import STAGES
 
         detail["stages"] = [s[0] for s in STAGES]
-    if job.get("kind") == "stage_assistant":
+    if job.get("kind") in ("stage_assistant", "repair"):
         payload = _job_payload(job)
         detail["subject_stage"] = str(payload.get("stage") or "")
         detail["subject_debug_job_id"] = str(payload.get("debug_job_id") or "")

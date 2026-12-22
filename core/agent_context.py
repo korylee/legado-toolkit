@@ -453,6 +453,9 @@ def build_agent_context(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
     material_verdict = _text(snapshot.get("material_verdict"), 24)
     if material_verdict:
         context["material_verdict"] = material_verdict
+    engine_error = _redact(snapshot.get("engine_error"), key="engine_error", limit=200)
+    if engine_error:
+        context["engine_error"] = engine_error
     return context
 
 

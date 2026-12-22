@@ -93,10 +93,8 @@ def _steps() -> tuple:
     return tuple(SEGMENT_NAMES.values())
 
 
-#: 路由动作 → 五格执行动作的对应：``agent_plan`` 的 fix/probe 与前端
-#: ``debugAction.ACTION_KINDS`` 是执行侧词表，靠这层映射与路由侧对齐
-#: （两份清单没法共享代码，契约测试逐项比对——AGENTS #22⑤）。
-#: ``inspect_runtime`` 暂无执行侧实现（前端没有对应的 kind）：映射留空，
+#: 路由动作 → 五格执行动作的对应：
+#: ``inspect_runtime`` 暂无执行侧实现：映射留空，
 #: 有了再加——映射到一个预算类不符的动作等于把取证说成免费。
 EXECUTION_ACTIONS = {
     "edit_rule": ("edit_rule",),
@@ -347,32 +345,3 @@ def parse_agent_proposal(
 def budget_class(action: str) -> str:
     """动作的预算类；不认识的按 free 兜底（调用方本就该先验 action）。"""
     return ACTION_BUDGET.get(str(action or ""), "free")
-
-
-def fix_kinds() -> tuple:
-    """解决类动作——``agent_plan.FIX_KINDS`` 的权威来源。
-
-    五格 fix 是**执行侧**词表（前端 ``debugAction.ACTION_KINDS`` 的子集），
-    从路由动作的映射展开得到：路由说「该 edit_rule」，执行侧能落的是哪几个 kind
-    由这层映射钉住。
-    """
-    out: list[str] = []
-    for action in ("edit_rule", "run_jvm_debug"):
-        for kind in EXECUTION_ACTIONS.get(action, ()):
-            if kind not in out:
-                out.append(kind)
-    # rerun 不来自路由（它是「结果已过期」的执行动作），执行侧补上
-    if "rerun" not in out:
-        out.append("rerun")
-    # autofix 也不来自路由：它是缺口码直接触发的确定性修复（`agent_plan._fix_for`）
-    if "autofix" not in out:
-        out.append("autofix")
-    # regenerate_stage 同样不来自路由：段级结果不可用、材料可读时由缺口码直接触发
-    if "regenerate_stage" not in out:
-        out.append("regenerate_stage")
-    return tuple(out)
-
-
-def probe_kinds() -> tuple:
-    """取证类动作——``agent_plan.PROBE_KINDS`` 的权威来源（取证通道词表）。"""
-    return ("jvm",)

@@ -19,8 +19,8 @@
 两条口径要写死（写错的报告比没有更有害）：
 - 历史调用没有 `prompt_hash` 列（该列是 2026-10-30 才加的）→ 单独一档「无版本」，**不混进**
   「有版本」的统计里：混进去会让新旧口径互相染色，而读者看不出。
-- `agent_loop`（AI 补全）那条链**没有引擎验收**（它的验收是后续那次调试，不在本任务里）
-  → 只报调用条数，**不算通过率**，否则等于把「模型说可以」当成「通过」（AGENTS #3）。
+- `stage_assistant`（AI 补全）的验收是 `run_stage` 的引擎复跑：结果体带 `stage + ok`，
+  按段级结论计入通过率；没有段级结论的中断调用只计数，不算通过（AGENTS #3）。
 
 用法举例：改完提示词跑几次生成，再跑本脚本，比较同一 step 两版 hash 的通过率与每次成本。
 """
@@ -77,11 +77,17 @@ def _llm_calls(run_dir: pathlib.Path) -> List[Dict[str, Any]]:
 
 def _stage_verdicts(result: Any) -> Dict[str, bool]:
     """这一段过没过——**引擎验收**的结论（不是快验、不是模型自评）。"""
-    stages = (result or {}).get("stages") if isinstance(result, dict) else None
+    if not isinstance(result, dict):
+        return {}
+    stages = result.get("stages")
     out: Dict[str, bool] = {}
     for s in stages or []:
         if isinstance(s, dict) and s.get("stage"):
             out[str(s["stage"])] = bool(s.get("ok"))
+    if not out:
+        stage = str(result.get("stage") or "")
+        if stage and "ok" in result:
+            out[stage] = bool(result.get("ok"))
     return out
 
 
@@ -95,7 +101,7 @@ def _tokens(rec: Dict[str, Any]) -> int:
 def collect(limit: int = 100) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """扫最近的任务，把「一次调用」摊平成一行（带它那一段的验收结论）。"""
     rows: List[Dict[str, Any]] = []
-    meta = {"agent_calls": 0, "jobs": 0}
+    meta = {"jobs": 0}
     #: 先把要读的行**在连接里取完**再关库：`Store` 是上下文管理的，
     #: 出了 `with` 再读会撞上 `Cannot operate on a closed database`
     picked: List[Dict[str, Any]] = []
@@ -104,7 +110,7 @@ def collect(limit: int = 100) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         for job in jobs:
             kind = str(job.get("kind") or "")
             job_id = str(job.get("id") or "")
-            if kind not in ("generate_source", "agent_loop"):
+            if kind not in ("generate_source", "stage_assistant"):
                 continue
             # **取全量行**：`list_jobs` 只回轻量投影（不含 `result_json`），照它读段结论
             # 恒为空——成绩单会变成一张"判定 0"的假表。`get_job` 才是 `SELECT *`。
@@ -120,10 +126,6 @@ def collect(limit: int = 100) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         if not calls:
             continue
         meta["jobs"] += 1
-        if kind == "agent_loop":
-            # 没有引擎验收：只计数，不算通过率（AGENTS #3）
-            meta["agent_calls"] += len(calls)
-            continue
         try:
             result = json.loads(job.get("result_json") or "{}")
         except (ValueError, TypeError):
@@ -146,7 +148,7 @@ def _run_dir(kind: str, job_id: str) -> pathlib.Path:
     if kind == "generate_source":
         from backend.jobs.generate_source_job import run_dir_of
         return run_dir_of(job_id)
-    from backend.jobs.agent_loop_job import run_dir_of
+    from backend.jobs.stage_assistant_job import run_dir_of
     return run_dir_of(job_id)
 
 
@@ -194,8 +196,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = ap.parse_args(argv)
     rows, meta = collect(limit=args.limit)
     print(report(rows))
-    print(f"\n（扫了 {meta['jobs']} 个带账本的任务；AI 补全 {meta['agent_calls']} 次调用"
-          f"没有引擎验收、只计数）")
+    print(f"\n（扫了 {meta['jobs']} 个带账本的任务）")
     return 0
 
 

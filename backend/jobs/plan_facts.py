@@ -146,6 +146,19 @@ def _stage_usable(step_name: str, result: Any, job_src: Dict[str, Any],
     return bool(ok), str(why or "")
 
 
+def step_stage_usable(step_name: str, result: Any, source: Any,
+                      payload: Any = None) -> Optional[tuple]:
+    """公开的「这一段在给定结果里可用吗」判据（阶段助手/脚本修复共用）。
+
+    与任务行快照走同一份 `_stage_usable`：调用方手里已有结果体与源时不再造一个
+    假任务行，也不在其他模块重写一遍 `segment_usable` 的调用。
+    """
+    return _stage_usable(
+        step_name, result,
+        source if isinstance(source, dict) else {},
+        payload if isinstance(payload, dict) else {})
+
+
 def _rule_groups_for(step_name: str) -> List[str]:
     from core.verify import RULE_GROUP_TO_STEPS
 
@@ -252,6 +265,8 @@ def plan_snapshot(*, store: Any, debug_job_id: str = "", step: str = "",
     draft = dict(source) if isinstance(source, dict) and source else {}
     job = None
     result: Any = {}
+    result_all: Any = {}
+    engine_error = ""
     step_row: Dict[str, Any] = {}
     page: Optional[Dict[str, Any]] = None
     job_src: Dict[str, Any] = {}
@@ -266,6 +281,10 @@ def plan_snapshot(*, store: Any, debug_job_id: str = "", step: str = "",
             result = result_all
         else:
             step_row, page, result = {}, None, {}
+            raw_error = (str(result_all.get("error") or "").strip()
+                         if isinstance(result_all, dict) else "")
+            if raw_error:
+                engine_error = raw_error
         step_row = step_row if isinstance(step_row, dict) else {}
         page = page if isinstance(page, dict) else None
         job_src = facts.get("job_src") or {}
@@ -360,4 +379,6 @@ def plan_snapshot(*, store: Any, debug_job_id: str = "", step: str = "",
     network = result.get("network") if isinstance(result, dict) else None
     if isinstance(network, list):
         snapshot["network"] = network
+    if engine_error:
+        snapshot["engine_error"] = engine_error
     return snapshot
