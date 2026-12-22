@@ -24,7 +24,7 @@ GAP_CODES = (
     "no_engine",  # 还没有真实引擎结果：后面的判断都无从谈起
     "engine_error",  # 引擎这次没跑成（环境/自身异常），不是源规则结论
     "render_unsettled",  # 渲染结果还没稳定：观测不完整，只提示等待/重试
-    "script_error",  # 规则/脚本执行报错：修改脚本后由引擎复跑验收
+    "script_error",  # 规则/脚本执行报错：人工修改脚本后再调试
     "rule_missing",  # 规则为空：跑过之后它就是第一优先
     "page_not_recorded",  # 引擎没为这一步记录页面
     "no_url",  # 引擎没请求这一步的页面，也没有可用的章节链接
@@ -202,7 +202,8 @@ def _fix_for(
     code: str, layer: str, context: Mapping[str, Any]
 ) -> Optional[Dict[str, Any]]:
     if code == "script_error":
-        return {"kind": "repair_script", "target": "script"}
+        # 脚本执行报错只能由用户按异常手动处理：不交给 AI 猜脚本。
+        return {"kind": "edit_rule", "target": "script"}
     if code == "rule_missing":
         return {"kind": "edit_rule", "target": "rule"}
     if code == "no_engine":
@@ -220,8 +221,8 @@ def _fix_for(
         if (step.get("stage_usable") is False
                 and str(context.get("material_verdict") or "") == "readable"):
             # 材料可读、不是请求条件/渲染/拦截缺口，但这一段没产出可用结果：
-            # 规则本身要按这一段重新生成（不是继续调猜选择器）。
-            return {"kind": "regenerate_stage"}
+            # 走规则编辑/AI 补全那一族，不再有独立的“整段重建”动作。
+            return {"kind": "edit_rule", "target": "rule"}
     if code == "no_hit":
         rule = _first_candidate_rule(context)
         if rule:
@@ -302,14 +303,6 @@ def _ai_block_reason(context: Mapping[str, Any]) -> str:
     return ""
 
 
-def _script_block_reason(context: Mapping[str, Any]) -> str:
-    """脚本修复不依赖页面材料，只受模型可用性阻塞。"""
-    signals = _mapping(context.get("signals"))
-    if signals.get("llm_ready") is False:
-        return "no_model"
-    return ""
-
-
 def _primary_action(
     context: Mapping[str, Any], gap: Optional[Mapping[str, Any]],
     fix: Optional[Mapping[str, Any]], probe: Optional[Mapping[str, Any]],
@@ -322,35 +315,29 @@ def _primary_action(
     target = str((fix or {}).get("target") or "")
 
     def make(kind: str, *, mode: str = "deterministic", uses_model: bool = False,
-             replace_existing: bool = False, blocked_reason: str = "",
-             render: bool = False) -> Dict[str, Any]:
+             blocked_reason: str = "", render: bool = False) -> Dict[str, Any]:
         return {
             "kind": kind,
             "mode": mode,
             "uses_model": bool(uses_model),
-            "replace_existing": bool(replace_existing),
             "reason_code": code,
             "target": target,
             "blocked_reason_code": blocked_reason,
             "render": bool(render),
         }
 
-    if fix_kind == "repair_script":
-        block = _script_block_reason(context)
-        if not block:
-            return make("ai_assist", mode="model", uses_model=True)
-        return make("edit", blocked_reason=block)
+    if fix_kind == "edit_rule" and target == "script":
+        return make("edit")
     if fix_kind == "autofix":
         return make("auto_fix")
     if fix_kind == "run_debug":
         return make("debug")
     if fix_kind == "rerun":
         return make("rerun")
-    if fix_kind in ("edit_rule", "regenerate_stage", "apply_candidate"):
+    if fix_kind in ("edit_rule", "apply_candidate"):
         block = _ai_block_reason(context)
         if not block:
-            return make("ai_assist", mode="model", uses_model=True,
-                        replace_existing=(fix_kind == "regenerate_stage"))
+            return make("ai_assist", mode="model", uses_model=True)
         if block == "stale":
             return make("rerun", blocked_reason=block)
         if block in ("material_mismatch", "no_page") and probe:

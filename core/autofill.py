@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from core import candidates as candidates_mod
 from core.candidates import _first_class
@@ -118,6 +118,62 @@ def segment_fields(step: str) -> List[str]:
     「按 kind 分组」——这里只回答「这一段有哪些字段」）。
     """
     return list((FILL_SPECS.get(step) or {}).keys())
+
+
+def resolve_field_scope(step: str, fields: Optional[Sequence[str]]) -> Optional[List[str]]:
+    """显式所选字段 → 规范字段列表；空/不填返回 ``None``（补全本段全部字段）。
+
+    字段只能在当前步骤的 ``FILL_SPECS`` 里选；未知字段直接抛 ``ValueError``。
+    ``webJs`` 与 ``content`` 是同一组：选了 ``webJs`` 就把 ``content`` 带上
+    （脚本输出经引擎观察后派生 content，少了它这次验收不成立）。
+    """
+    valid = segment_fields(step)
+    raw = [str(f or "").strip() for f in (fields or []) if str(f or "").strip()]
+    if not raw:
+        return None
+    unknown = [f for f in raw if f not in valid]
+    if unknown:
+        raise ValueError("这一步没有这些可补字段：%s" % "、".join(unknown))
+    chosen = set(raw)
+    if step == "content" and "webJs" in chosen:
+        chosen.add("content")
+    return [f for f in valid if f in chosen]
+
+
+def field_observed(step: str, field: str, structured: Any) -> bool:
+    """所选字段在这次引擎结构化结果里有没有取到值（字段验收的观察口径）。"""
+    if not isinstance(structured, dict):
+        return False
+    if step == "bookUrl":
+        return bool(str(structured.get(field) or "").strip())
+    if step == "content":
+        return bool(str(structured.get("content") or "").strip())
+    if step == "search":
+        items = structured.get("items")
+        items = items if isinstance(items, list) else []
+        if field == "book_list":
+            total = structured.get("total")
+            return bool(items) or (isinstance(total, (int, float)) and not isinstance(total, bool) and total > 0)
+        return any(isinstance(item, dict) and bool(str(item.get(field) or "").strip())
+                   for item in items)
+    if step == "toc":
+        chapters = structured.get("chapters")
+        chapters = chapters if isinstance(chapters, list) else []
+        if field == "chapter_list":
+            names = structured.get("chapter_list")
+            total = structured.get("total")
+            return (bool(chapters) or (isinstance(names, list) and bool(names))
+                    or (isinstance(total, (int, float)) and not isinstance(total, bool) and total > 0))
+        if field == "chapter_name":
+            if chapters:
+                return any(isinstance(c, dict) and bool(str(c.get("chapter_name") or "").strip())
+                           for c in chapters)
+            names = structured.get("chapter_list")
+            return isinstance(names, list) and any(str(n or "").strip() for n in names)
+        if field == "chapter_url":
+            return any(isinstance(c, dict) and bool(str(c.get("chapter_url") or "").strip())
+                       for c in chapters)
+    return False
 
 
 def container_field(step: str) -> str:

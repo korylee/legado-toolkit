@@ -156,7 +156,6 @@ async def run_generate_job(job_id: str, st: Any, payload: Dict[str, Any]) -> Dic
     url = str(payload.get("url") or "").strip()
     keyword = str(payload.get("keyword") or "").strip()
     source: Dict[str, Any] = copy.deepcopy(payload.get("source") or {})
-    replace_existing = bool(payload.get("replace_existing"))
     #: 各段解析后的地址（落 webView 时复核要用「产出地址的那一步」的地址）
     stage_urls: Dict[str, str] = {}
     # `searchUrl` 必须**先有**：App 靠它去搜索，没有它连搜索步都起不来（实测 2026-10-27：
@@ -224,7 +223,6 @@ async def run_generate_job(job_id: str, st: Any, payload: Dict[str, Any]) -> Dic
             source, stage, start, timeout=timeout, job_id=job_id, run_dir=run_dir,
             keyword=keyword, guard_html=guard_html if stage == "toc" else "",
             guard_book_url=guard_book_url if stage == "toc" else "",
-            replace_existing=replace_existing,
             toc_url=str(stage_urls.get("toc") or ""),
             explore_url=str(source.get("exploreUrl") or ""))
         source = run.source

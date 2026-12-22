@@ -168,7 +168,8 @@ class DecisionGapTests(unittest.TestCase):
                          "规则缺失正是 AI 补全要补的，不被规则空本身挡住")
         self.assertEqual(plan["primary_action"]["mode"], "model")
         self.assertTrue(plan["primary_action"]["uses_model"])
-        self.assertFalse(plan["primary_action"]["replace_existing"])
+        self.assertNotIn("replace_existing", plan["primary_action"],
+                         "字段范围由调用方显式选，不再由 plan 声明整段替换")
 
     def test_rule_empty_also_routes_to_editing_the_rule(self):
         """层策略也必须先认这一档：不然 L3 上会给出「先取运行时材料」。"""
@@ -294,8 +295,7 @@ class DecisionGapTests(unittest.TestCase):
                 })
                 self.assertEqual(plan["gap"]["code"], code)
                 self.assertEqual(plan["primary_action"]["kind"], "ai_assist")
-                self.assertTrue(plan["primary_action"]["replace_existing"],
-                                "旧规则不可用 + 材料可读 → AI 补全整段替换")
+                self.assertNotIn("replace_existing", plan["primary_action"])
 
     def test_unsettled_render_only_asks_to_wait_and_rerun(self):
         """渲染未稳定 = 观测不完整：不许据此判无节点，也不许断言规则要重写。"""
@@ -509,19 +509,19 @@ class ScriptFailurePlanTests(unittest.TestCase):
             "capabilities": {"jvm_debug": True},
         }
 
-    def test_script_error_uses_ai_repair_without_page_material(self):
+    def test_script_error_asks_for_manual_edit(self):
         plan = plan_for(self._script_snapshot())
         self.assertEqual(plan["gap"]["code"], "script_error")
         self.assertIn("ReferenceError", plan["gap"].get("detail", ""))
-        self.assertEqual(plan["primary_action"]["kind"], "ai_assist")
-        self.assertEqual(plan["primary_action"]["target"], "script")
-        self.assertTrue(plan["primary_action"]["uses_model"])
-
-    def test_script_error_without_model_falls_back_to_edit(self):
-        plan = plan_for(self._script_snapshot(llm_ready=False))
-        self.assertEqual(plan["gap"]["code"], "script_error")
         self.assertEqual(plan["primary_action"]["kind"], "edit")
-        self.assertEqual(plan["primary_action"]["blocked_reason_code"], "no_model")
+        self.assertEqual(plan["primary_action"]["target"], "script")
+        self.assertFalse(plan["primary_action"]["uses_model"])
+
+    def test_script_error_does_not_depend_on_model(self):
+        with_model = plan_for(self._script_snapshot(llm_ready=True))
+        without_model = plan_for(self._script_snapshot(llm_ready=False))
+        self.assertEqual(without_model["primary_action"], with_model["primary_action"],
+                         "脚本执行报错交给人工，不因模型可用性改变动作")
 
     def test_engine_self_error_is_engine_error_not_no_engine(self):
         plan = build_plan(build_agent_context({

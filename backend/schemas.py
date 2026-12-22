@@ -177,8 +177,6 @@ class GenerateSourceRequest(BaseModel):
     timeout: int = 120
     #: 已有源（整源重生成时以它为种子；空 = 从空源壳开始）
     source: Optional[Dict[str, Any]] = None
-    #: 与已有源一起用：每一段先清掉旧本段规则再重新提议
-    replace_existing: bool = False
 
 
 class JvmDebugRequest(BaseModel):
@@ -408,7 +406,7 @@ class StageAssistantRequest(BaseModel):
     #: 显式起跑入口（没有调试结果时可用；相对地址需要可解析的基准）
     url: str = ""
     keyword: str = ""
-    #: 只提议这些字段（FILL_SPECS 的蛇形键）；空 = 整段按必需字段裁
+    #: 只补这些字段（FILL_SPECS 的蛇形键）；空 = 补充本段全部可补字段
     fields: Optional[List[str]] = None
     #: 上一轮 stage_assistant 任务号：重试时从它的结果体 attempts 重建负样本
     prev_job_id: str = ""

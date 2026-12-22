@@ -56,7 +56,7 @@ class StageAssistantJobTests(unittest.TestCase):
         async def _engine(*_a, **_kw):
             return {"steps": [{"name": "bookUrl", "verdict": "pass",
                                "url": "http://x/d",
-                               "structured": {"name": "甲书"}}],
+                               "structured": {"name": "甲书", "author": "甲"}}],
                     "pages": []}
 
         with mock.patch("core.repair.suggest.suggest", _patch_suggest()), \
@@ -87,6 +87,23 @@ class StageAssistantJobTests(unittest.TestCase):
                     if e.get("entity") == "candidate" and e.get("to") == "accepted"]
         self.assertTrue(all(e.get("field") and e.get("data", {}).get("rule") for e in accepted),
                         "每一条落地都要带字段与规则——界面靠它逐行写进输入框")
+
+    def test_explicit_fields_keep_unselected_rule_fields(self):
+        source = {
+            **SOURCE,
+            "ruleBookInfo": {
+                "name": "旧书名", "author": "旧作者",
+                "intro": "旧简介", "lastChapter": "旧章",
+            },
+        }
+        out = self._run({"debug_job_id": "dbg1", "stage": "bookUrl",
+                         "fields": ["author"], "source": source})
+        self.assertTrue(out["ok"], out["reason"])
+        info = out["source"]["ruleBookInfo"]
+        self.assertEqual(info["author"], "class.title@text")
+        self.assertEqual(info["name"], "旧书名")
+        self.assertEqual(info["intro"], "旧简介")
+        self.assertEqual(info["lastChapter"], "旧章")
 
     def test_llm_ledger_keeps_input_and_output(self):
         """模型调用的**输入输出原文**进 llm.jsonl：摘要列表不带全文，按 seq 单取。"""
@@ -208,23 +225,41 @@ class NoMaterialWebviewFixTests(unittest.TestCase):
         self.assertIn(("material", "webview_applied"), pairs)
         self.assertNotIn(("ai_call", "running"), pairs, "没进补全环就不该有补全的开场事件")
 
-    def test_old_task_without_fixable_key_keeps_the_gate(self):
-        """旧任务结果没有 `fixable` 键 = 不可修：维持共件那句「没有页面材料」。"""
-        from fastapi import HTTPException
-
+    def test_missing_page_material_refetches_stage_and_reports_missing_start(self):
+        """没页面材料不再直接报「没有页面材料」：先走重新取材料；起跑信息也没有时说清缺什么。"""
         st = self._store({"name": "search", "page_id": "", "url": "", "verdict": "fail"})
 
         def boom(*_a, **_k):
             raise AssertionError("不可修不该落任何改动")
 
         with mock.patch.object(stage_assistant_job, "_land_webview", boom):
-            with self.assertRaises(HTTPException) as raised:
-                asyncio.run(stage_assistant_job.run_stage_assistant_job(
-                    "job1", st,
-                    {"debug_job_id": "dbg1", "stage": "search", "fields": [],
-                     "source": {"bookSourceUrl": "https://x"}}))
-        self.assertEqual(raised.exception.status_code, 400)
-        self.assertIn("没有页面材料", str(raised.exception.detail))
+            out = asyncio.run(stage_assistant_job.run_stage_assistant_job(
+                "job1", st,
+                {"debug_job_id": "dbg1", "stage": "search", "fields": [],
+                 "source": {"bookSourceUrl": "https://x"}}))
+        self.assertFalse(out["ok"])
+        self.assertIn("缺少搜索关键词", out["reason"])
+
+    def test_missing_page_material_refetches_instead_of_erroring(self):
+        st = self._store({"name": "search", "page_id": "", "url": "", "verdict": "fail"})
+        captured = {}
+
+        async def fake_run_stage(source, stage, start, **kw):
+            captured.update({"stage": stage, "start": start, **kw})
+            from backend.jobs.stage_runner import StageRun
+            return StageRun(stage=stage, ok=False, reason="这次没有取到材料")
+
+        with mock.patch.object(stage_assistant_job.stage_runner, "run_stage",
+                               side_effect=fake_run_stage),              mock.patch.object(stage_assistant_job, "run_dir_of",
+                               return_value=pathlib.Path(self.run_dir)):
+            out = asyncio.run(stage_assistant_job.run_stage_assistant_job(
+                "job2", st,
+                {"debug_job_id": "dbg1", "stage": "search", "fields": [],
+                 "keyword": "我", "source": {"bookSourceUrl": "https://x"}}))
+        self.assertFalse(out["ok"])
+        self.assertIsNone(captured.get("initial_result"),
+                          "没有页面材料时让 run_stage 重新取本段材料")
+        self.assertEqual(captured.get("start"), "我")
 
 
 class HandlerRegistrationTests(unittest.TestCase):
@@ -329,8 +364,8 @@ class AttemptsRecordTests(unittest.TestCase):
         self.assertEqual(a["terminal"], "no_candidate")
 
 
-class ScriptErrorRepairTests(unittest.TestCase):
-    """规则脚本报错走同一个阶段助手：按异常改脚本，再由引擎复跑验收。"""
+class ScriptErrorManualTests(unittest.TestCase):
+    """脚本执行报错不再交给 AI：阶段助手不调模型，没页面材料就按共用闸门说清原因。"""
 
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
@@ -354,63 +389,25 @@ class ScriptErrorRepairTests(unittest.TestCase):
                     "detail": 'com.script.ScriptException: ReferenceError: "put" is not defined'}],
             pages=[])
 
-    def test_script_error_repairs_rule_script_and_verifies_by_engine(self):
-        class FakeClient:
-            enabled = True
-
-            class config:
-                model = "fake"
-
-            last_usage = {"prompt_tokens": 12}
-
-            async def chat(self, system, user, **_kw):
-                self.prompt = user
-                return '{"fields": {"searchUrl": "https://example.com/s?q={{key}}"}}'
-
-        client = FakeClient()
-        with mock.patch("core.repair.llm.LLMClient", return_value=client),              mock.patch("backend.jobs.stage_pipeline._debug_once",
-                        new=mock.AsyncMock(return_value={"steps": [], "pages": []})),              mock.patch("backend.jobs.plan_facts.step_stage_usable",
-                        return_value=(True, "")):
+    def test_script_error_does_not_call_model(self):
+        script_result = {
+            "steps": [{"name": "search", "verdict": "fail", "page_id": "search",
+                       "url": "",
+                       "detail": 'com.script.ScriptException: ReferenceError: "put" is not defined'}],
+            "pages": [],
+        }
+        with mock.patch("core.repair.llm.LLMClient",
+                        side_effect=AssertionError("脚本执行报错不该调用模型")),              mock.patch("backend.jobs.stage_pipeline._debug_once",
+                        new=mock.AsyncMock(return_value=script_result)):
             out = asyncio.run(stage_assistant_job.run_stage_assistant_job(
                 "job-script", self._store(),
                 {"debug_job_id": "dbg1", "stage": "search", "keyword": "我",
                  "source": {"bookSourceUrl": "https://example.com",
                             "searchUrl": "<js> eval(String(Reload('https://cdn/search.js'))) </js>",
                             "ruleSearch": {"bookList": "class.item"}}}))
-        self.assertTrue(out["ok"])
-        self.assertIn("ReferenceError", client.prompt)
-        self.assertIn("searchUrl", client.prompt)
-        self.assertEqual(out["source"]["searchUrl"], "https://example.com/s?q={{key}}")
-        self.assertIn("searchUrl", [c["path"] for c in out["changes"]])
-        self.assertEqual(out["fields"][0]["state"], "verified")
-        ledger = stage_assistant_job.llm_calls(self.run_dir)
-        self.assertEqual(ledger["items"][0]["kind"], "script_repair")
-
-    def test_script_repair_not_applied_when_engine_recheck_fails(self):
-        class FakeClient:
-            enabled = True
-
-            class config:
-                model = "fake"
-
-            last_usage = {}
-
-            async def chat(self, system, user, **_kw):
-                return '{"fields": {"searchUrl": "https://bad.example/search"}}'
-
-        with mock.patch("core.repair.llm.LLMClient", return_value=FakeClient()),              mock.patch("backend.jobs.stage_pipeline._debug_once",
-                        new=mock.AsyncMock(return_value={"steps": [], "pages": []})),              mock.patch("backend.jobs.plan_facts.step_stage_usable",
-                        return_value=(False, "搜索段仍然没有解析完成")):
-            out = asyncio.run(stage_assistant_job.run_stage_assistant_job(
-                "job-script2", self._store(),
-                {"debug_job_id": "dbg1", "stage": "search", "keyword": "我",
-                 "source": {"bookSourceUrl": "https://example.com",
-                            "searchUrl": "<js> eval(String(Reload('https://cdn/search.js'))) </js>",
-                            "ruleSearch": {"bookList": "class.item"}}}))
         self.assertFalse(out["ok"])
-        self.assertIn("未通过引擎复跑", out["reason"])
-        self.assertNotIn("source", out)
-
+        self.assertIn("ReferenceError", out["reason"])
+        self.assertFalse((self.run_dir / "llm.jsonl").exists())
 
 
 if __name__ == "__main__":

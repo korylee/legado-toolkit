@@ -183,8 +183,8 @@ class AgentLoopTests(unittest.TestCase):
 class StageAssistantRouteTests(unittest.TestCase):
     """`/rules/stage-assistant`：阶段助手唯一入口（提交成 stage_assistant 任务，走 JVM lane）。
 
-    模式（补字段 / 整段替换）由后端按当前草稿与调试事实决定，请求体里没有 use_ai /
-    replace_existing 这类客户端开关；端点不调模型、不跑引擎。
+    字段范围由请求的 ``fields`` 给出（空 = 本段全部可补字段），没有 use_ai /
+    replace_existing 这类模式开关；端点不调模型、不跑引擎。
     """
 
     def _call(self, **over):

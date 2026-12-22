@@ -846,8 +846,9 @@ async def _derive_content_for_webjs(st: _Stage, rows: List[Dict[str, Any]]
 
 async def _fill_model(st: _Stage, *, on_event: Optional[Callable[..., None]] = None,
                       on_llm: Optional[Callable[[Dict[str, Any]], None]] = None,
-                      wants: Optional[List[str]] = None) -> StageFill:
-    """模型补全：**只补链路必需的那几格**（一次问全段会把模型问垮，实测 2026-10-27）。"""
+                      wants: Optional[List[str]] = None,
+                      fill_all: bool = False) -> StageFill:
+    """模型补全：默认只补链路必需字段；``fill_all=True`` 时补本段全部可补字段。"""
     from core.agent_loop import run_loop
     from core.autofill import propose_fields
 
@@ -855,7 +856,7 @@ async def _fill_model(st: _Stage, *, on_event: Optional[Callable[..., None]] = N
     if wants is None:
         wants = propose_fields(stage, st.kind,
                                st.page_stats if isinstance(st.page_stats, dict) else None,
-                               required_only=True,
+                               required_only=not fill_all,
                                material_verdict=st.facts.get("verdict") or "")
     # A′：内容在页面运行时（要 webJs）时，**不让模型写 content**——它看不到 webJs 的
     # 输出形状，只会猜（把 URL 串当 {html,images} → 空）。content 由下面按实际输出派生。
@@ -927,14 +928,32 @@ async def _fill_model(st: _Stage, *, on_event: Optional[Callable[..., None]] = N
 
 
 
+def _scope_fill(fill: StageFill, wants: Optional[List[str]]) -> StageFill:
+    """把这一轮的产出行收进所选字段；``wants is None`` = 不限制。"""
+    if wants is None:
+        return fill
+    allowed = set(wants)
+
+    def keep(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [r for r in (rows or [])
+                if str(r.get("field") or "") in allowed]
+
+    return fill._replace(
+        rows=keep(fill.rows),
+        alternatives=tuple(keep(list(alt or [])) for alt in (fill.alternatives or ())))
+
+
 async def plan_stage(st: StageMaterial, *,
                      on_event: Optional[Callable[..., None]] = None,
                      on_llm: Optional[Callable[[Dict[str, Any]], None]] = None,
-                     wants: Optional[List[str]] = None) -> StageFill:
+                     wants: Optional[List[str]] = None,
+                     fill_all: bool = False) -> StageFill:
     """**一段的填充判据（两条 job 共用）**：确定性候选 → 模型 → A′ → 材料事实。
 
     只读 ``st``，不改源；``on_event``/``on_llm`` 由 job 适配层提供（调试 job 用自己
     的事件账/llm 账；生成链不传，默认写本任务运行目录）。
+    ``wants`` 给定时只产出这些字段（确定性候选与模型结果都按它过滤）；
+    ``wants is None`` 时按 ``fill_all`` 决定模型补必需字段还是本段全部可补字段。
     """
     # 材料被站点拦住（验证页/挑战页，不是站点数据）：**不按这份材料写规则**。
     # 这条判据放这里，是因为它读的就是材料事实；放在各个 job 里会让同一条判据散成两份。
@@ -945,8 +964,15 @@ async def plan_stage(st: StageMaterial, *,
         fill = await _fill_list(st)
     if fill is None and st.stage == "content":
         fill = await _fill_content(st)
+    if fill is not None and wants is not None:
+        fill = _scope_fill(fill, wants)
+        if not fill.rows:
+            fill = None
     if fill is None:
-        fill = await _fill_model(st, on_event=on_event, on_llm=on_llm, wants=wants)
+        fill = await _fill_model(st, on_event=on_event, on_llm=on_llm,
+                                 wants=wants, fill_all=fill_all)
+    if wants is not None:
+        fill = _scope_fill(fill, wants)
     if st.rendered:
         fill = fill._replace(needs_webview=True)
     if not fill.rows and not fill.blocked:

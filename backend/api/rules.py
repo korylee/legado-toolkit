@@ -442,6 +442,12 @@ async def stage_assistant(body: StageAssistantRequest):
     stage = str(body.stage or "").strip()
     if stage not in stage_assistant_job.STAGES:
         raise HTTPException(400, "未知的段名：%s" % (stage or "（空）"))
+    from core.autofill import resolve_field_scope
+
+    try:
+        resolve_field_scope(stage, list(body.fields or []))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
     if int(body.timeout or 0) <= 0:
         raise HTTPException(400, "timeout 必须是正数")
     try:
@@ -499,7 +505,6 @@ async def generate_source(body: GenerateSourceRequest):
             "keyword": str(body.keyword or "").strip() or extract_keyword(url),
             "source": source,
             "timeout": int(body.timeout or 120),
-            "replace_existing": bool(body.replace_existing),
         }, lane="jvm", lane_kind="debug")
     except runner.JvmLaneBusyError as exc:
         raise HTTPException(409, str(exc))

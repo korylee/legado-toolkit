@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """单段执行（唯一一份）：材料读取 → 补全 → 落规则 → 引擎复跑验收 → 重试 → 落 webView/请求头。
 
-生成链（空源四段顺序）与编辑页 AI 补全的整段模式（当前草稿种子）都调用 :func:`run_stage`；
-差异只在入口地址与 ``replace_existing``——不另写一套提示词或验收。
-所有段都以 ``_debug_once`` + ``segment_usable`` 的引擎复跑作为验收，不采信快验。
+生成链（空源四段顺序）与编辑页 AI 补全（当前草稿种子 + 显式字段范围）都调用 :func:`run_stage`；
+差异只在入口地址与所选字段——不另写一套提示词或验收。
+所有段都以 ``_debug_once`` + 字段验收/``segment_usable`` 的引擎复跑作为验收，不采信快验。
 本模块不写数据库；返回通过验收后的工作源。
 """
 from __future__ import annotations
@@ -127,56 +127,6 @@ def stage_needs_render(result: Any, stage: str) -> bool:
     return material_verdict(page.get("page_layer"), material_kind(page)) == VERDICT_NEEDS_RENDER
 
 
-def clear_stage_rules(source: Dict[str, Any], stage: str) -> Dict[str, Any]:
-    """清掉这一段在 ``FIELD_RULE_PATH`` 里的旧规则字段（返回新副本，不动入参）。
-
-    只清本段字段：URL 模板（如 ``searchUrl``）与别段的规则不动；旧字段值由调用方
-    另存用于继承 URL 选项。
-    """
-    from core.autofill import FIELD_RULE_PATH
-
-    out = copy.deepcopy(source or {})
-    for (stg, _field), path in FIELD_RULE_PATH.items():
-        if stg != str(stage):
-            continue
-        group, _, key = path.partition(".")
-        holder = out.get(group)
-        if isinstance(holder, dict):
-            holder.pop(key, None)
-    return out
-
-
-def inherit_stage_options(rows: List[Dict[str, Any]], stage: str,
-                          old_source: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """把旧源同字段规则上的 URL 选项继承到新规则（返回新列表）。"""
-    from core.autofill import rule_path
-
-    out: List[Dict[str, Any]] = []
-    for row in rows or []:
-        path = rule_path(stage, str(row.get("field") or ""))
-        rule = row.get("rule")
-        if path and rule:
-            group, _, key = path.partition(".")
-            holder = (old_source or {}).get(group)
-            old = holder.get(key) if isinstance(holder, dict) else ""
-            if old:
-                from core.urls import inherit_rule_options
-
-                merged = inherit_rule_options(rule, str(old))
-                if merged and merged != rule:
-                    row = {**row, "rule": merged}
-        out.append(row)
-    return out
-
-
-def _inherit_fill_options(fill: stage_pipeline.StageFill, stage: str,
-                          old_source: Dict[str, Any]) -> stage_pipeline.StageFill:
-    rows = inherit_stage_options(list(fill.rows or []), stage, old_source)
-    alternatives = tuple(inherit_stage_options(list(alt or []), stage, old_source)
-                         for alt in (fill.alternatives or ()))
-    return fill._replace(rows=rows, alternatives=alternatives)
-
-
 async def _add_login_check(source: Dict[str, Any], url: str, stage: str, timeout: int,
                            job_id: str, run_dir: pathlib.Path,
                            cookie: str = "", proxy: str = "") -> str:
@@ -285,7 +235,6 @@ async def run_stage(
     keyword: str = "",
     guard_html: str = "",
     guard_book_url: str = "",
-    replace_existing: bool = False,
     toc_url: str = "",
     explore_url: str = "",
     cookie: str = "",
@@ -294,20 +243,37 @@ async def run_stage(
     initial_result: Optional[Dict[str, Any]] = None,
     rejected: Optional[List[Dict[str, Any]]] = None,
     wants: Optional[List[str]] = None,
+    fill_all: bool = False,
     on_phase: Optional[Any] = None,
     on_llm: Optional[Any] = None,
 ) -> StageRun:
     """执行一段：材料 → 补全 → 落规则 → 引擎复跑验收（失败带负样本重试）→ 落 webView/头。
 
-    ``replace_existing=True``：先清掉该段旧规则字段再补全，所有必需字段重新提议；
-    旧规则上的 URL 选项继承到新规则。返回不改数据库。
+    ``wants`` 给定时只改这些字段，未选字段保持原值；``wants is None`` 时
+    ``fill_all=True`` 补本段全部可补字段，否则按现有必需字段口径。
+    返回不改数据库。
     ``initial_result`` 给定时第一次材料从该调试结果取（不再重跑一次引擎取材料）；
     ``on_phase(code, **data)`` 收统一进度阶段码（文案在消费侧）。
     """
+    from core.autofill import field_observed, resolve_field_scope
+
     original_source = copy.deepcopy(source or {})
-    working = (clear_stage_rules(original_source, stage)
-               if replace_existing else copy.deepcopy(original_source))
+    working = copy.deepcopy(original_source)
     site_url = str(working.get("bookSourceUrl") or "")
+    if wants is not None:
+        wants = resolve_field_scope(stage, wants)
+        if wants is None:
+            fill_all = True
+    scope_fields = wants
+    was_usable: Optional[bool] = None
+    if scope_fields and isinstance(initial_result, dict) and initial_result:
+        try:
+            was_usable, _ = stage_pipeline.segment_usable(
+                stage, initial_result, site_url,
+                source_type=int(original_source.get("bookSourceType") or 0),
+                rule=str((original_source.get("ruleContent") or {}).get("content") or ""))
+        except Exception:
+            was_usable = None
 
     def _rule_text() -> str:
         return str((working.get("ruleContent") or {}).get("content") or "")
@@ -360,9 +326,8 @@ async def run_stage(
                 source=working,
                 rejected=(evidence if evidence is not None else mat.rejected))
         _emit_phase("proposing_rules")
-        fill = await stage_pipeline.plan_stage(mat, wants=wants, on_llm=on_llm)
-        if replace_existing:
-            fill = _inherit_fill_options(fill, stage, original_source)
+        fill = await stage_pipeline.plan_stage(
+            mat, wants=wants, fill_all=fill_all, on_llm=on_llm)
         return fill, mat
 
     try:
@@ -419,9 +384,15 @@ async def run_stage(
         nonlocal result, rows, fill_reason, provisional, alternatives, needs_webview, budget
         result = dict(fill_now.result or {})
         rows = list(fill_now.rows or [])
+        alternatives = tuple(fill_now.alternatives or ())
+        if scope_fields is not None:
+            allowed = set(scope_fields)
+            rows = [r for r in rows if str(r.get("field") or "") in allowed]
+            alternatives = tuple(
+                [r for r in alt if str(r.get("field") or "") in allowed]
+                for alt in alternatives)
         fill_reason = str(fill_now.reason or "")
         provisional = bool(fill_now.provisional)
-        alternatives = tuple(fill_now.alternatives or ())
         needs_webview = bool(needs_webview or fill_now.needs_webview)
         budget = dict(fill_now.budget or {})
 
@@ -482,8 +453,21 @@ async def run_stage(
             stage, checked, site_url,
             source_type=int(working.get("bookSourceType") or 0),
             rule=_rule_text())
+        if scope_fields:
+            from core.autofill import FIELD_LABELS
+
+            structured = (step_of(checked, stage, {}) or {}).get("structured") or {}
+            missing = [f for f in scope_fields
+                       if not field_observed(stage, f, structured)]
+            if missing:
+                ok = False
+                why = "所选字段没有取到值：%s" % "、".join(
+                    FIELD_LABELS.get(f, f) for f in missing)
+            elif was_usable is False:
+                ok = True
+                why = ""
         guard_failed = False
-        if ok and stage == "toc" and guard_book_url:
+        if ok and stage == "toc" and guard_book_url and was_usable is not False:
             guard = await stage_pipeline._debug_once(
                 working, "++" + guard_book_url, "toc", timeout, job_id, run_dir,
                 cookie=cookie, proxy=proxy)

@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """阶段执行共用层（`backend.jobs.stage_runner`）与阶段助手任务（`stage_assistant`）。
 
-钉住两条关键契约：
-  - `replace_existing=True` 先清掉本段旧规则再补全，旧规则上的 URL 选项要继承；
-  - 快验 `verified=True` 不算数：每一段都必须由引擎复跑 + `segment_usable` 验收；
+钉住三条关键契约：
+  - 显式 `wants` 只改所选字段，未选字段保持原值；不填字段时补全本段全部可补字段；
+  - 快验 `verified=True` 不算数：每一段都必须由引擎复跑 + 字段验收/`segment_usable` 验收；
   - 阶段助手只以当前草稿源为种子、只对目标段执行，并且只有验收通过才返回源。
 """
 from __future__ import annotations
@@ -39,7 +39,7 @@ def _toc_result():
 
 class StageRunnerTests(unittest.TestCase):
 
-    def test_replace_existing_clears_fields_keeps_options_and_reruns_engine(self):
+    def test_explicit_fields_only_updates_selected_and_keeps_other_rules(self):
         old_source = {
             "bookSourceUrl": "https://example.com", "bookSourceType": 2,
             "ruleSearch": {"bookList": "old-search"},
@@ -52,8 +52,7 @@ class StageRunnerTests(unittest.TestCase):
         fill = stage_pipeline.StageFill(
             _toc_result(),
             [{"field": "chapter_list", "rule": "ul.ch > li"},
-             {"field": "chapter_name", "rule": "span@text"},
-             {"field": "chapter_url", "rule": "a@href"}],
+             {"field": "chapter_name", "rule": "span@text"}],
             verified=True)
         seen = {"read": [], "debug": [], "debug_kw": [], "usable": 0}
 
@@ -77,27 +76,28 @@ class StageRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = pathlib.Path(tmp) / "run"
             run_dir.mkdir()
-            with mock.patch.object(stage_pipeline, "read_material", side_effect=_read), \
-                 mock.patch.object(stage_pipeline, "plan_stage", side_effect=_plan), \
-                 mock.patch.object(stage_pipeline, "_debug_once", side_effect=_debug), \
-                 mock.patch.object(stage_pipeline, "segment_usable", side_effect=_usable):
+            with mock.patch.object(stage_pipeline, "read_material", side_effect=_read),                  mock.patch.object(stage_pipeline, "plan_stage", side_effect=_plan),                  mock.patch.object(stage_pipeline, "_debug_once", side_effect=_debug),                  mock.patch.object(stage_pipeline, "segment_usable", side_effect=_usable):
                 run = asyncio.run(stage_runner.run_stage(
                     old_source, "toc", "https://example.com/book/1",
                     timeout=5, job_id="j1", run_dir=run_dir,
                     cookie="sid=1", proxy="http://p.test",
-                    replace_existing=True, retries=1))
+                    wants=["chapter_list"], retries=1))
 
         self.assertTrue(run.ok, run.reason)
-        # 材料读取前旧本段规则已清掉，别段规则不动
+        # 不再先清整段：读写用的都是原源，未选字段保持原值
         read_source = seen["read"][0]
-        self.assertEqual(read_source["ruleToc"], {})
+        self.assertEqual(read_source["ruleToc"]["chapterList"], "old-list")
+        self.assertEqual(read_source["ruleToc"]["chapterName"], "h2@text")
+        self.assertEqual(read_source["ruleToc"]["chapterUrl"], old_source["ruleToc"]["chapterUrl"])
         self.assertEqual(read_source["ruleSearch"]["bookList"], "old-search")
-        # 新规则继承旧规则上的 URL 选项（webView 请求策略不丢）
-        self.assertIn("webView", run.source["ruleToc"]["chapterUrl"])
+        # 只写所选字段：模型多给的 chapter_name 被挡掉，旧值不动
         self.assertEqual(run.source["ruleToc"]["chapterList"], "ul.ch > li")
+        self.assertEqual(run.source["ruleToc"]["chapterName"], "h2@text")
+        self.assertEqual(run.source["ruleToc"]["chapterUrl"], old_source["ruleToc"]["chapterUrl"])
+        self.assertEqual(run.source["ruleSearch"]["bookList"], "old-search")
         # 规则落源后确实重跑了引擎并过 segment_usable（verified=True 不跳过）
         self.assertEqual(len(seen["debug"]), 1)
-        self.assertIn("webView", seen["debug"][0]["ruleToc"]["chapterUrl"])
+        self.assertEqual(seen["debug"][0]["ruleToc"]["chapterList"], "ul.ch > li")
         self.assertEqual(seen["debug_kw"][0],
                          {"cookie": "sid=1", "proxy": "http://p.test"})
         self.assertEqual(seen["usable"], 1)
@@ -306,7 +306,7 @@ class StageRunnerTests(unittest.TestCase):
         payload = submitted["payload"]
         self.assertEqual(payload["source"], draft)
         self.assertEqual(payload["stage"], "toc")
-        self.assertNotIn("replace_existing", payload, "模式由后端按事实决定")
+        self.assertNotIn("replace_existing", payload, "字段范围由请求 fields 显式给出")
 
         result_json = json.dumps({
             "steps": [{"name": "toc", "page_id": "detail", "verdict": "fail",
@@ -356,8 +356,10 @@ class StageRunnerTests(unittest.TestCase):
         self.assertIn("User-Agent", json.loads(first["source"]["header"]))
         self.assertEqual(first["cookie"], "sid=1")
         self.assertEqual(first["proxy"], "http://p.test")
-        self.assertIs(first["replace_existing"], True,
-                      "旧规则不可用 + 材料可读 → 整段替换")
+        self.assertIsNone(first["wants"], "未传 fields = 补全本段全部可补字段")
+        self.assertTrue(first["fill_all"])
+        self.assertEqual(first["source"]["ruleToc"], draft["ruleToc"],
+                         "不再清空整段旧规则")
         self.assertTrue(ok_out["ok"])
         self.assertEqual(ok_out["stage"], "toc")
         self.assertEqual(ok_out["source"]["ruleToc"]["chapterList"], "ul.ch > li")
