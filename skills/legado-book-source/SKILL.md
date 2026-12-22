@@ -98,8 +98,8 @@
     "chapterUrl": "tag.a@href##$##,{\"webView\":true}"
   },
   "ruleContent": {
-    "content": "@js:result.split('\\n').filter(function(x){return x;}).map(function(x){return '<img src=\"'+x+',{\\\"headers\\\":{\\\"Referer\\\":\\\"https://站点域名/\\\"}}\">';}).join('')",
-    "webJs": "var imgs = document.querySelectorAll('图片容器 img'); var urls = []; for (var i = 0; i < imgs.length; i++) { var u = imgs[i].src || imgs[i].getAttribute('data-original') || ''; if (u && u.indexOf('http') === 0) urls.push(u); } result = urls.join('\\n');",
+    "webJs": "var imgs = document.querySelectorAll('图片容器 img'); var out = []; for (var i = 0; i < imgs.length; i++) { var u = imgs[i].src || imgs[i].getAttribute('data-original') || ''; if (u && u.indexOf('http') === 0) out.push('<img src=\"' + u + ',{\"headers\":{\"Referer\":\"https://站点域名/\"}}\">'); } result = out.join(String.fromCharCode(10));",
+    "content": "@js:result",
     "imageStyle": "FULL"
   }
 }
@@ -185,7 +185,7 @@
 | 章节页只有占位符 | JS 动态渲染 | `chapterUrl` 加 `webView` |
 | `src` 是 `blob:` | 临时地址 | 从 `params` 取真实地址 |
 | 图片能开 App 不显示 | 防盗链 | 加 `Referer` 头 |
-| 内容为空但 webJs 执行了 | 返回值格式不对 | `webJs` 返回换行分隔地址，`content` 用 `@js` 转 `<img>` |
+| 内容为空但 webJs 执行了 | 返回值格式不对 | 生成链要求 `webJs` 直接产出最终 `<img>` 正文，`content` 用 `@js:result`（契约见 `core/repair/content_shapes.py`） |
 | JS 执行超时 | 轮询 DOM 或页面脚本阻塞 | **没有 `sleep` 可等**：直接读数据源头，或用 `java.webView` 自己在 `js` 里控制时机 |
 | `webJs` 报语法错误 | 用了旧版 Rhino 不支持的语法（`...` / `async`） | 换 `for` 循环 + `var`：任何版本都对（见 §六） |
 | 源里用的是 `###` 结尾的正则 | OnlyOne 形态（只取第一处替换），与 `##`（循环替换）语义不同 | 别混写；工具判不出 `###`，这条源以引擎实测为准 |
@@ -216,13 +216,14 @@
    （实测 cuimh 是 `params.images`，口袋漫画是 `params.chapter_images`）——运行时
    `Object.keys(params)` 枚举，挑「值是字符串数组、首项像 URL」的那个，别抄某个站的字段名。
 
-`content` 用 `@js:` 把地址行转成 `<img>`，**要滤掉不像地址的行**——webJs 万一没跑起来，
-整页 HTML 会被逐行包成 `<img>`，「静默产出垃圾」比返回空更难查：
+`webJs` 直接产出最终 `<img>` 正文，`content` 用 `@js:result` 恒等透传。
+生成链要求 `webJs` 输出 HTML/正文，不接收地址行列表；验收判据见
+`core/repair/content_shapes.py` 的 `derive_content_from_result`。
 
 ```json
 "ruleContent": {
-  "webJs": "result = (function(){var p=params;if(!p||typeof p!=='object'){return ''}var ks=Object.keys(p);for(var i=0;i<ks.length;i++){var v=p[ks[i]];if(Object.prototype.toString.call(v)!=='[object Array]'||!v.length){continue}if(!/^(https?:)?\\/\\//.test(String(v[0]))){continue}var o=[];for(var j=0;j<v.length;j++){var s=String(v[j]);if(s.indexOf('//')!==0&&p.host){s='http://'+p.host+'/'+s.replace(/^\\/+/,'')}o.push(s)}return o.join(String.fromCharCode(10))}return '';})();",
-  "content": "@js:var a = String(result).split(String.fromCharCode(10)), o = [];for (var i = 0; i < a.length; i++) {var s = a[i].trim();if (s && !/[\\s<>]/.test(s)) o.push('<img src=\"' + s + '\">');}result = o.join(String.fromCharCode(10));",
+  "webJs": "result = (function(){var p=params;if(!p||typeof p!=='object'){return ''}var ks=Object.keys(p);for(var i=0;i<ks.length;i++){var v=p[ks[i]];if(Object.prototype.toString.call(v)!=='[object Array]'||!v.length){continue}if(!/^(https?:)?\\/\\//.test(String(v[0]))){continue}var o=[];for(var j=0;j<v.length;j++){var s=String(v[j]);if(s.indexOf('//')!==0&&p.host){s='http://'+p.host+'/'+s.replace(/^\\/+/,'')}o.push('<img src=\"' + s + '\">')}return o.join(String.fromCharCode(10))}return '';})();",
+  "content": "@js:result",
   "imageStyle": "FULL"
 }
 ```
@@ -232,7 +233,7 @@
 
 
 
-→ 这两种已见形态（base64 列表 / `params` 对象）生成链会**确定性生成**
+→ 已知形态（base64 列表 / `params` 对象等）生成链会**确定性生成**
 （`core/repair/content_shapes.py`），不再让模型写解码管线；模型只兜认不出的形态。
 
 ### 场景 2：漫画正文的写法谱系（`bookSourceType: 2`）
@@ -333,7 +334,7 @@ content: "选择器@webjs:你的脚本"
   `{{}}` 默认 js，用其它规则要带前缀（`{{@@class.x@text}}`、`{{$.data.x}}`）。
 - `{}`（单花括号）：阅读 2.0 遗留，只认 JSONPath——别在新源里用。
 
-### URL 选项全字段（`url,{...}` 里的 `{...}`）
+### URL 选项常用字段（`url,{...}` 里的 `{...}`）
 
 `method` / `charset` / `headers` / `body`（POST）/ `webView` / `type` / `js`
 （请求前执行，可改 `java.url`、`java.headerMap`）/ `retry`（重试次数）。
@@ -349,7 +350,7 @@ content: "选择器@webjs:你的脚本"
 JS 跑在 **Rhino** 上，能用的语法**随 App 版本变**：版本由上游 `RhinoScriptEngine` 显式设 `Context.VERSION_ES6`（`上游:modules/rhino/src/main/java/com/script/rhino/RhinoScriptEngine.kt`），不同构建可能不同。所以：**别按某个版本的语法表写，让引擎判。**
 
 ```json
-"webJs": "var imgs = document.querySelectorAll('容器 img'); var urls = []; for (var i = 0; i < imgs.length; i++) { var u = imgs[i].src || imgs[i].getAttribute('data-original') || ''; if (u && u.indexOf('http') === 0) urls.push(u); } result = urls.join('\\n');"
+"webJs": "var imgs = document.querySelectorAll('容器 img'); var out = []; for (var i = 0; i < imgs.length; i++) { var u = imgs[i].src || imgs[i].getAttribute('data-original') || ''; if (u && u.indexOf('http') === 0) out.push('<img src=\"' + u + '\">'); } result = out.join(String.fromCharCode(10));"
 ```
 
 → 两条与版本无关的硬约束：**`fetch` / `TextDecoder` 不是 Rhino 的宿主 API**（要发请求用

@@ -27,7 +27,7 @@ go-novel 下载 ──► /vol1/1000/books/小说 ──► Kavita 自动扫描�
 2. **创建项目**：
    - 打开「Docker」应用 → 点「Compose」→「新增项目」
    - 项目名填 `books`
-   - 选择本目录 `fnos-deploy`（含 `docker-compose.yml` 的目录）
+   - 选择本目录 `deploy/fnos`（含 `docker-compose.yml` 的目录）
    - 点「部署」即可
 
 3. **等待镜像拉取**：
@@ -58,12 +58,8 @@ go-novel 下载 ──► /vol1/1000/books/小说 ──► Kavita 自动扫描�
 
 ## 四、与书源整理工具的配合
 
-本目录 `..\final_deduped.json` 是整理好的书源（已去重 + 状态分组），可把它拿回到
-Legado 手机 App（或 hectorqin/reader 类服务器）导入使用：
-
-- **可用源**：校验通过的源，可优先使用
-- **待验证源**：尚未形成完整结论的源，可按需复核
-- **❌失效分组**：已死的源，不用管
+把书源整理工具导出的书源 JSON 导入 Legado 手机 App（或 hectorqin/reader 类服务器）即可。
+导出的分组与状态以工具实际导出为准。
 
 ## 五、常见问题
 
