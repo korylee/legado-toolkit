@@ -646,6 +646,29 @@ class TestStepShape(unittest.TestCase):
 
 # ------------------------------------------------------------------ 抓页面
 
+class RedirectTests(unittest.TestCase):
+    def test_redirect_event_becomes_step_fact_without_changing_verdict(self):
+        events = [
+            "︾开始解析详情页",
+            "≡检测到重定向(302)",
+            "┌重定向后地址",
+            "└https://www.cn.baozimh.org/book/1",
+            "≡获取成功:https://www.baozimh.com/book/1",
+            "┌获取书名",
+            "└甲书",
+            "︽详情页解析完成",
+        ]
+        step = build_steps(events)[0]
+        self.assertEqual(step["redirect"], {
+            "code": 302, "to": "https://www.cn.baozimh.org/book/1"})
+        self.assertEqual(step["verdict"], "pass")
+        self.assertEqual(step["url"], "https://www.baozimh.com/book/1")
+
+    def test_no_redirect_event_has_no_redirect_key(self):
+        step = build_steps(SAMPLE)[0]
+        self.assertNotIn("redirect", step)
+
+
 class TestFetchPages(unittest.TestCase):
     def _steps(self):
         return build_steps(SAMPLE)

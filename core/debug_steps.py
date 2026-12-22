@@ -93,6 +93,9 @@ _EMPTY_CONTENT_RE = re.compile(r"^⇒正文规则为空.*?章节链接[:：](.+)
 _ENTRY_RE = re.compile(r"^⇒开始(?:搜索关键字|访(?:问)?(搜索|发现|详情|目录|正文)页)")
 #: 统计行前缀（``◇目录总数:108``）
 _STAT_MARK = "◇"
+#: 上游 ``WebBook.checkRedirect`` 的调试事件（HTTP 跳转，非 meta/JS 跳转）
+_REDIRECT_CODE_RE = re.compile(r"^≡检测到重定向\((\d+)\)$")
+_REDIRECT_TARGET_MARK = "┌重定向后地址"
 
 #: 空 content 规则短路的判定文案（`build_steps` 用）。收成常量：测试逐字断言，
 #: 别两处各写一份字符串
@@ -543,6 +546,7 @@ def build_steps(
       - ``matched_html``：本机引擎带回来的命中 DOM（没有则空串）
       - ``structured``：本机引擎的结构化字段结果（没有则缺省）
       - ``notes``：该段里的 ``◇`` 统计行
+      - ``redirect``：段内最后一次 HTTP 重定向 ``{code, to}``（没有则缺省）
     """
     texts = [(_event_text(e)) for e in (events or [])]
     steps: List[Dict[str, Any]] = []
@@ -674,6 +678,9 @@ def build_steps(
                 detail=detail,
             )
         )
+        redirect = _parse_redirect(values)
+        if redirect:
+            steps[-1]["redirect"] = redirect
         #: 白名单命中的引擎错误行——工作台的 [AI修复] 按钮与任务体前置闸都读这一键
         #: （`as_step_dict` 的口径不收新参数，照下面 `structured` 的同款补法）
         steps[-1]["fixable"] = fixable
@@ -959,6 +966,32 @@ def _first_url(values: Sequence[str]) -> str:
         if m:
             return m.group(1).strip()
     return ""
+
+
+def _parse_redirect(values: Sequence[str]) -> Optional[Dict[str, Any]]:
+    """段内最后一次 HTTP 重定向：``{"code": 302, "to": "https://..."}``。
+
+    上游 ``WebBook.checkRedirect`` 先打 ``≡检测到重定向(code)``，紧接着是
+    ``┌重定向后地址`` / ``└<最终 URL>``。不成对就不产事实（读不到不当成没有）。
+    """
+    found: Optional[Dict[str, Any]] = None
+    pending_code: Optional[int] = None
+    for raw in values or []:
+        line = str(raw or "").strip()
+        m = _REDIRECT_CODE_RE.match(line)
+        if m:
+            pending_code = int(m.group(1))
+            continue
+        if pending_code is None:
+            continue
+        if line == _REDIRECT_TARGET_MARK:
+            continue
+        if line.startswith("└"):
+            target = line[1:].strip()
+            if target:
+                found = {"code": pending_code, "to": target}
+        pending_code = None
+    return found
 
 
 # ------------------------------------------------------------------ 页面抓取

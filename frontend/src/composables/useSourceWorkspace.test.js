@@ -98,23 +98,55 @@ test("另存为腾空草稿地址，取消还原；保存后落新基线", () =>
   assert.equal(workspace.dirty.value, false);
 });
 
-test("助手改动可撤销，手动改字段只撤掉该字段的高亮", () => {
+test("助手事务支持撤销重做，手动改字段只撤掉该字段的高亮", () => {
   const workspace = createSourceWorkspace();
   workspace.open({ source });
-  workspace.recordAssistantChange({
-    beforeSource: source,
-    afterSource: { ...source, ruleSearch: { bookList: ".new" } },
-    changes: [{ path: "ruleSearch.bookList" }, { path: "ruleToc.chapterList" }],
-    step: "search",
-  });
+  workspace.commit(
+    { ...source, ruleSearch: { bookList: ".new" } },
+    { changes: [{ path: "ruleSearch.bookList" }, { path: "ruleToc.chapterList" }],
+      step: "search" },
+  );
+  workspace.commit(
+    { ...source, ruleSearch: { bookList: ".newer" } },
+    { changes: [{ path: "ruleSearch.bookList" }], step: "search" },
+  );
+  assert.equal(workspace.state.history.undoDepth, 2);
+  assert.deepEqual(workspace.state.assistantChanged, ["ruleSearch.bookList"]);
+  workspace.ackField("ruleSearch.bookList");
+  assert.deepEqual(workspace.state.assistantChanged, []);
+
+  // 后进先出：撤销最近一次后，上一条改动的高亮与记录仍在
+  const last = workspace.undo();
+  assert.equal(last.ruleSearch.bookList, ".new");
+  assert.equal(workspace.state.source.ruleSearch.bookList, ".new");
   assert.deepEqual(workspace.state.assistantChanged,
                    ["ruleSearch.bookList", "ruleToc.chapterList"]);
-  workspace.ackAssistantField("ruleSearch.bookList");
-  assert.deepEqual(workspace.state.assistantChanged, ["ruleToc.chapterList"]);
-  assert.ok(workspace.state.assistantUndo);
-  workspace.clearAssistantChange();
-  assert.equal(workspace.state.assistantUndo, null);
+  assert.equal(workspace.state.history.redoDepth, 1);
+  const redo = workspace.redo();
+  assert.equal(redo.ruleSearch.bookList, ".newer");
+  assert.deepEqual(workspace.state.assistantChanged, ["ruleSearch.bookList"]);
+
+  workspace.undo();
+  workspace.undo();
+  assert.equal(workspace.undo(), null);
+  assert.equal(workspace.state.source.ruleSearch.bookList, ".item");
   assert.deepEqual(workspace.state.assistantChanged, []);
+});
+
+test("事务栈上限 5 条，保存后清空撤销与重做", () => {
+  const workspace = createSourceWorkspace();
+  workspace.open({ source });
+  for (let i = 1; i <= 7; i += 1) {
+    workspace.commit({ ...source, ruleSearch: { bookList: `.v${i}` } },
+                     { changes: [{ path: "ruleSearch.bookList" }], step: "search" });
+  }
+  assert.equal(workspace.state.history.undoDepth, 5);
+  assert.equal(workspace.undo().ruleSearch.bookList, ".v6");
+  assert.equal(workspace.state.history.redoDepth, 1);
+  workspace.markSaved(workspace.state.source);
+  assert.equal(workspace.state.history.undoDepth, 0);
+  assert.equal(workspace.state.history.redoDepth, 0);
+  assert.equal(workspace.canUndo.value, false);
 });
 
 test("setUserTags 去重去空", () => {

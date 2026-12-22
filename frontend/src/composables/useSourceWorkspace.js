@@ -1,4 +1,5 @@
 import { computed, reactive, readonly } from "vue";
+import { createTransactionStack } from "../utils/transactionStack.js";
 
 export const SOURCE_WORKSPACE_KEY = Symbol("source-workspace");
 
@@ -28,7 +29,32 @@ export function createSourceWorkspace() {
     //: 起跑」都要它——那些动作的材料挂在调试任务行上，而编辑页从来没有任务号。
     //: 由壳在打开时查一次（`/rules/last-debug`），调试跑完时由工作台写入。
     debug: { jobId: "", at: "", source: "", pages: [], steps: [] },
+    //: 撤销/重做栈的响应式镜像（机制在 utils/transactionStack；这里只给界面读）
+    history: { undoDepth: 0, redoDepth: 0, undoMeta: null, redoMeta: null },
+    assistantChanged: [],
   });
+  const history = createTransactionStack(5);
+
+  function setChanged(meta) {
+    const changes = meta && Array.isArray(meta.changes) ? meta.changes : [];
+    state.assistantChanged = changes
+      .map((c) => String((c && c.path) || "")).filter(Boolean);
+  }
+
+  function syncHistory() {
+    state.history = {
+      undoDepth: history.undoDepth,
+      redoDepth: history.redoDepth,
+      undoMeta: history.lastUndo ? clone(history.lastUndo.meta) : null,
+      redoMeta: history.lastRedo ? clone(history.lastRedo.meta) : null,
+    };
+  }
+
+  function resetHistory() {
+    history.clear();
+    state.assistantChanged = [];
+    syncHistory();
+  }
 
   const dirty = computed(() => state.draftRevision !== state.savedRevision);
   //: 跑整链的前提是「有一份源 + 有源 URL」：新建源在填 URL 之前没有任何可跑的目标。
@@ -53,8 +79,7 @@ export function createSourceWorkspace() {
     state.statusLocked = false;
     state.saveAsMode = false;
     state.savedUrl = "";
-    state.assistantUndo = null;
-    state.assistantChanged = [];
+    resetHistory();
     state.visible = true;
   }
 
@@ -67,8 +92,7 @@ export function createSourceWorkspace() {
     state.sourceUrl = String(state.source?.bookSourceUrl || state.sourceUrl || "");
     state.savedUrl = String(state.source?.bookSourceUrl || "");
     state.savedRevision = state.draftRevision;
-    state.assistantUndo = null;
-    state.assistantChanged = [];
+    resetHistory();
   }
 
   function updateDraft(source) {
@@ -88,8 +112,7 @@ export function createSourceWorkspace() {
     state.savedRevision = state.draftRevision;
     state.savedAt = Date.now();
     state.saveAsMode = false;
-    state.assistantUndo = null;
-    state.assistantChanged = [];
+    resetHistory();
   }
 
   function setUserTags(tags) {
@@ -157,33 +180,45 @@ export function createSourceWorkspace() {
     state.draftRevision += 1;
     state.savedRevision = state.draftRevision;
     state.saveAsMode = false;
-    state.assistantUndo = null;
-    state.assistantChanged = [];
+    resetHistory();
   }
 
-  /** 记下一次助手改动（applyAssistantResult 成功后才调）：供撤销与字段高亮。 */
-  function recordAssistantChange({ beforeSource, afterSource, changes = [], step = "",
-                                  label = "", kind = "" } = {}) {
-    state.assistantUndo = {
-      beforeSource: clone(beforeSource || {}),
-      afterSource: clone(afterSource || {}),
-      changes: Array.isArray(changes) ? changes : [],
-      step: String(step || ""),
-      label: String(label || ""),
-      kind: String(kind || ""),
-      at: Date.now(),
-    };
-    state.assistantChanged = (Array.isArray(changes) ? changes : [])
-      .map((c) => String((c && c.path) || "")).filter(Boolean);
+  /** 提交一次助手事务：快照当前草稿 → 写新草稿 → 压栈（上限 5）；返回是否有改动。 */
+  function commit(source, meta = {}) {
+    const before = clone(state.source || {});
+    const after = clone(source || {});
+    if (JSON.stringify(before) === JSON.stringify(after)) return false;
+    updateDraft(after);
+    history.commit(before, after, meta);
+    setChanged(meta);
+    syncHistory();
+    return true;
   }
 
-  function clearAssistantChange() {
-    state.assistantUndo = null;
-    state.assistantChanged = [];
+  /** 撤销最近一次事务：写回改前快照并返回恢复后的源；没有可撤销的返回 null。 */
+  function undo() {
+    const entry = history.undo();
+    if (!entry) return null;
+    const restored = clone(entry.value || {});
+    updateDraft(restored);
+    setChanged(history.lastUndo && history.lastUndo.meta);
+    syncHistory();
+    return clone(restored);
+  }
+
+  /** 重做最近一次撤销：写回改后快照并返回恢复后的源；没有可重做的返回 null。 */
+  function redo() {
+    const entry = history.redo();
+    if (!entry) return null;
+    const restored = clone(entry.value || {});
+    updateDraft(restored);
+    setChanged(history.lastUndo && history.lastUndo.meta);
+    syncHistory();
+    return clone(restored);
   }
 
   /** 用户手动改了某条规则：这条字段的「AI 修改」高亮消掉（撤销仍保留）。 */
-  function ackAssistantField(path) {
+  function ackField(path) {
     const target = String(path || "");
     if (!target || !state.assistantChanged.length) return;
     state.assistantChanged = state.assistantChanged.filter((p) => (
@@ -220,14 +255,17 @@ export function createSourceWorkspace() {
     state.saveAsMode = false;
     state.savedUrl = "";
     state.loading = false;
-    state.assistantUndo = null;
-    state.assistantChanged = [];
+    resetHistory();
   }
 
   return {
     state: readonly(state),
     dirty,
     canDebug,
+    canUndo: computed(() => state.history.undoDepth > 0),
+    canRedo: computed(() => state.history.redoDepth > 0),
+    undoMeta: computed(() => state.history.undoMeta),
+    redoMeta: computed(() => state.history.redoMeta),
     open,
     replaceSource,
     updateDraft,
@@ -241,9 +279,10 @@ export function createSourceWorkspace() {
     setDebugMaterial,
     pageOfStep,
     hasDebugMaterial,
-    recordAssistantChange,
-    clearAssistantChange,
-    ackAssistantField,
+    commit,
+    undo,
+    redo,
+    ackField,
     discard,
     requestClose,
     close,

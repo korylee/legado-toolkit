@@ -13,7 +13,7 @@ import { getJobDetail } from "../api/jobs";
 import { applyHeader, imageProbe } from "../api/rules";
 import { useMobile } from "../composables/useMobile";
 import RuleField from "./RuleField.vue";
-import StageAssistantCard from "./StageAssistantCard.vue";
+import StageAssistantBar from "./StageAssistantBar.vue";
 import EvidencePanel from "./EvidencePanel.vue";
 import StepStrip from "./StepStrip.vue";
 // 运行事实（层 / 材料来源 / 渲染 / 登录态 / 异常告警）：与调试视图同一份判据
@@ -21,7 +21,7 @@ import RunFacts from "./RunFacts.vue";
 import { selectorSearchTerm } from "../utils/ruleSelector";
 import TaskDetailDialog from "./TaskDetailDialog.vue";
 // 步骤名 → 中文的**唯一**一份（工作区共用），别再在本组件里写第二份
-import { STEP_LABELS, AUTOFILL_RULE_FIELDS, RULE_FIELD_DEFS } from "../utils/steps";
+import { STEP_LABELS, AUTOFILL_RULE_FIELDS, RULE_FIELD_DEFS, aiFieldOptions } from "../utils/steps";
 // 书源类型的键名（"manga"…）从后端下发的枚举取：这个枚举前端抄错过一次，
 // 所以「是不是漫画源」也只能问它，不许写死 2（AGENTS #7）
 import { typeKeyOf } from "../utils/tags";
@@ -243,7 +243,7 @@ function verifyTarget(field) {
 
 /** 规则改过：旧结论立刻作废（它描述的是旧规则），并排一次重验 */
 function touched(field) {
-  workspace.ackAssistantField(field);
+  workspace.ackField(field);
   if (fieldFacts.value[field]) {
     fieldFacts.value = { ...fieldFacts.value, [field]: null };
   }
@@ -350,7 +350,7 @@ const planView = computed(() => primaryView(plan.value, { stepLabel: stepLabel.v
 const job = computed(() => assistant.jobView(evidenceStepName.value));
 const progress = computed(() => assistantProgress(job.value.events, job.value.status));
 const undo = computed(() => {
-  const entry = workspace.state.assistantUndo;
+  const entry = workspace.undoMeta.value;
   return entry && (!entry.step || entry.step === evidenceStepName.value) ? entry : null;
 });
 const resultChanges = computed(() => {
@@ -407,6 +407,8 @@ function inspectRule(value) {
 }
 
 const evidenceStepName = computed(() => EVIDENCE_STEP[props.activeRuleTab] || "");
+//: AI 补全字段选择器：只列当前步骤、与后端 FILL_SPECS 同口径的可补字段
+const fieldOptions = computed(() => aiFieldOptions(evidenceStepName.value));
 //: 当前证据读的是哪一次任务的结果体（壳在调试跑完时把任务号写进工作区材料）
 const evidenceJobId = computed(
   () => String((workspace.state.debug || {}).jobId || ""),
@@ -432,8 +434,9 @@ async function locateEarliestFailure(jobId, result) {
   if (tab && tab !== props.activeRuleTab) emit("update:activeRuleTab", tab);
 }
 
-/** 修复结果回填草稿后，自动重跑现有整链调试复核下游。 */
-function rerunAfterFix() {
+/** 回填后的收尾：AI 补全只回填草稿；自动修复继续自动重跑整链复核下游。 */
+function afterAssistantApplied(payload = {}) {
+  if (!payload || payload.kind !== "repair") return;
   nextTick(() => {
     if (!engineReady.value || running.value) return;
     void runChain();
@@ -607,17 +610,18 @@ function resumeAssistant() {
     source: snapshotForm(),
     baseRevision: workspace.state.draftRevision,
     applyResult: props.applyAssistantResult,
-    onApplied: rerunAfterFix,
+    onApplied: afterAssistantApplied,
   });
 }
 
 /** 卡片主按钮的唯一分派：动作种类完全来自后端 primary_action。 */
-async function runPrimaryAction() {
+async function runPrimaryAction(payload = {}) {
   const view = planView.value;
   if (!view) return;
   const step = evidenceStepName.value;
   if (!step) return;
   if (view.kind === "ai_assist") {
+    const fields = Array.isArray(payload && payload.fields) ? payload.fields : null;
     await assistant.startStageAssistant({
       step,
       debugJobId: evidenceJobId.value,
@@ -625,7 +629,7 @@ async function runPrimaryAction() {
       source: snapshotForm(),
       baseRevision: workspace.state.draftRevision,
       applyResult: props.applyAssistantResult,
-      onApplied: rerunAfterFix,
+      ...(fields && fields.length ? { fields } : {}),
     });
     return;
   }
@@ -637,7 +641,7 @@ async function runPrimaryAction() {
       source: snapshotForm(),
       baseRevision: workspace.state.draftRevision,
       applyResult: props.applyAssistantResult,
-      onApplied: rerunAfterFix,
+      onApplied: afterAssistantApplied,
     });
     return;
   }
@@ -664,7 +668,7 @@ function cancelAssistant() {
 
 function forceApplyAssistant() {
   void assistant.forceApply(evidenceStepName.value, props.applyAssistantResult,
-                           rerunAfterFix);
+                           afterAssistantApplied);
 }
 
 function undoAssistantChange() {
@@ -772,15 +776,42 @@ onMounted(() => {
     <!-- 两栏：左改规则，右看证据。**判据在共享件里**——步骤条用 utils/stepStrip，
          列宽与断开阈值在本件的 scoped 样式（`.pane-split`） -->
     <div class="pane-split rule-pane">
-      <StepStrip :items="ruleStripItems" :current="evidenceStepName"
-                 @select="selectRuleStep" />
+      <div class="rule-topbar">
+        <div class="rule-topbar__steps">
+          <StepStrip :items="ruleStripItems" :current="evidenceStepName"
+                     @select="selectRuleStep" />
+        </div>
+        <div class="rule-topbar__tools">
+          <span v-if="engineHint" class="muted run-engine-hint">{{ engineHint }}</span>
+          <!-- 起跑点：主按钮 = 「从搜索开始调试」（最常用，点一次就到）；
+               右侧箭头展开四项 = App 的 key 语法那四档。主按钮**固定这个文案**，不随选中段变
+               （同一位置变含义是踩过的坑）。名字负责指起点，悬停补「会跑到哪」。 -->
+          <el-dropdown split-button size="small" trigger="click"
+                       :disabled="!canDebug || engineBlocked"
+                       @click="runChain" @command="startFrom">
+            <span :title="!canDebug ? '先填书源地址，才能开始调试'
+              : (engineBlocked ? (engineHint || '正在准备本机引擎') : '从搜索开始调试：起点往后全跑（搜索 → 详情 → 目录 → 正文）')">
+              从搜索开始调试
+            </span>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item v-for="opt in startOptions" :key="opt.step"
+                                  :command="opt.step" :disabled="opt.disabled">
+                  <span :title="opt.title">{{ opt.label }}</span>
+                  <span style="margin-left: 8px; font-size: 12px; color: var(--el-text-color-secondary)">{{ opt.runs }}</span>
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+        </div>
+      </div>
       <!-- 运行事实：材料（来源 / 时间）+ 层 / 材料来源 / 渲染 / 登录态，合成一行，
            无事实时不摆。原来的「材料」单独一行取消——它和「材料来源」本来就是同一件事 -->
       <RunFacts :page="evidencePage" :run="evidence" :material="material" />
       <div class="pane-split__row">
         <div class="pane-split__main">
-          <!-- 步骤助手：现状 / 唯一主动作 / 过程 / 结果与撤销 -->
-          <StageAssistantCard
+          <!-- 步骤操作条：状态 / 唯一主动作 / 过程 / 结果与撤销 -->
+          <StageAssistantBar
             :step-label="stepLabel"
             :diagnosis="planLine"
             :action="planView"
@@ -792,13 +823,25 @@ onMounted(() => {
             :changes="resultChanges"
             :undo="undo"
             :busy="running"
+            :field-options="fieldOptions"
             @primary="runPrimaryAction"
             @cancel="cancelAssistant"
             @undo="undoAssistantChange"
             @force-apply="forceApplyAssistant"
             @retry-plan="retryPlan"
             @open-detail="openAssistantDetail"
-          />
+          >
+            <template #secondary>
+              <el-button v-if="canProbeImages" size="small" :loading="imageProbeLoading"
+                         @click="runImageProbe(true)">检查图片地址</el-button>
+            </template>
+          </StageAssistantBar>
+          <!-- 图片请求头探测结果：贴在操作条下方、表单之前，属于本步结果 -->
+          <div v-if="pendingHeader" class="rule-header-note">
+            <span>图片需要请求头：{{ pendingHeaderText }}</span>
+            <el-button size="small" type="primary" :loading="headerApplying" @click="commitPendingHeader">补上图片 Referer</el-button>
+            <el-button size="small" @click="pendingHeader = null">忽略</el-button>
+          </div>
           <el-form ref="ruleFormRef"
                    :label-width="isMobile ? 'auto' : '96px'"
                    :label-position="isMobile ? 'top' : 'right'" size="small">
@@ -881,40 +924,6 @@ onMounted(() => {
             </div>
           </el-form>
 
-          <!-- 原地跑：发起、等待、取消都在这一条；跑完不切视图，证据栏按新任务号自己刷新。
-               明细不在这里——它自动弹出，关掉后由壳顶 alert 的「明细」再呼出（同一动作一处）。 -->
-          <div v-if="pendingHeader" class="rule-header-note">
-            <span>图片需要请求头：{{ pendingHeaderText }}</span>
-            <el-button size="small" type="primary" :loading="headerApplying" @click="commitPendingHeader">补上图片 Referer</el-button>
-            <el-button size="small" @click="pendingHeader = null">忽略</el-button>
-          </div>
-          <div class="rule-runbar">
-            <!-- 主动作只在助手卡片里（单一入口、由后端 primary_action 决定）；
-                 工具条这里只留手动检查与调试等辅助入口。 -->
-            <el-button v-if="canProbeImages" size="small" :loading="imageProbeLoading"
-                       @click="runImageProbe(true)">检查图片地址</el-button>
-            <!-- 起跑点：主按钮 = 「从搜索开始调试」（最常用，点一次就到）；
-                 右侧箭头展开四项 = App 的 key 语法那四档。主按钮**固定这个文案**，不随选中段变
-                 （同一位置变含义是踩过的坑）。名字负责指起点，悬停补「会跑到哪」。 -->
-            <span v-if="engineHint" class="muted run-engine-hint">{{ engineHint }}</span>
-            <el-dropdown split-button size="small" trigger="click"
-                         :disabled="!canDebug || engineBlocked"
-                         @click="runChain" @command="startFrom">
-              <span :title="!canDebug ? '先填书源地址，才能开始调试'
-                : (engineBlocked ? (engineHint || '正在准备本机引擎') : '从搜索开始调试：起点往后全跑（搜索 → 详情 → 目录 → 正文）')">
-                从搜索开始调试
-              </span>
-              <template #dropdown>
-                <el-dropdown-menu>
-                  <el-dropdown-item v-for="opt in startOptions" :key="opt.step"
-                                    :command="opt.step" :disabled="opt.disabled">
-                    <span :title="opt.title">{{ opt.label }}</span>
-                    <span style="margin-left: 8px; font-size: 12px; color: var(--el-text-color-secondary)">{{ opt.runs }}</span>
-                  </el-dropdown-item>
-                </el-dropdown-menu>
-              </template>
-            </el-dropdown>
-          </div>
         </div>
 
         <!-- 证据（常驻，不再折叠）：右栏是**一个档位行 + 一个视窗**——「结果」档说这一步
@@ -976,25 +985,21 @@ onMounted(() => {
   white-space: pre-wrap;
   word-break: break-all;
 }
-/* 「下一步做什么」那一行：判据在后端，这里只摆那一句 */
-.rule-plan {
-  margin: 0 0 8px;
-  font-size: 12px;
+/* 顶栏：步骤状态与整链调试入口同一行，不再分置页面底部 */
+.rule-topbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
-/* 原地跑的运行条：跟在字段下面（发起重跑的一定是刚在上面改过的那一步） */
-.rule-runbar {
+.rule-topbar__steps { flex: 1 1 320px; min-width: 0; }
+.rule-topbar__tools {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  margin: 0 0 8px;
-  padding: 6px 10px;
-  background: var(--el-fill-color-lighter, #fafafa);
-  border: 1px solid var(--el-border-color-lighter, #ebeef5);
-  border-radius: 4px;
-}
-.rule-runbar .el-button {
-    margin-left: 0;
+  margin-left: auto;
 }
 /* 字段标签旁的说明图标：恒显示（说明是常态，警告是例外），黄=漫画源未选 FULL */
 .rule-help {

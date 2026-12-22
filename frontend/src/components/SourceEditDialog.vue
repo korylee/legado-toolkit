@@ -244,7 +244,6 @@ function applyAssistantResult(payload = {}) {
             reason: "草稿在任务期间已有新改动，结果未自动回填",
         };
     }
-    const before = clone(form.value);
     const src = clone(source);
     form.value = { ...blank(), ...src };
     const parsed = splitSystemUser(form.value.bookSourceGroup || "");
@@ -252,33 +251,23 @@ function applyAssistantResult(payload = {}) {
     manualStatus.value = workspace.state.statusLocked
         ? parsed.system.find((t) => isStatusTag(t)) || ""
         : "";
+    form.value.bookSourceGroup = mergeGroup(displaySystemTags.value, userTags.value);
     syncRawFromForm();
-    commitDraft();
-    workspace.recordAssistantChange({
-        beforeSource: before,
-        afterSource: form.value,
-        changes,
-        step,
-        label,
-        kind,
-    });
+    workspace.commit(form.value, { changes, step, label, kind });
     return { applied: true };
 }
 
-/** 撤销最近一次助手改动（只在当前编辑会话内有效）。 */
+/** 撤销最近一次助手改动（本次编辑会话内的事务栈，可连续撤回）。 */
 function undoAssistant() {
-    const undo = workspace.state.assistantUndo;
-    if (!undo) return false;
-    const src = clone(undo.beforeSource || {});
-    form.value = { ...blank(), ...src };
+    const restored = workspace.undo();
+    if (!restored) return false;
+    form.value = { ...blank(), ...restored };
     const parsed = splitSystemUser(form.value.bookSourceGroup || "");
     systemTags.value = parsed.system;
     manualStatus.value = workspace.state.statusLocked
         ? parsed.system.find((t) => isStatusTag(t)) || ""
         : "";
     syncRawFromForm();
-    commitDraft();
-    workspace.clearAssistantChange();
     return true;
 }
 

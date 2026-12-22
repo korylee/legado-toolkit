@@ -26,7 +26,7 @@ export const STEP_LABELS = {
 //: `key` 是 AI 补全那一侧认字段用的名字（`core.autofill.FILL_SPECS` 的蛇形键）：
 //: 没有它的行，AI 补全弹窗就拿不到这个字段的中文名。它只影响取词，不影响写入落点
 //: （落点表 `AUTOFILL_RULE_FIELDS` 自己带完整路径；写源用的是 `field`）。
-//: **只有能 AI 补全的步才有意义**（现在 `bookUrl` / `search` / `content`），其余步的 `key` 没人读。
+//: `aiFillable: false` 标手工字段（详情段的 `tocUrl`）：不在 AI 字段选择器里出现。
 export const RULE_FIELD_DEFS = [
   { step: "search", field: "ruleSearch.bookList", group: "ruleSearch", key: "bookList", label: "搜索 · bookList", placeholder: "class.book-list@tag.li" },
   { step: "search", field: "ruleSearch.name", group: "ruleSearch", key: "name", label: "搜索 · 书名", placeholder: "class.title@text" },
@@ -41,7 +41,7 @@ export const RULE_FIELD_DEFS = [
   { step: "bookUrl", field: "ruleBookInfo.lastChapter", group: "ruleBookInfo", key: "last_chapter", label: "详情 · 最新章节", placeholder: "class.last@text" },
   { step: "bookUrl", field: "ruleBookInfo.intro", group: "ruleBookInfo", key: "intro", label: "详情 · 简介", placeholder: "class.intro@text" },
   { step: "bookUrl", field: "ruleBookInfo.coverUrl", group: "ruleBookInfo", key: "cover_url", label: "详情 · 封面链接", placeholder: "class.cover img@src" },
-  { step: "bookUrl", field: "ruleBookInfo.tocUrl", group: "ruleBookInfo", key: "toc_url", label: "详情 · 目录链接", placeholder: "class.list a@href" },
+  { step: "bookUrl", field: "ruleBookInfo.tocUrl", group: "ruleBookInfo", key: "toc_url", label: "详情 · 目录链接", placeholder: "class.list a@href", aiFillable: false },
   { step: "toc", field: "ruleToc.chapterList", group: "ruleToc", key: "chapterList", label: "目录 · chapterList", placeholder: "class.chapter@tag.a" },
   { step: "toc", field: "ruleToc.chapterName", group: "ruleToc", key: "chapterName", label: "目录 · 章节名", placeholder: "tag.a@text" },
   { step: "toc", field: "ruleToc.chapterUrl", group: "ruleToc", key: "chapterUrl", label: "目录 · 章节链接", placeholder: "tag.a@href" },
@@ -105,3 +105,28 @@ export const AUTOFILL_RULE_FIELDS = {
     content: "ruleContent.content",
   },
 };
+
+/**
+ * 当前步骤的 AI 可补字段选项：`[{key, path, label, note}]`。
+ *
+ * 键序与后端 `core.autofill.FILL_SPECS` 一致（现有 `AUTOFILL_RULE_FIELDS` 的
+ * 定义序）；`aiFillable: false` 的手工字段不进选择器。标签复用 `RULE_FIELD_DEFS`，
+ * 不另写一份中文名。
+ */
+export function aiFieldOptions(step) {
+  const map = AUTOFILL_RULE_FIELDS[step] || {};
+  return Object.entries(map)
+    .map(([key, path]) => {
+      const def = RULE_FIELD_DEFS.find((d) => d.field === path);
+      if (def && def.aiFillable === false) return null;
+      const label = def ? String(def.label || "").split("·").pop().trim() : key;
+      return {
+        key,
+        path,
+        label: label || key,
+        note: step === "content" && key === "webJs"
+          ? "会同时补 content（脚本输出派生）" : "",
+      };
+    })
+    .filter(Boolean);
+}

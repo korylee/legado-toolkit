@@ -13,7 +13,7 @@ const GAP_TEXT = {
   no_engine: "{step}还没跑过：点「从搜索开始调试」",
   engine_error: "本机引擎这次没跑成：查看原因后重试",
   render_unsettled: "{step}的渲染结果还没稳定：等页面加载完再重新调试",
-  script_error: "{step}规则脚本执行报错：按报错修改规则，或让 AI 按报错修复",
+  script_error: "{step}规则脚本执行报错：请按报错手动修改脚本",
   rule_missing: "{step}规则还没生成：点「AI 补全」",
   page_not_recorded: "引擎没为{step}记录页面：先把它跑起来",
   no_url: "引擎没请求{step}的页面，也没有可用的上游链接：先检查上一步",
@@ -82,7 +82,6 @@ const blockedReasonText = {
   unknown: "暂时无法判断：先看页面证据或重新调试",
   no_probe_channel: "本机没有可用的取证能力：先检查引擎环境",
   engine_error: "本机引擎这次没跑成：先查看原因，必要时重试",
-  script_error: "规则脚本执行报错：按报错修改规则",
 };
 
 /**
@@ -102,14 +101,14 @@ export function primaryView(plan, { stepLabel = "" } = {}) {
     label = stepLabel ? `渲染并调试${stepLabel}` : "渲染并调试";
   }
   if (kind === "human") label = "";
+  if (kind === "edit" && action.target === "script") {
+    label = stepLabel ? `修改${stepLabel}脚本` : "修改脚本";
+  }
   const blockedCode = String(action.blocked_reason_code || "");
   const blockedReason = blockedReasonText[blockedCode] || blockedCode || "";
   let title = (PRIMARY_ACTION_TITLES[kind] || "").replaceAll("{step}", step);
-  if (kind === "ai_assist" && action.target === "script") {
-    title = `让 AI 按引擎报错修复${step}规则脚本，引擎复跑通过才写入草稿`;
-  }
-  if (kind === "ai_assist" && action.replace_existing) {
-    title = `当前${step}规则未通过验收：AI 会重写本段旧规则并用引擎验收，通过后才回填草稿`;
+  if (kind === "edit" && action.target === "script") {
+    title = `脚本执行报错需要人工处理：查看报错并手动修改${step}脚本`;
   }
   if (blockedReason) title = blockedReason;
   return {
@@ -121,7 +120,6 @@ export function primaryView(plan, { stepLabel = "" } = {}) {
     blockedReasonCode: blockedCode,
     target: String(action.target || ""),
     usesModel: !!action.uses_model,
-    replaceExisting: !!action.replace_existing,
     render: !!action.render,
     reasonCode: String(action.reason_code || ""),
   };

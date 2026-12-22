@@ -15,6 +15,11 @@ const emit = defineEmits(["open-material"]);
 
 const view = computed(() => stepResultView(props.step || {}));
 const subject = computed(() => view.value.subject);
+const redirect = computed(() => view.value.redirect || null);
+const redirectFrom = computed(() => {
+  const from = String((props.step && props.step.url) || "").trim();
+  return from && redirect.value && from !== redirect.value.to ? from : "";
+});
 
 //: 条目表的「看全部」：只在引擎给的条目多于列出来的样本时出现；换步即收起
 const expanded = ref(false);
@@ -42,6 +47,13 @@ function clip(value, size = 40) {
       <span v-if="view.scale" class="srv-scale">
         <b v-if="view.scale.strong">{{ view.scale.strong }}</b>
         <span v-if="view.scale.rest" class="srv-muted">{{ view.scale.rest }}</span>
+      </span>
+    </div>
+
+    <div v-if="redirect" class="srv-redirect">
+      <span class="srv-redirect-label">重定向{{ redirect.code ? " · " + redirect.code : "" }}</span>
+      <span class="srv-redirect-url" :title="redirect.to">
+        <template v-if="redirectFrom">{{ redirectFrom }} → </template>{{ redirect.to }}
       </span>
     </div>
 
@@ -117,6 +129,18 @@ function clip(value, size = 40) {
   border-bottom: 1px solid var(--el-border-color-lighter, #ebeef5);
 }
 .srv-reason { color: var(--app-text, var(--el-text-color-primary)); }
+/* 重定向事实单独一行：它是请求事实，不混进判定/条目表，也不占第二个页签 */
+.srv-redirect {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--el-border-color-lighter, #ebeef5);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.srv-redirect-label { color: var(--el-color-warning-dark-2); white-space: nowrap; }
+.srv-redirect-url { color: var(--el-text-color-regular); word-break: break-all; }
 .srv-grow { flex: 1 1 auto; }
 .srv-scale { white-space: nowrap; }
 .srv-scale b { font-size: 13px; }

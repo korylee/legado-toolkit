@@ -109,7 +109,7 @@ function applyOutcome(step, st, payload) {
       ? "已自动修复并回填草稿（未保存）"
       : "AI 补全已通过引擎验收，改动已回填草稿（未保存）";
     if (typeof onApplied === "function") {
-      try { onApplied(); } catch (e) { /* 复核回调失败不影响已应用的结果 */ }
+      try { onApplied(payload); } catch (e) { /* 复核回调失败不影响已应用的结果 */ }
     }
     return true;
   }

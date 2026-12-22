@@ -45,6 +45,16 @@ function keyOfLabel(name, label) {
   return def ? def.key : label;
 }
 
+/** 调试结果里的 HTTP 重定向事实（后端 `core.debug_steps` 解析，前端只做形状归一）。 */
+function redirectOf(step) {
+  const raw = step && step.redirect;
+  if (!raw || typeof raw !== "object") return null;
+  const to = String(raw.to || "").trim();
+  if (!to) return null;
+  const code = Number(raw.code);
+  return { code: Number.isFinite(code) && code > 0 ? code : null, to };
+}
+
 /**
  * @param {Object} step 结果体里的这一步（`name` / `verdict` / `reason` / `values` / `structured`）
  * @returns {{verdictTag: Object|null, reason: string, scale: Object|null, subject: Object,
@@ -125,6 +135,7 @@ export function stepResultView(step = {}) {
 
   const verdict = String(step.verdict || "").trim();
   return {
+    redirect: redirectOf(step),
     // 没跑过的步骤不给判定芯片：「无法判定」会被读成「跑过但判不出来」（同 `stepStrip.dotClass`）
     verdictTag: verdict
       ? { label: verdictLabel(verdict),
