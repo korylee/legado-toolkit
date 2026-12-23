@@ -50,18 +50,26 @@ data/        运行时数据（已 gitignore）
 
 ### 1. 环境要求
 
-- Python `>= 3.10`
+- Python `>= 3.10`（`.python-version` 指定的版本；pyenv / vfox / uv 都会读它）
 - Node.js `>= 18` + pnpm（前端推荐）
-- 可选：`uv`（推荐，项目含 `uv.lock`）
 
-### 2. 启动后端
-
-推荐使用 `uv`：
+### 2. 安装依赖并启动后端
 
 ```powershell
-uv sync
-uv run python -m backend
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -e .
+python -m backend
 ```
+
+依赖版本以 `pyproject.toml` 为准；需要固定版本复现环境时用仓库里的
+`requirements.txt`（开发依赖用 `requirements-dev.txt`）：
+
+```powershell
+python -m pip install -r requirements-dev.txt
+```
+
+也可以直接启动 Uvicorn 或使用任意等效的依赖管理工具（如 `uv sync && uv run python -m backend`）。
 
 默认监听：
 
@@ -72,25 +80,10 @@ uv run python -m backend
 重复启动（含 `uvicorn --workers` 多进程）会被拒绝并指出已运行实例的 pid；把那个
 进程结束掉即可正常启动。持锁实例被强制结束后锁立即释放，无需等待。
 
-也可以使用传统 venv：
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install .
-.\.venv\Scripts\python.exe -m backend
-```
-
-或直接启动 Uvicorn：
-
-```powershell
-.\.venv\Scripts\python.exe -m uvicorn backend.app:app --host 0.0.0.0 --port 8787
-```
-
 开发热重载：
 
 ```powershell
-uv run python -m backend --reload
+python -m backend --reload
 ```
 
 注意：重载会**中断进行中的后台任务**（校验/生成），别在做全量校验时开着。
@@ -127,7 +120,7 @@ pnpm build
 - Gradle 用户目录：默认使用当前用户的 `.gradle`，也可通过 `GRADLE_USER_HOME` 指定
 
 Gradle Wrapper 分发包需要先显式准备（校验与调试不会自动联网下载）：
-`uv run python scripts/prepare_gradle.py --app-repo <App源码目录>`——写入 Gradle 官方
+`python scripts/prepare_gradle.py --app-repo <App源码目录>`——写入 Gradle 官方
 缓存，不改写 App 仓库；下载地址等选项看 `--help`。
 
 步骤：

@@ -886,7 +886,7 @@ def readiness(app_repo: str, configured_sdk_dir: str = "") -> Dict[str, Any]:
                         else wrapper_cache.get("reason", "缓存中没有分发包")
                     ),
                     hint=(
-                        "执行 `uv run python scripts/prepare_gradle.py` 准备 Gradle 分发包"
+                        "执行 `python scripts/prepare_gradle.py` 准备 Gradle 分发包"
                         if not cache_ok
                         else ""
                     ),

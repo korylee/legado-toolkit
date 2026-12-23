@@ -1,15 +1,15 @@
 # -*- coding: utf-8 -*-
-# 用 uv 起后端：
-#     uv run python -m backend                    # 默认 0.0.0.0:8787
-#     uv run python -m backend --reload           # 开发热重载
-#     uv run python -m backend --host 127.0.0.1 --port 9000
+# 起后端（在已装好依赖的 .venv 里）：
+#     python -m backend                    # 默认 0.0.0.0:8787
+#     python -m backend --reload           # 开发热重载
+#     python -m backend --host 127.0.0.1 --port 9000
 #
 # 环境变量（LEGADO_HOST / LEGADO_PORT / LEGADO_RELOAD）仍然生效，命令行参数优先。
 # 之所以要有命令行的形式：PowerShell 里 `$env:LEGADO_RELOAD="1"` 只对当前会话有效，
 # 新开一个终端就没了。
 #
 # 也可以绕过本文件直接：
-#     uv run uvicorn backend.app:app --host 0.0.0.0 --port 8787
+#     python -m uvicorn backend.app:app --host 0.0.0.0 --port 8787
 import argparse
 import os
 import pathlib
@@ -101,7 +101,7 @@ def main(argv=None) -> None:
             # 每 0.25 秒递归扫一遍 *.py 并逐个 stat，实测持续占约 4% 单核。
             # 这种"没报错但明显更费"的降级必须自己说出来
             print("警告: 未安装 watchfiles，热重载将退回 StatReload 轮询"
-                  "（持续约占 4% 单核）。安装: uv sync")
+                  "（持续约占 4% 单核）。安装: pip install -e .")
         # 优雅关机必须封顶：重载触发时 uvicorn 会等非 daemon 的任务线程跑完，
         # 而批量校验线程里 Gradle 的硬上限是 90 分钟——实测（2026-10-05）改一个后端
         # 文件把全站冻结了十几分钟。5 秒后强杀：在途块作废，DONE 标记 + 重试续跑

@@ -17,7 +17,7 @@ dependencies = [
     # 否则退回 StatReload —— 每 0.25 秒递归扫一遍 *.py 并逐个 stat，
     # 实测持续占 ~4% 单核（未限定监视范围前是 125%，即忙循环）。
     # 列在正式依赖而不是 optional extra：漏装时 uvicorn 会**静默**退回轮询，
-    # 而 uv sync 默认不装 extra —— 那种静默降级正是本项目一直在消灭的东西
+    # 工具默认只装运行依赖、不装开发依赖组 —— 那种静默降级正是本项目一直在消灭的东西
     "watchfiles>=0.21",
     "regex>=2026.9.29",
 ]
@@ -35,7 +35,7 @@ dev = [
 #: 按它收缩响应）；`core/` 里大量是来自 App 调试流与侧车的 dict，静态类型在那类
 #: 流转里证明不了形状——真要防错靠运行期闸门（`core.debug_steps.engine_pages` 那种
 #: 「形状不对整块丢弃并说一声」，AGENTS #22②）。
-#: **非阻塞**：手动 `uv run mypy`，不挂进测试——先看噪音再决定要不要收紧。
+#: **非阻塞**：手动 `python -m mypy`，不挂进测试——先看噪音再决定要不要收紧。
 [tool.mypy]
 python_version = "3.10"
 files = ["backend/api", "backend/schemas.py"]
