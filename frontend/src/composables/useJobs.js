@@ -9,13 +9,11 @@
 //    的同源连接上限，各存一份状态就会出现"弹窗说在跑、时间线说完了"。所以按
 //    **引用计数**共用一条流与一份合并后的状态；没人看时关流。
 import { computed, ref } from "vue";
+import { ElMessage, ElMessageBox } from "element-plus";
 
-import { openJobStream } from "../api/jobs";
+import { cancelJob, openJobStream } from "../api/jobs";
+import { jobCancelHint, jobIsInFlight, jobIsTerminal } from "../utils/jobs";
 import { emptyRun, mergeFrame } from "../utils/runStream";
-
-//: 非终态白名单。终态与未知状态（流兜底的 "unknown"：重连到上限没拿到终态，
-//: 任务实际可能早跑完了）都**不算在跑**——与抽屉列表的状态标签同口径。
-const ACTIVE = new Set(["pending", "running", "cancel_requested"]);
 
 //: job_id -> 最近一帧任务状态（含 progress / phase / total / kind）。
 //:
@@ -46,7 +44,7 @@ const activeJobs = computed(() => Array.from(active.value.values()).sort(
  */
 function upsertJob(job) {
   if (!job || !job.id) return;
-  if (ACTIVE.has(job.status)) {
+  if (jobIsInFlight(job.status)) {
     const prev = active.value.get(job.id) || {};
     active.value.set(job.id, { ...prev, ...job });
   } else {
@@ -138,9 +136,32 @@ function retainJob(id) {
   let stop = null;
   stop = watchJob(key, (state) => {
     const status = String((state && state.job && state.job.status) || "");
-    if (["done", "failed", "cancelled", "unknown"].includes(status) && stop) stop();
+    if (jobIsTerminal(status) && stop) stop();
   });
   return stop;
+}
+
+/** 带确认的取消任务：确认框（后果说明按 kind 取词）→ 请求 → 提示。
+ *
+ * 任务中心行内、明细弹窗、编辑页壳顶 alert 三处共用——各写一遍时确认框文案会分叉。
+ * 返回 true = 已发出取消请求；false = 用户退回或失败（失败已提示）。
+ */
+export async function cancelJobWithConfirm(id, kind) {
+  try {
+    await ElMessageBox.confirm(jobCancelHint(kind), "取消任务", {
+      type: "warning", confirmButtonText: "取消任务", cancelButtonText: "返回",
+    });
+  } catch (e) {
+    return false;                         // 退回：什么都没发生
+  }
+  try {
+    await cancelJob(id);
+    ElMessage.success("已请求取消任务");
+    return true;
+  } catch (e) {
+    ElMessage.error("取消任务失败：" + e.message);
+    return false;
+  }
 }
 
 export function useJobs() {

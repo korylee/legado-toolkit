@@ -8,7 +8,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { jobStatusText } from "./statusCatalog.js";
 import {
-  categoryKinds,
   executionModeLabel,
   isWorseHealth,
   jobAgoText,
@@ -19,18 +18,20 @@ import {
   jobIsTerminal,
   jobKindLabel,
   jobProgressStatus,
+  jobRowSummary,
   jobSpentText,
   jobStatusType,
+  jobWhenText,
 } from "./jobs.js";
 
 test("类目映射：登记的 kind 归类，没登记的落「其他」而不是被藏掉", () => {
   assert.equal(jobCategoryOf("jvm_debug"), "debug");
   assert.equal(jobCategoryOf("stage_assistant"), "ai");
   assert.equal(jobCategoryOf("jvm_run"), "check");
-  assert.equal(jobCategoryOf("add"), null, "没登记的 kind 落「其他」，页签才推得出来");
-  assert.equal(categoryKinds("check"), "jvm_run,check");
-  assert.equal(categoryKinds("debug"), "jvm_debug");
-  assert.equal(categoryKinds("不存在的类目"), "", "未知类目不过滤");
+  assert.equal(jobCategoryOf("repair"), "ai", "自动修复与 AI 补全同类");
+  assert.equal(jobCategoryOf("add"), "ops", "维护类目（添加/连通性检查）");
+  assert.equal(jobCategoryOf("ping"), "ops");
+  assert.equal(jobCategoryOf("weird"), null, "没登记的 kind 落「其他」，页签才推得出来");
 });
 
 test("终态包含 unknown，否则那条任务在界面上永远清不掉", () => {
@@ -121,4 +122,52 @@ test("执行方式有中文词，未知值原样透出不伪装", () => {
   assert.equal(executionModeLabel("unknown"), "未确定");
   assert.equal(executionModeLabel("mystery"), "mystery");
   assert.equal(executionModeLabel(""), "");
+});
+
+test("列表摘要按类型取内容：错误优先，校验报通过/未通过/变化", () => {
+  const err = jobRowSummary({ kind: "jvm_run", status: "failed", error: "引擎起不来" });
+  assert.equal(err.text, "引擎起不来");
+  assert.equal(err.tone, "error");
+
+  const ok = jobRowSummary({ kind: "jvm_run", status: "done",
+    summary: { ok: 3, fail: 0, changed_total: 0 } });
+  assert.equal(ok.text, "通过 3 · 未通过 0");
+  assert.equal(ok.tone, "ok");
+
+  const bad = jobRowSummary({ kind: "jvm_run", status: "done",
+    summary: { ok: 2, fail: 1, changed_total: 4 } });
+  assert.equal(bad.text, "通过 2 · 未通过 1 · 变化 4 条");
+  assert.equal(bad.tone, "bad");
+});
+
+test("列表摘要在跑段：有 total 才画进度条，生成报段数，补全报段名", () => {
+  const check = jobRowSummary({ kind: "jvm_run", status: "running",
+    phase: "running_validate", progress: 12, total: 50 });
+  assert.equal(check.pct, 24);
+  assert.equal(check.text, "执行校验 · 12 / 50");
+
+  const gen = jobRowSummary({ kind: "generate_source", status: "running",
+    phase: "toc", progress: 2, total: 4 });
+  assert.equal(gen.pct, 50);
+  assert.equal(gen.text, "第 3 / 4 段 · 目录");
+
+  const dbg = jobRowSummary({ kind: "jvm_debug", status: "running",
+    phase: "compiling", progress: 0, total: 0 });
+  assert.equal(dbg.pct, null, "没有 total 不许编一个 0% 进度条");
+  assert.equal(dbg.text, "编译中");
+
+  const agent = jobRowSummary({ kind: "stage_assistant", status: "running",
+    subject_stage: "bookUrl", phase: "assisting", progress: 0, total: 0 });
+  assert.equal(agent.text, "段：详情 · AI 补全中");
+
+  assert.equal(jobRowSummary({ kind: "add", status: "done" }).text, "");
+});
+
+test("任务副行：在跑报已用时长，结束给短时间戳", () => {
+  const t0 = "2026-10-05 10:00:00";
+  const at = (sec) => new Date(2026, 9, 5, 10, 0, sec).getTime();
+  assert.equal(jobWhenText({ status: "running", created_at: t0 }, at(192)),
+    "已跑 3 分 12 秒");
+  assert.equal(jobWhenText({ status: "done", created_at: t0 }, at(60)),
+    "10-05 10:00");
 });

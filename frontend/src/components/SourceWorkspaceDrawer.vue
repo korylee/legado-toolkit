@@ -10,6 +10,7 @@ import { getDetail, saveSource, sourceExists } from "../api/sources";
 import { lastDebug } from "../api/rules";
 import { ensureTagMeta, splitSystemUser } from "../utils/tags";
 import { normalizeForSave } from "../utils/sourceSave";
+import { stampOf } from "../utils/time";
 import { useDebugSession } from "../composables/useDebugSession";
 import { useJvmWarm } from "../composables/useJvmWarm";
 import { SOURCE_WORKSPACE_KEY } from "../composables/useSourceWorkspace";
@@ -88,10 +89,7 @@ watch([debugResult, runId, running], ([r, id, busy]) => {
 
 /** `YYYY-MM-DD HH:MM:SS`，与任务行的 `updated_at` 同形（`last-debug` 回的就是那个） */
 function nowStamp() {
-  const d = new Date();
-  const p = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} `
-    + `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  return stampOf(new Date());
 }
 
 /**

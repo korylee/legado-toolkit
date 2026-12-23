@@ -1,20 +1,5 @@
 import { api } from "./client";
-
-//: 统一构造查询串：空值不进串（后端把空串当作「不筛」）。
-//: 两个列表接口共用它——口径分叉的话，「全选」拿到的就不是列表上那批
-function toQuery(params = {}) {
-  const q = new URLSearchParams();
-  Object.entries(params).forEach(([k, v]) => {
-    if (Array.isArray(v)) {
-      v.forEach((item) => {
-        if (item !== undefined && item !== null && item !== "") q.append(k, item);
-      });
-    } else if (v !== undefined && v !== null && v !== "") {
-      q.append(k, v);
-    }
-  });
-  return q.toString();
-}
+import { toQuery } from "../utils/query";
 
 export function listSources(params = {}) {
   return api.get("/sources?" + toQuery(params));
@@ -48,11 +33,7 @@ export const normalizeTags = () => api.post("/sources/tags/normalize");
 // 通过、2000 条 / 72KB 被服务端拒绝，而全库 3850 条约 139KB——「全选全部」正好撞上，
 // 表现是请求失败而界面上看不出原因
 // 重复源分组（只读）。判据全在后端 core/dups，前端不重算。
-export const listDups = (params = {}) => {
-  const q = new URLSearchParams();
-  Object.entries(params).forEach(([k, v]) => { if (v !== "" && v != null) q.append(k, v); });
-  return api.get("/sources/dups?" + q.toString());
-};
+export const listDups = (params = {}) => api.get("/sources/dups?" + toQuery(params));
 
 // 合并一组重复源。dry_run=true 时只返回「将发生的三件事」，不写库。
 export const mergeSources = (body) => api.post("/sources/merge", body);
@@ -88,3 +69,16 @@ export const purgeTrash = () => api.post("/sources/purge", {});
 // 不编码会把 & 之后的部分当成新的查询参数而截断。
 export const sourceExists = (url) =>
   api.get("/sources/exists?url=" + encodeURIComponent(url));
+
+/** 调 `/import/preview` 并整理成界面用的形状（`count` 由调用方按入参条数补）。 */
+export async function previewImport(content, strategy) {
+  const rules = await api.post("/import/preview", {
+    content,
+    conflict_strategy: strategy,
+  });
+  return {
+    counts: rules.counts || {},
+    items: rules.items || [],
+    rulesIncomplete: Number(rules.counts?.rules_incomplete || 0),
+  };
+}

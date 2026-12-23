@@ -117,8 +117,8 @@ function clip(value, size = 40) {
 /* 结果卡有**自己的边界**：它是右栏的一档内容，不是右栏的背景。
    原型 `.resultview` 就是这么一块（白底 + 细边），混进右栏底色就看不出「这是个结果」 */
 .srv-card {
-  background: #fff;
-  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  background: var(--app-surface);
+  border: 1px solid var(--el-border-color-lighter, var(--el-border-color-lighter));
   border-radius: 4px;
   overflow: hidden;
 }
@@ -126,7 +126,7 @@ function clip(value, size = 40) {
 .srv-head {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   padding: 8px 10px;
-  border-bottom: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-bottom: 1px solid var(--el-border-color-lighter, var(--el-border-color-lighter));
 }
 .srv-reason { color: var(--app-text, var(--el-text-color-primary)); }
 /* 重定向事实单独一行：它是请求事实，不混进判定/条目表，也不占第二个页签 */
@@ -135,7 +135,7 @@ function clip(value, size = 40) {
   gap: 6px;
   flex-wrap: wrap;
   padding: 6px 10px;
-  border-bottom: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-bottom: 1px solid var(--el-border-color-lighter, var(--el-border-color-lighter));
   font-size: 12px;
   line-height: 1.5;
 }
@@ -152,7 +152,7 @@ function clip(value, size = 40) {
   margin: 0; padding: 0;
 }
 .srv-table th, .srv-table td {
-  border-bottom: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-bottom: 1px solid var(--el-border-color-lighter, var(--el-border-color-lighter));
   border-right: none; border-left: none;
   padding: 5px 10px; text-align: left; vertical-align: top; word-break: break-all;
 }
@@ -176,7 +176,7 @@ function clip(value, size = 40) {
 .srv-foot {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   padding: 6px 10px;
-  border-top: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-top: 1px solid var(--el-border-color-lighter, var(--el-border-color-lighter));
   margin: 0; color: var(--el-text-color-secondary);
 }
 </style>

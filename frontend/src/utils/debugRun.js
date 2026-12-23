@@ -11,13 +11,6 @@
 // **不编进度、不做 ETA**——那一段的耗时只由引擎自己知道。
 // 想看这一轮的具体事件（正在跑哪一步）去壳顶 alert 的「明细」打开任务明细弹窗，不混进这一行状态词。
 
-//: 相位码 → 状态词：唯一词表在 statusCatalog。
-import { JOB_PHASE_TEXT } from "./statusCatalog.js";
-export const PHASE_LABELS = {
-  queued: JOB_PHASE_TEXT.queued,
-  starting: JOB_PHASE_TEXT.starting,
-};
-
 //: 引擎空闲之后那一段的说法。**它不在相位码里**：引擎里跑规则那一段，后端的观测口
 //: 读不到（ndjson 要等进程退出才解析），所以由界面在 starting 持续一段时间后接上
 //: （门槛见下面 PHASE_HANDOFF_MS）。

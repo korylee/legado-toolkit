@@ -9,9 +9,9 @@ import { agentPlan, repair, stageAssistant } from "../api/rules";
 import { cancelJob, getJobDetail, listJobs } from "../api/jobs";
 import { useJobs } from "./useJobs";
 import { applyPatchesToSource, normalizeSourceUrl, repairResultChanges } from "../utils/assistant";
+import { jobIsTerminal } from "../utils/jobs";
 
 export const STAGE_STEPS = ["search", "bookUrl", "toc", "content"];
-const TERMINAL = new Set(["done", "failed", "cancelled", "unknown"]);
 
 function blankState() {
   return {
@@ -45,9 +45,6 @@ function ensure(step) {
   return stages[key];
 }
 
-function errText(e) {
-  return String((e && e.message) || e || "未知原因");
-}
 
 function clearResultFields(st) {
   st.result = null;
@@ -64,7 +61,7 @@ function liveFor(step) {
   const live = (frame && frame.job) || {};
   const status = String(live.status || st.jobStatus || "");
   const running = st.submitting
-    || (!!st.jobId && !TERMINAL.has(status));
+    || (!!st.jobId && !jobIsTerminal(status));
   return {
     running,
     jobId: st.jobId || "",
@@ -98,7 +95,7 @@ function applyOutcome(step, st, payload) {
   try {
     out = applyResult(payload);
   } catch (e) {
-    out = { applied: false, reason: errText(e) };
+    out = { applied: false, reason: e.message };
   }
   if (out && out.applied) {
     st.applied = true;
@@ -181,7 +178,7 @@ function track(step, jobId, kind, ctx) {
     }
     const status = String((state && state.job && state.job.status) || "");
     st.jobStatus = status;
-    if (!TERMINAL.has(status)) return;
+    if (!jobIsTerminal(status)) return;
     try {
       const detail = await getJobDetail(jobId);
       const result = (detail && detail.result) || null;
@@ -200,7 +197,7 @@ function track(step, jobId, kind, ctx) {
       if (kind === "repair") finishRepair(step, st, result, ctx);
       else finishAssistant(step, st, result, ctx);
     } catch (e) {
-      st.error = "读取结果失败：" + errText(e);
+      st.error = "读取结果失败：" + e.message;
     }
   });
   tracked.set(jobId, stop);
@@ -225,7 +222,7 @@ async function loadPlan(step, { debugJobId = "", source = null } = {}, { clear =
   } catch (e) {
     if (planSeq.get(key) !== seq) return;
     st.plan = null;
-    st.planError = "判据没取到：" + errText(e);
+    st.planError = "判据没取到：" + e.message;
   } finally {
     if (planSeq.get(key) === seq) st.planLoading = false;
   }
@@ -284,7 +281,7 @@ async function startStageAssistant({ step, debugJobId = "", keyword = "", source
     });
   } catch (e) {
     st.submitting = false;
-    st.error = "AI 补全提交失败：" + errText(e);
+    st.error = "AI 补全提交失败：" + e.message;
     return "";
   }
   const jobId = String((submitted && submitted.job_id) || "");
@@ -321,7 +318,7 @@ async function startRepair({ step, debugJobId = "", keyword = "", source = null,
     });
   } catch (e) {
     st.submitting = false;
-    st.error = "自动修复提交失败：" + errText(e);
+    st.error = "自动修复提交失败：" + e.message;
     return "";
   }
   const jobId = String((submitted && submitted.job_id) || "");
@@ -387,7 +384,7 @@ async function cancel(step) {
     await cancelJob(jobId);
     return true;
   } catch (e) {
-    st.error = "取消失败：" + errText(e);
+    st.error = "取消失败：" + e.message;
     return false;
   }
 }

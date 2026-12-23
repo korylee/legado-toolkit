@@ -17,7 +17,7 @@ import { computed, onUnmounted, ref, watch } from "vue";
 import { jobTimeline } from "../api/jobs";
 import { useJobs } from "../composables/useJobs";
 import { formatTimelineEvent } from "../utils/jobTimeline";
-import { STEP_LABELS } from "../utils/steps";
+import { jobIsInFlight } from "../utils/jobs";
 import { stageStates } from "../utils/taskProgress";
 
 const props = defineProps({
@@ -35,7 +35,7 @@ const props = defineProps({
 
 const { jobById } = useJobs();
 
-const TERMINAL = ["done", "failed", "cancelled"];
+
 //: 卡住判据：**多久没有新事件**。取 60 秒——实测首次调试要 41.5 秒（引擎冷启动），
 //: 30 秒会在第一段误报。
 const STALL_SEC = 60;
@@ -45,7 +45,7 @@ const row = computed(() => {
   return live || props.job || null;
 });
 const status = computed(() => String((row.value && row.value.status) || ""));
-const running = computed(() => !TERMINAL.includes(status.value));
+const running = computed(() => jobIsInFlight(status.value));
 //: 进度语义：`step` 才有段卡片；其它（`count` / ''）走百分比
 const isStep = computed(() => String((row.value && row.value.progress_kind) || "") === "step"
   && props.stages.length > 0);
@@ -239,16 +239,16 @@ const countText = computed(() => {
 .tp-step-text { font-size: 11px; color: var(--el-text-color-placeholder); padding-left: 22px; }
 .tp-step.is-running { border-color: var(--el-color-primary-light-5); background: var(--el-color-primary-light-9); }
 .tp-step.is-running .tp-step-mark {
-  background: var(--el-color-primary); color: #fff;
+  background: var(--el-color-primary); color: var(--el-color-white);
   animation: tp-pulse 1.4s ease-in-out infinite;
 }
 .tp-step.is-running .tp-step-label { color: var(--el-color-primary); }
 .tp-step.is-running .tp-step-text { color: var(--el-color-primary-light-3); }
 .tp-step.is-ok { border-color: var(--el-color-success-light-5); background: var(--el-color-success-light-9); }
-.tp-step.is-ok .tp-step-mark { background: var(--el-color-success); color: #fff; }
+.tp-step.is-ok .tp-step-mark { background: var(--el-color-success); color: var(--el-color-white); }
 .tp-step.is-ok .tp-step-label, .tp-step.is-ok .tp-step-text { color: var(--el-color-success-dark-2); }
 .tp-step.is-fail { border-color: var(--el-color-danger-light-5); background: var(--el-color-danger-light-9); }
-.tp-step.is-fail .tp-step-mark { background: var(--el-color-danger); color: #fff; }
+.tp-step.is-fail .tp-step-mark { background: var(--el-color-danger); color: var(--el-color-white); }
 .tp-step.is-fail .tp-step-label, .tp-step.is-fail .tp-step-text { color: var(--el-color-danger); }
 
 .tp-live {

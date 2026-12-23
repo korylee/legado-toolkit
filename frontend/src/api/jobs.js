@@ -3,13 +3,10 @@
 // 为什么集中在这里：这些端点原来以裸字符串散在四个组件里（`api.get("/jobs/" + id)`），
 // 而流的重连/去重/兜底更是每处各写一遍。收成一份之后，"任务怎么被观测"只有一个答案。
 import { BASE, api } from "./client";
+import { toQuery } from "../utils/query";
 
 export const listJobs = (params = {}) => {
-  const q = new URLSearchParams();
-  Object.entries(params).forEach(([k, v]) => {
-    if (v !== undefined && v !== null && v !== "") q.set(k, String(v));
-  });
-  const qs = q.toString();
+  const qs = toQuery(params);
   return api.get("/jobs" + (qs ? "?" + qs : ""));
 };
 //: `raw` 只在真要 `items`／`transitions` 时用（列表页的就地回填与结果条）：
@@ -22,14 +19,12 @@ export const submitJob = (kind, payload = {}) => api.post("/jobs", { kind, paylo
 export const jobTimeline = (id, after = 0) =>
   api.get("/jobs/" + id + "/timeline?after=" + Number(after || 0));
 export const cancelJob = (id) => api.post("/jobs/" + id + "/cancel", {});
-
-
-
 export const retryJob = (id) => api.post("/jobs/" + id + "/retry", {});
 export const deleteJob = (id) => api.del("/jobs/" + id);
 
-//: 任务的终态。收到其中之一就必须收尾。
-const TERMINAL_STATUS = ["done", "failed", "cancelled"];
+//: SSE 流等到哪些状态就不再等了。**不含 `unknown`**：那是前端流自己重连失败时的
+//: 兜底结局，后端永远不会下发它；「任务是否已不会再变」的判据在 `utils/jobs.jobIsTerminal`。
+const STREAM_TERMINAL = ["done", "failed", "cancelled"];
 //: SSE 重连上限。**必须有**：服务端持续失败（比如任务不存在）时，EventSource 会按
 //: 默认节奏一直重连——那就是无限请求。
 const SSE_MAX_RETRIES = 5;
@@ -70,7 +65,7 @@ export function openJobStream(jobId, { onFrame, onEnd } = {}) {
       return;
     }
     onFrame && onFrame(data);
-    if (TERMINAL_STATUS.includes(data && data.status)) finish(null);
+    if (STREAM_TERMINAL.includes(data && data.status)) finish(null);
   };
 
   es.onerror = () => {

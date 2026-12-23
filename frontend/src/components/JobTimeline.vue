@@ -12,7 +12,8 @@ import { useJobs } from "../composables/useJobs";
 import { useFollowScroll } from "../composables/useFollowScroll";
 import { emptyRun } from "../utils/runStream";
 import { formatTimelineEvent, formatFailureLine, groupTimelineLines } from "../utils/jobTimeline";
-import { executionModeLabel } from "../utils/jobs";
+import { executionModeLabel, jobIsTerminal } from "../utils/jobs";
+import { clockText } from "../utils/time";
 
 const props = defineProps({
   jobId: { type: String, default: "" },
@@ -28,7 +29,6 @@ const props = defineProps({
   chunkReports: { type: Array, default: () => [] },
 });
 
-const TERMINAL = ["done", "failed", "cancelled"];
 const { frameOf, watchJob } = useJobs();
 
 //: 本组件也占一个流的引用：只开明细弹窗不开时间线时，流归弹窗；两个都开也只有一条连接
@@ -68,12 +68,7 @@ const failures = computed(() => ({
 const hasError = computed(() =>
   lines.value.some((l) => l.tone === "error") || failures.value.items.length > 0);
 
-const hhmmss = (ts) => {
-  if (!ts) return "--:--:--";
-  const d = new Date(ts * 1000);
-  const p = (x) => String(x).padStart(2, "0");
-  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-};
+const hhmmss = (ts) => clockText(ts);
 
 const logOf = (index) => {
   const report = props.chunkReports.find((c) => c && c.index === index);
@@ -101,7 +96,7 @@ const noLedger = computed(() => state.value.done && state.value.ledger === false
  */
 watch([status, hasError], () => {
   if (touched.value) return;
-  collapsed.value = TERMINAL.includes(status.value) && !hasError.value;
+  collapsed.value = jobIsTerminal(status.value) && !hasError.value;
 }, { immediate: true });
 
 /** 折叠入口自己接一下：这是用户的第一次表态，之后机器不再改他的选择。 */

@@ -36,11 +36,6 @@ export const NEXT_STEP_TEXT = {
   drop_script: "先去掉页面脚本（要看结构得让 DOM 回来）",
 };
 
-/** 后端字段键 → 写入草稿的规则字段路径（`name` → `ruleBookInfo.name`）。 */
-export function ruleFieldOf(step, field) {
-  return (AUTOFILL_RULE_FIELDS[step] || {})[field] || "";
-}
-
 /** 规则字段路径 → 后端字段键（写入落点表 `AUTOFILL_RULE_FIELDS` 的唯一反查）。 */
 export function autofillKeyOf(step, ruleField) {
   const map = AUTOFILL_RULE_FIELDS[step] || {};
@@ -105,29 +100,6 @@ export function agentEventLine(ev = {}) {
  * （verified / empty / unverified / no_rule / blocked），经 `attempts[field].state` 落到行上；
  * 事件只给过程（pending 待补全 / proposed 有候选待结论）。没有事件的字段不编状态。
  */
-//: 逐字段四态的取词与配色（**唯一一份**）：明细弹窗与工作台里的内联过程条都读它。
-//: 状态码由 `foldAgentFields` 产出，这里是给用户看的那一层。
-import { FIELD_STATE_TEXT } from "./statusCatalog.js";
-
-export const STATE_TEXT = FIELD_STATE_TEXT;
-//: Element Plus 的 el-tag 只认 primary|success|info|warning|danger 五档；
-//: 「验证中」没有语义词，落 info（中性）；「待引擎验收」与「先取材料」用 warning——
-//: 前者规则落了但结论没出，后者不是失败而是下一步动作。
-export const STATE_TONE = {
-  verified: "success",
-  unverified: "warning",
-  empty: "danger",
-  no_rule: "danger",
-  blocked: "warning",
-  proposed: "info",
-  pending: "info",
-  // 旧码（存量结果体）
-  accepted: "success",
-  pending_engine: "warning",
-  need_material: "warning",
-  failed: "danger",
-};
-
 export function foldAgentFields(events, fields) {
   const wanted = (Array.isArray(fields) ? fields : []).map(String);
   const order = wanted.length ? wanted : [];

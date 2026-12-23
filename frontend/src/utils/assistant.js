@@ -1,4 +1,6 @@
 // 阶段助手卡片用的纯函数：阶段进度、补丁应用与结果展示。文案在消费侧。
+import { jobIsTerminal } from "./jobs.js";
+
 export const ASSISTANT_PHASE_TEXT = {
   starting: "准备中",
   reading_material: "读取页面材料",
@@ -7,9 +9,6 @@ export const ASSISTANT_PHASE_TEXT = {
   verifying: "引擎验收",
   retrying: "重试",
 };
-
-const TERMINAL = new Set(["done", "failed", "cancelled", "unknown"]);
-const ACTIVE = new Set(["pending", "running", "cancel_requested"]);
 
 /** 事件账本 → 卡片进度行：[{code,label,attempt,state}]。 */
 export function assistantProgress(events = [], jobStatus = "") {
@@ -39,7 +38,7 @@ export function assistantProgress(events = [], jobStatus = "") {
   rows.forEach((row, index) => {
     if (row.state === "active" && index !== lastActive) row.state = "done";
   });
-  if (jobStatus && TERMINAL.has(jobStatus) && !ACTIVE.has(jobStatus)) {
+  if (jobStatus && jobIsTerminal(jobStatus)) {
     for (const row of rows) {
       if (row.state === "active") row.state = jobStatus === "failed" ? "failed" : "done";
     }

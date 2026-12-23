@@ -53,7 +53,7 @@ export function gapLine(plan, { stepLabel = "" } = {}) {
 }
 
 //: 唯一主动作的按钮文案（与 `core.agent_plan.PRIMARY_ACTION_KINDS` 逐码对齐）
-export const PRIMARY_ACTION_LABELS = {
+const PRIMARY_ACTION_LABELS = {
   debug: "调试{step}",
   auto_fix: "自动修复",
   ai_assist: "AI 补全",

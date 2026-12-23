@@ -106,7 +106,7 @@ async function loadCalls() {
   } catch (e) {
     // 账本是排障材料：读不到就说读不到，不拦明细、也不假装没有
     calls.value = [];
-    callsError.value = "模型调用账读取失败：" + String((e && e.message) || e);
+    callsError.value = "模型调用账读取失败：" + e.message;
   }
 }
 watch(ledgerOpen, (open) => {
@@ -127,7 +127,7 @@ async function openCall(seq) {
     callDetail.value = got;
   } catch (e) {
     if (openSeq.value !== seq) return;
-    callDetail.value = { error: String((e && e.message) || e) };
+    callDetail.value = { error: e.message };
   }
 }
 </script>
@@ -246,7 +246,7 @@ async function openCall(seq) {
 .arp-note { font-size: 12px; }
 .arp-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .arp-table th, .arp-table td {
-  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border: 1px solid var(--el-border-color-lighter, var(--el-border-color-lighter));
   padding: 3px 6px; text-align: left; vertical-align: top; word-break: break-all;
 }
 .arp-table th { background: var(--el-fill-color-lighter, #fafafa); font-weight: 500; }

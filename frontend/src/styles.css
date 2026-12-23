@@ -95,6 +95,11 @@ body {
 .mono { font-family: Consolas, Monaco, monospace; font-size: 12px; }
 .nowrap { white-space: nowrap; }
 
+/* 小工具类：跨组件重复的内联样式（间距走设计令牌） */
+.w-full { width: 100%; }
+.mt-3 { margin-top: var(--app-space-3); }
+.mb-2 { margin-bottom: var(--app-space-2); }
+
 /* 胶囊：可点筛选的 chip（统计条，button）与纯展示的统计（任务抽屉/明细/执行方式，
    span）**共用**这一套视觉——骨架是同一件东西，差异只在行为（hover、命中高亮、
    焦点环），所以行为态留在各自组件里。三处各写一份时已经漂过：圆角 999px 与 12px、

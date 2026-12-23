@@ -275,8 +275,8 @@ const waitingText = computed(() => (
   gap: 6px;
   margin: 0 0 10px;
   padding: 8px 0;
-  border-top: 1px solid var(--el-border-color-lighter, #ebeef5);
-  border-bottom: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-top: 1px solid var(--el-border-color-lighter, var(--el-border-color-lighter));
+  border-bottom: 1px solid var(--el-border-color-lighter, var(--el-border-color-lighter));
   font-size: 12px;
 }
 .sa-row {

@@ -43,10 +43,9 @@ import { SOURCE_WORKSPACE_KEY } from "../composables/useSourceWorkspace";
 // 一轮 AI 补全的在途状态（模块级单例）：运行条要能看见它、也能开它的明细
 import { useStageAssistant } from "../composables/useStageAssistant";
 // 壳顶 alert 的三档都读这一份观测（取数还是那条流，本件只认任务行）
-import { useJobs } from "../composables/useJobs";
+import { cancelJobWithConfirm, useJobs } from "../composables/useJobs";
 import { getJobDetail } from "../api/jobs";
 import { jobStatusText } from "../utils/statusCatalog.js";
-import { cancelJobWithConfirm } from "../composables/useJobCancel";
 
 const workspace = inject(SOURCE_WORKSPACE_KEY);
 if (!workspace)
@@ -1119,7 +1118,7 @@ async function applyGenerated(result) {
                             <p class="muted" style="margin: 0 0 8px">
                                 <b
                                     v-if="!form.exploreUrl"
-                                    style="color: #e6a23c"
+                                    style="color: var(--app-warning)"
                                 >
                                     还没填 exploreUrl。开启发现也不会有发现页。
                                 </b>
@@ -1170,7 +1169,7 @@ async function applyGenerated(result) {
                     type="warning"
                     :closable="false"
                     show-icon
-                    style="margin-bottom: 8px"
+                    class="mb-2"
                     title="你正在手改这段 JSON。点「从表单生成」会覆盖你的改动。"
                 />
                 <el-input
@@ -1180,7 +1179,7 @@ async function applyGenerated(result) {
                     class="raw-json"
                     @input="rawDirty = true"
                 />
-                <p v-if="rawJsonError" style="color: #f56c6c; margin: 6px 0 0">
+                <p v-if="rawJsonError" style="color: var(--app-danger); margin: 6px 0 0">
                     {{ rawJsonError }}
                 </p>
                 <div class="toolbar" style="margin-top: 8px">
@@ -1212,7 +1211,7 @@ async function applyGenerated(result) {
     align-items: center;
     gap: 8px;
     padding: 5px 14px;
-    background: var(--el-color-primary-light-9, #ecf5ff);
+    background: var(--el-color-primary-light-9, var(--el-color-primary-light-9));
     border-bottom: 1px solid var(--el-color-primary-light-8, #d9ecff);
     color: var(--el-color-primary);
     font-size: 12px;
@@ -1243,7 +1242,7 @@ async function applyGenerated(result) {
     gap: 6px;
 }
 .quick-verify {
-    border-top: 1px solid #ebeef5;
+    border-top: 1px solid var(--el-border-color-lighter);
     margin-top: 4px;
     padding-top: 8px;
 }

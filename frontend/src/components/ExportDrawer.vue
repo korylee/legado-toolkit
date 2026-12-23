@@ -7,7 +7,7 @@
 // 默认收起 —— 视觉上只占一行，需要时才展开。
 import { ref, computed, watch } from "vue";
 import { ElMessage } from "element-plus";
-import { CopyDocument, Refresh, Delete, Upload } from "@element-plus/icons-vue";
+import { CopyDocument, Refresh, Delete } from "@element-plus/icons-vue";
 import QRCode from "qrcode";
 import { api } from "../api/client";
 
@@ -156,7 +156,7 @@ async function delHistory(uid) {
         <template v-if="hasFilter">　当前筛选 <b>{{ filteredTotal }}</b> 条</template>
       </p>
 
-      <el-button type="primary" size="large" style="width: 100%" :loading="busy"
+      <el-button type="primary" size="large" class="w-full" :loading="busy"
                  :disabled="!selected.length" @click="doExport('selected')">
         导出勾选的 {{ selected.length }} 条
       </el-button>
@@ -174,7 +174,7 @@ async function delHistory(uid) {
       <p class="muted" style="margin: 0 0 8px">
         固定订阅（不过期，内容自动更新）
       </p>
-      <el-button size="large" style="width: 100%" :disabled="!host"
+      <el-button size="large" class="w-full" :disabled="!host"
                  @click="makeFeed('ok')">
         可用源订阅
       </el-button>
@@ -212,7 +212,7 @@ async function delHistory(uid) {
          class="muted" style="margin: 12px 0 0; text-align: center">
         手机扫码后，拉取次数会变成 1
         <el-button link :icon="Refresh" @click="refreshHits" />
-        <b style="color: #409eff">已拉取 {{ generated.hits ?? 0 }} 次</b>
+        <b style="color: var(--app-primary)">已拉取 {{ generated.hits ?? 0 }} 次</b>
       </p>
       <p v-else class="muted" style="margin: 12px 0 0; text-align: center">
         固定链接，源更新后手机重新拉取即可。
@@ -235,7 +235,7 @@ async function delHistory(uid) {
       </el-collapse-item>
 
       <el-collapse-item name="addr" title="手机连不上？检查地址">
-        <el-select v-model="host" filterable allow-create style="width: 100%">
+        <el-select v-model="host" filterable allow-create class="w-full">
           <el-option v-for="ip in ips" :key="ip" :value="ip" :label="ip" />
         </el-select>
         <el-input-number v-model="port" :min="1" :max="65535" controls-position="right"
@@ -250,7 +250,7 @@ async function delHistory(uid) {
 
       <el-collapse-item v-if="!generated || generated.kind !== 'feed'" name="opt" title="有效期">
         <el-input-number v-model="ttlDays" :min="1" :max="365" controls-position="right"
-                         style="width: 100%" />
+                         class="w-full" />
         <p class="muted" style="margin: 8px 0 0">链接过期后重新导出即可，一次点击。</p>
       </el-collapse-item>
 
@@ -273,17 +273,17 @@ async function delHistory(uid) {
 .qr-box {
   display: flex; justify-content: center;
   padding: 12px;
-  background: #fff;
-  border: 1px solid #e4e7ed;
+  background: var(--app-surface);
+  border: 1px solid var(--el-border-color-light);
   border-radius: 8px;
 }
 .qr-box img { width: 240px; height: 240px; }
-.qr-warning { max-width: 320px; color: #e6a23c; text-align: center; }
+.qr-warning { max-width: 320px; color: var(--app-warning); text-align: center; }
 
 .hist-row {
   display: flex; align-items: center; gap: 10px;
   padding: 6px 0;
-  border-bottom: 1px solid #f0f2f5;
+  border-bottom: 1px solid var(--el-border-color-extra-light);
 }
 .hist-row .mono { flex: 1 1 auto; }
 .file-link { overflow-wrap: anywhere; text-align: center; }

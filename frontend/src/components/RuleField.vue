@@ -88,7 +88,7 @@ function onFocus() {
   text-align: center;
   padding: 0 5px;
   border-radius: 3px;
-  background: #ecf5ff;
+  background: var(--el-color-primary-light-9);
   color: var(--el-color-primary);
   font-size: 12px;
   font-family: Consolas, Monaco, monospace;
@@ -108,7 +108,7 @@ function onFocus() {
   font-size: 12px;
   padding: 0 6px;
   border-radius: 3px;
-  background: #f4f4f5;
+  background: var(--el-color-info-light-9);
   color: var(--el-text-color-secondary);
 }
 /* 悬停给全文：缩略占位，细节按需 */
@@ -116,14 +116,14 @@ function onFocus() {
 /* 建议值底纹：只标记「当前值就是建议值」，用户一改即消失 */
 .is-suggested :deep(.el-input__wrapper),
 .is-suggested :deep(.el-textarea__inner) {
-  background: #f0f9eb;
-  box-shadow: 0 0 0 1px #c2e7b0 inset;
+  background: var(--el-color-success-light-9);
+  box-shadow: 0 0 0 1px var(--el-color-success-light-5) inset;
 }
 .rf-ai {
   font-size: 12px;
   padding: 0 6px;
   border-radius: 3px;
-  background: #ecf5ff;
+  background: var(--el-color-primary-light-9);
   color: var(--el-color-primary);
 }
 .is-ai-changed :deep(.el-input__wrapper),

@@ -88,13 +88,13 @@ const toggle = () => emit("toggle", props.row);
 /* 卡片自己的样式全在这儿（`.card-list` 是列表容器，留在 SourcesView）。
    这些元素都是本组件渲染的，所以 scoped 够得到，不必上全局（AGENTS #15）。 */
 .src-card {
-  background: #fff;
-  border: 1px solid #e4e7ed;
+  background: var(--app-surface);
+  border: 1px solid var(--el-border-color-light);
   border-radius: 8px;
   padding: 10px 12px;
   display: flex; gap: 10px; align-items: flex-start;
 }
-.src-card.sel { border-color: #409eff; background: #ecf5ff; }
+.src-card.sel { border-color: var(--app-primary); background: var(--el-color-primary-light-9); }
 /* 停用的源不参与校验，也不该被 App 用——整卡压暗，名称后另有「已停用」小字说明原因 */
 .src-card.off { opacity: 0.55; }
 .src-card .chk { flex: 0 0 auto; padding-top: 1px; }
@@ -110,9 +110,9 @@ const toggle = () => emit("toggle", props.row);
 .src-card .acts { flex: 0 0 auto; display: flex; flex-direction: column; gap: 2px; }
 .src-card .acts .el-button { margin-left: 0; margin-bottom: 4px; }
 .src-card .host {
-  font-size: 12px; color: #909399; margin-top: 2px;
+  font-size: 12px; color: var(--app-text-muted); margin-top: 2px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .src-card .meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; align-items: center; }
-.src-card .grp { font-size: 12px; color: #606266; word-break: break-all; margin-top: 6px; }
+.src-card .grp { font-size: 12px; color: var(--app-text-secondary); word-break: break-all; margin-top: 6px; }
 </style>

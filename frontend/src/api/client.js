@@ -26,3 +26,4 @@ export const api = {
   patch: (p, body) => request(p, { method: "PATCH", body: JSON.stringify(body ?? {}) }),
   del: (p) => request(p, { method: "DELETE" }),
 };
+

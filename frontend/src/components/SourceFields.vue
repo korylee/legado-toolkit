@@ -47,7 +47,7 @@ onMounted(loadTagOptions);
     </el-form-item>
     <el-form-item label="书源类型"><el-select :model-value="Number(source.bookSourceType) || 0" @update:model-value="set('bookSourceType', Number($event))"><el-option v-for="t in sourceTypes" :key="t.value" :value="t.value" :label="t.tag" /></el-select></el-form-item>
     <slot name="editor-fields"></slot>
-    <el-form-item label="用户标签"><el-select :model-value="userTags" multiple filterable allow-create default-first-option :reserve-keyword="false" style="width: 100%" placeholder="多个标签用逗号分隔" @visible-change="(v) => v && loadTagOptions()" @update:model-value="setUserTags"><el-option v-for="t in userTagOptions" :key="t.tag || t" :value="t.tag || t" :label="t.tag ? t.tag + ' (' + t.count + ')' : t" /></el-select></el-form-item>
+    <el-form-item label="用户标签"><el-select :model-value="userTags" multiple filterable allow-create default-first-option :reserve-keyword="false" class="w-full" placeholder="多个标签用逗号分隔" @visible-change="(v) => v && loadTagOptions()" @update:model-value="setUserTags"><el-option v-for="t in userTagOptions" :key="t.tag || t" :value="t.tag || t" :label="t.tag ? t.tag + ' (' + t.count + ')' : t" /></el-select></el-form-item>
     <p class="muted">登录页 URL、发现页 URL、请求头等高级项在「扩展配置」里配置。</p>
   </el-form>
 </template>

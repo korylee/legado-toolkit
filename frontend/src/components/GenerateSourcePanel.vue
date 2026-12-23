@@ -19,6 +19,7 @@ import { getJobDetail } from "../api/jobs";
 import { generateSource } from "../api/rules";
 import { useJvmWarm } from "../composables/useJvmWarm";
 import { useJobs } from "../composables/useJobs";
+import { jobIsTerminal } from "../utils/jobs";
 
 //: started = 提交成功拿到任务号（父件据此自动弹明细、跑那条 alert）；
 //: finished = 盯到终态（父件把 alert 换成「已结束 + 用时」）；
@@ -27,9 +28,7 @@ const emit = defineEmits(["started", "finished", "generated"]);
 
 const { watchJob, jobById } = useJobs();
 
-//: 终态集合。`generate_source` 跑失败也是 `done`（结果体里 `passed=false`）——
-//: 所以判「结束没结束」看 status。
-const TERMINAL = ["done", "failed", "cancelled"];
+
 
 const url = ref("");
 const bookSourceType = ref(2);
@@ -45,7 +44,7 @@ const job = computed(() => {
   return live || fetchedJob.value || null;
 });
 const status = computed(() => String((job.value && job.value.status) || ""));
-const done = computed(() => TERMINAL.includes(status.value));
+const done = computed(() => jobIsTerminal(status.value));
 const busy = computed(() => submitting.value || (!!currentJob.value && !done.value));
 
 //: 引擎预热的状态（共享组件）：空 = 不显示。
@@ -56,10 +55,28 @@ onUnmounted(() => {
   if (stop) { stop(); stop = null; }        // 关抽屉就退订：否则这条 SSE 一直挂着（#25）
 });
 
+const detailError = ref("");
 let finishSent = "";
 
-async function loadDetail(id) {
-  const detail = await getJobDetail(id).catch(() => ({}));
+async function loadDetail(id, fallbackStatus = "") {
+  let detail;
+  try {
+    detail = await getJobDetail(id);
+    detailError.value = "";
+  } catch (e) {
+    detailError.value = "读取生成结果失败：" + e.message;
+    ElMessage.error(detailError.value);
+    // 终态详情读不到时，壳顶 alert 仍要收到结局，否则一直停在「执行中」
+    if (fallbackStatus && finishSent !== String(id)) {
+      finishSent = String(id);
+      emit("finished", {
+        job_id: String(id), status: String(fallbackStatus), elapsed_ms: 0,
+      });
+    }
+    // 已终态：别让 busy 永远锁着表单
+    if (fallbackStatus && currentJob.value === String(id)) currentJob.value = "";
+    return;
+  }
   const row = detail && (detail.job || detail);
   if (row && row.id) fetchedJob.value = row;
   const result = (detail && detail.result) || null;
@@ -67,7 +84,7 @@ async function loadDetail(id) {
   if (result && result.source) emit("generated", result);
   // 终态播报一次（首取与终态回调都可能先到，按任务号去重）：壳顶 alert 换两态靠它
   const st = String((row && row.status) || "");
-  if (row && TERMINAL.includes(st) && finishSent !== String(id)) {
+  if (row && jobIsTerminal(st) && finishSent !== String(id)) {
     finishSent = String(id);
     emit("finished", {
       job_id: String(id), status: st,
@@ -86,7 +103,10 @@ async function loadDetail(id) {
 function follow(id) {
   currentJob.value = id;
   if (stop) stop();
-  stop = watchJob(id, () => { void loadDetail(id); });
+  stop = watchJob(id, (state) => {
+    const status = (state && state.job && state.job.status) || "";
+    void loadDetail(id, status);
+  });
   // 开始就先取一次：任务行不必等首帧
   void loadDetail(id);
 }
@@ -106,7 +126,7 @@ async function submit() {
   } catch (e) {
     submitting.value = false;
     // 提交失败：原因走到眼前（AGENTS #4），别只把「在跑」的显示收掉了事
-    ElMessage.error("提交生成任务失败：" + String((e && e.message) || e));
+    ElMessage.error("提交生成任务失败：" + e.message);
     emit("started", "");   // 父件据此不收 alert
   } finally {
     submitting.value = false;
@@ -133,8 +153,10 @@ async function submit() {
       </el-radio-group>
       <span v-if="engineHint" class="gen-engine">{{ engineHint }}</span>
     </div>
+    <p v-if="detailError" class="gen-error">{{ detailError }}</p>
   </div>
 </template>
 
 <style scoped>.gen-panel { display: flex; flex-direction: column; gap: 12px; margin-bottom: 16px; }.gen-row { display: flex; align-items: center; gap: 10px; }.gen-row .el-input { flex: 1; }.gen-types { gap: 12px; }
-.gen-engine { font-size: 12px; color: var(--el-text-color-secondary); }.gen-label { font-size: 13px; color: var(--el-text-color-regular); min-width: 28px; }</style>
+.gen-engine { font-size: 12px; color: var(--el-text-color-secondary); }.gen-label { font-size: 13px; color: var(--el-text-color-regular); min-width: 28px; }
+.gen-error { margin: 0; font-size: 12px; color: var(--el-color-danger); }</style>

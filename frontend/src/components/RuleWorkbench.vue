@@ -209,7 +209,7 @@ async function commitPendingHeader() {
       ElMessage.warning("没能补上请求头：" + String((res && res.reason) || "复核没过，已回滚"));
     }
   } catch (e) {
-    ElMessage.warning("补请求头失败：" + String((e && e.message) || e));
+    ElMessage.warning("补请求头失败：" + e.message);
   } finally {
     headerApplying.value = false;
   }
@@ -467,7 +467,7 @@ async function loadEvidence() {
   } catch (e) {
     if (seq === evidenceSeq) {
       evidence.value = null;
-      evidenceError.value = "取这次调试的结果失败：" + String((e && e.message) || e);
+      evidenceError.value = "取这次调试的结果失败：" + e.message;
     }
   } finally {
     if (seq === evidenceSeq) evidenceLoading.value = false;
@@ -545,7 +545,7 @@ async function runImageProbe(force = false) {
   } catch (e) {
     if (seq !== imageProbeSeq) return;
     imageProbeResult.value = null;
-    imageProbeError.value = "图片地址探测失败：" + String((e && e.message) || e);
+    imageProbeError.value = "图片地址探测失败：" + e.message;
   } finally {
     if (seq === imageProbeSeq) imageProbeLoading.value = false;
   }
@@ -901,7 +901,7 @@ onMounted(() => {
                     </el-icon>
                   </el-tooltip></span>
                 </template>
-                <el-select v-model="form.ruleContent.imageStyle" clearable style="width: 100%">
+                <el-select v-model="form.ruleContent.imageStyle" clearable class="w-full">
                   <el-option value="" label="默认" />
                   <el-option value="FULL" label="FULL" />
                   <el-option value="TEXT" label="TEXT" />

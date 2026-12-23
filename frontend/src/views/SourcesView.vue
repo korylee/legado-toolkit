@@ -33,7 +33,8 @@ import {
   listTags,
   getStats,
 } from "../api/sources";
-import { cancelJob as cancelJobApi, getJobDetail } from "../api/jobs";
+import { cancelJob as cancelJobApi } from "../api/jobs";
+import { watchCheckJob } from "../composables/useCheckJob";
 import { jvmRun } from "../api/jvm.js";
 import { jobKindLabel } from "../utils/jobs";
 import { ensureTagMeta } from "../utils/tags";
@@ -130,7 +131,6 @@ const runningJobsText = computed(() => {
 });
 
 //: 某一行是否正在校验。**按行区分**：逐条校验时只有命中的那些转圈
-//: （全量校验不在这里——它有自己的在跑条与徽标）
 function isRowChecking(url) {
   if (!checking.value) return false;
   return checkingUrls.value.has(url);
@@ -342,21 +342,12 @@ async function runJvmBatch() {
     // 挂到跑完的长请求——关掉页面/刷新就白等；结论照落库，但界面不知道它跑完了。
     // 状态与时间线都从 `useJobs` 的那条流来（谁盯着就多一个引用，只有一条连接）。
     if (stopJvm) stopJvm();
-    stopJvm = watchJob(r.job_id, async (state) => {
-      jvmRunning.value = false;
-      const status = (state && state.job && state.job.status) || "";
-      upsertJob({ id: r.job_id, status });   // 终态（或 unknown）都把它从「在跑」里摘掉
-      if (status === "done") {
-        // 结论要**原始结果体**（items/transitions）：摘要投影是给界面看的，回填与
-        // 结果条不够用。这一份只在收尾时拉一次（见 api/jobs.js 的 raw）
-        let detail = {};
-        try {
-          detail = await getJobDetail(r.job_id, { raw: true });
-        } catch (e) {
-          ElMessage.error("校验结果读取失败：" + (e?.message || e));
-          return;
-        }
-        const res = detail.result || {};
+    stopJvm = watchCheckJob({
+      jobId: r.job_id,
+      watchJob,
+      upsertJob,
+      onStart: () => { jvmRunning.value = false; },
+      onDone: async (detail, res) => {
         if (detail.error) {
           // 中止批也要说得出原因（后端已把 result["reason"] 接进 error）
           ElMessage.warning(detail.error);
@@ -379,17 +370,14 @@ async function runJvmBatch() {
           checkResult.value = summary;
         }
         await load();
-      } else if (status === "failed") {
-        ElMessage.error("校验失败：" + ((state && state.job && state.job.error) || "看任务详情"));
-      } else if (status === "cancelled") {
-        ElMessage.info("校验已取消");
-      } else if (status === "unknown") {
-        ElMessage.error((state && state.job && state.job.error) || "任务状态获取失败，请刷新页面");
-      }
+      },
+      onFailed: (job) => {
+        ElMessage.error("校验失败：" + (job.error || "看任务详情"));
+      },
     });
   } catch (e) {
     jvmRunning.value = false;
-    ElMessage.error("校验失败：" + (e?.message || e));
+    ElMessage.error("校验失败：" + e.message);
   }
 }
 
@@ -587,6 +575,13 @@ function onPage(p) {
   query.offset = (p - 1) * query.limit;
   load();
 }
+//: 页码由 offset 推导（唯一真相）。不绑 current-page 的话，筛选/重置把 offset
+//: 清回 0 后分页器内部仍停在旧页，高亮页和数据对不上
+const currentPage = computed(() => Math.floor(query.offset / query.limit) + 1);
+function onSizeChange(size) {
+  query.limit = size;
+  search();
+}
 
 function clearSelection() {
   selected.value = [];
@@ -677,8 +672,13 @@ async function askTrashReason(n, scope = "") {
 
 /** 行内删除一条。走的是**软删除**（与批量同一个接口、同一套后果）。 */
 async function removeOne(row) {
+  let reason;
   try {
-    const reason = await askTrashReason(1);
+    reason = await askTrashReason(1);
+  } catch (e) {
+    return;                               // 用户在确认框里取消
+  }
+  try {
     const res = await deleteSources([row.source_url], reason);
     ElMessage.success("已移入回收站 " + res.deleted + " 条");
     // 这一行如果被勾选过，得把它从 selected 里摘掉：否则批量条上的「已选 N 条」
@@ -686,20 +686,25 @@ async function removeOne(row) {
     selected.value = selected.value.filter((u) => u !== row.source_url);
     load();
   } catch (e) {
-    /* 取消 */
+    ElMessage.error("移入回收站失败：" + e.message);
   }
 }
 
 async function removeSelected() {
   if (!selected.value.length) return ElMessage.warning("先勾选源");
+  let reason;
   try {
-    const reason = await askTrashReason(selected.value.length, outOfFilterNote.value);
+    reason = await askTrashReason(selected.value.length, outOfFilterNote.value);
+  } catch (e) {
+    return;                               // 用户在确认框里取消
+  }
+  try {
     const res = await deleteSources(selected.value, reason);
     ElMessage.success("已移入回收站 " + res.deleted + " 条");
     clearSelection();
     load();
   } catch (e) {
-    /* 取消 */
+    ElMessage.error("移入回收站失败：" + e.message);
   }
 }
 
@@ -809,21 +814,12 @@ async function checkOneSource(url) {
     // **不弹「已提交」的 toast**：统计条那条状态已经在说「正在校验」了，
     // 再来一条浮层只是噪音，而且它挡在统计条旁边，反而盖住了真正的进度
     if (stopCheck) stopCheck();
-    stopCheck = watchJob(jobId, async (state) => {
-      resetCheckState();
-      const status = (state && state.job && state.job.status) || "";
-      upsertJob({ id: jobId, status });   // 终态（或 unknown）都把它从「在跑」里摘掉
-      if (status === "done") {
-        // 原始结果体只在收尾拉一次：就地回填要 `items`，结果条要 `transitions`
-        let detail = {};
-        try {
-          detail = await getJobDetail(jobId, { raw: true });
-        } catch (e) {
-          ElMessage.error("校验结果读取失败：" + (e?.message || e));
-          jobsRef.value?.refresh();
-          return;
-        }
-        const res = detail.result || {};
+    stopCheck = watchCheckJob({
+      jobId,
+      watchJob,
+      upsertJob,
+      onStart: () => resetCheckState(),
+      onDone: async (detail, res) => {
         const summary = parseCheckResult(res);
         // 就地回填优先：整表重拉会让滚动位置跳、正在看的行移位。
         // 回填不了（结果被截断 / 一条都没匹配上）才退回全量刷新
@@ -846,19 +842,12 @@ async function checkOneSource(url) {
         } catch (e) {
           /* 忽略 */
         }
-      } else if (status === "cancelled") {
-        ElMessage.info("校验已取消");
-      } else if (status === "unknown") {
-        // 兜底出口：流重连到上限仍没拿到终态。**话要说准**——不能说
-        // 「任务失败」，任务很可能早就跑完了，只是我们没收到
-        ElMessage.error((state && state.job && state.job.error) || "任务状态获取失败，请刷新页面");
-      } else {
-        ElMessage.error(
-          "校验任务失败：" + ((state && state.job && state.job.error) || status || "unknown"),
-        );
-      }
+      },
+      onFailed: (job, status) => {
+        ElMessage.error("校验任务失败：" + (job.error || status || "unknown"));
+      },
       // 任务收尾后让开着的那份抽屉列表跟上（徽标已在上面 upsert 过）
-      jobsRef.value?.refresh();
+      onSettled: () => jobsRef.value?.refresh(),
     });
     // 新任务补进开着的那份抽屉列表；徽标已在提交时 upsert 过
     jobsRef.value?.refresh();
@@ -942,8 +931,7 @@ onUnmounted(() => {
           源 <b>{{ stats ? stats.sources : "—" }}</b>
         </button>
         <button v-for="h in activeHealthOptions" :key="h.value" type="button" class="chip"
-          :class="{ 'is-active': Array.isArray(query.result) && query.result.includes(h.value) }"
-          @click="onResultChip(h.value)">
+          :class="{ 'is-active': query.result.includes(h.value) }" @click="onResultChip(h.value)">
           {{ h.label }} <b>{{ resultCount(h.value) }}</b>
         </button>
         <!-- 「未校验」= 没有校验记录（health IS NULL），后端 _where 已支持值 "none"。
@@ -1018,51 +1006,31 @@ onUnmounted(() => {
            再点一次才正常。疑与 EP 那个过渡组件首次 enter 取到的 scrollHeight 为 0 有关
            （行还是 none 时量高就是 0）。这一行是折叠菜单，展开/收起瞬时切换即可，
            不值得为了滑动动画赌一个「点了没反应」 -->
-      <div v-show="toolsOpen" class="bar-row tools-row">
+      <!-- 点任一工具后收起菜单：交给容器统一收起（事件冒泡），不必每个按钮各写一遍 -->
+      <div v-show="toolsOpen" class="bar-row tools-row" @click="toolsOpen = false">
         <!-- 与桌面那条动作行**同一组、同一顺序**（新建源 / 校验 / 导出订阅 / 导入 /
              回收站 / 标签管理 / 整理源）；也同尺寸（size="small"）——手机上 7 个按钮
              本来就放不下，用 small 的一档内边距能把行数收少一档
              （高度仍是 36px：全局那条「触摸目标不用 small」的规则管着，别在这儿掀） -->
-        <el-button size="small" :icon="Plus" @click="
-          toolsOpen = false;
-        openNew();
-        ">
+        <el-button size="small" :icon="Plus" @click="openNew">
           新建源
         </el-button>
-        <el-button size="small" :icon="Refresh" :loading="checking" @click="
-          toolsOpen = false;
-        openCheckDialog([]);
-        ">
+        <el-button size="small" :icon="Refresh" :loading="checking" @click="openCheckDialog([])">
           全量校验
         </el-button>
-        <el-button size="small" :icon="Upload" @click="
-          toolsOpen = false;
-        exportVisible = true;
-        ">
+        <el-button size="small" :icon="Upload" @click="exportVisible = true">
           导出/订阅
         </el-button>
-        <el-button size="small" :icon="Download" @click="
-          toolsOpen = false;
-        importVisible = true;
-        ">
+        <el-button size="small" :icon="Download" @click="importVisible = true">
           导入
         </el-button>
-        <el-button size="small" :icon="Delete" @click="
-          toolsOpen = false;
-        trashVisible = true;
-        ">
+        <el-button size="small" :icon="Delete" @click="trashVisible = true">
           回收站
         </el-button>
-        <el-button size="small" @click="
-          toolsOpen = false;
-        tagManagerVisible = true;
-        ">
+        <el-button size="small" @click="tagManagerVisible = true">
           标签管理
         </el-button>
-        <el-button size="small" :icon="MagicStick" @click="
-          toolsOpen = false;
-        tidyVisible = true;
-        ">
+        <el-button size="small" :icon="MagicStick" @click="tidyVisible = true">
           整理源
         </el-button>
       </div>
@@ -1171,14 +1139,14 @@ onUnmounted(() => {
           <template #default="{ row }">
             <a href="#" @click.prevent="openEdit(row)">{{
               row.name || "（无名）"
-              }}</a>
+            }}</a>
             <span v-if="isDisabled(row)" class="muted disabled-note">已停用</span>
           </template>
         </el-table-column>
         <el-table-column label="类型" width="88" align="center">
           <template #default="{ row }">{{
             typeLabel(row.source_type)
-            }}</template>
+          }}</template>
         </el-table-column>
         <el-table-column label="状态" min-width="170" align="center">
           <template #default="{ row }">
@@ -1192,7 +1160,7 @@ onUnmounted(() => {
               </template>
               <el-tag size="small" :type="healthCell(row).type">{{
                 healthCell(row).label
-                }}</el-tag>
+              }}</el-tag>
             </el-tooltip>
             <el-tag v-else-if="healthCell(row)" size="small" :type="healthCell(row).type">
               {{ healthCell(row).label }}
@@ -1200,7 +1168,7 @@ onUnmounted(() => {
             <span v-else class="muted">未校验</span>
             <el-tag v-for="t in requirementCells(row)" :key="t.key" size="small" :type="t.type" class="req-tag">{{
               t.label
-              }}</el-tag>
+            }}</el-tag>
           </template>
         </el-table-column>
         <!-- 「验证」是**一列一结论**：引擎只剩一台，所以不再并排一列「JVM」。
@@ -1295,7 +1263,7 @@ onUnmounted(() => {
               <!-- 显示**验到哪一步**与实际结果；详细证据收进同一个 tooltip -->
               <span v-if="row.probe_depth" :class="depthClass(row)">{{
                 depthText(row)
-                }}</span>
+              }}</span>
               <span v-else class="muted">未校验</span>
             </el-tooltip>
           </template>
@@ -1336,13 +1304,9 @@ onUnmounted(() => {
     <el-pagination class="page-footer" background :layout="isMobile
       ? 'prev, pager, next'
       : 'total, sizes, prev, pager, next, jumper'
-      " :total="total" :page-size="query.limit" :pager-count="isMobile ? 5 : 7" :page-sizes="[20, 50, 100, 200]"
-      @current-change="onPage" @size-change="
-        (s) => {
-          query.limit = s;
-          search();
-        }
-      " />
+      " :total="total" :current-page="currentPage" :page-size="query.limit"
+      :disabled="loading" :pager-count="isMobile ? 5 : 7" :page-sizes="[20, 50, 100, 200]"
+      @current-change="onPage" @size-change="onSizeChange" />
 
     <!-- 移动端筛选底部抽屉。**只管筛选**：条件 + 查询/重置（校验与其他工具都在
          工具行——校验的语义跟着勾选变，是动作不是筛选条件） -->

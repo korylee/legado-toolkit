@@ -55,7 +55,7 @@ export async function warmEngine() {
     }
     warming.value = false;
     ready.value = false;
-    hint.value = "引擎准备失败：" + String((e && e.message) || e);
+    hint.value = "引擎准备失败：" + e.message;
     return;
   }
   if (gen !== generation) return;

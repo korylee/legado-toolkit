@@ -88,7 +88,7 @@ const fields = computed(() => [
                 clearable />
       <el-select v-else v-model="query[f.key]" :placeholder="f.sheetPh" clearable
                  :filterable="!!f.filterable" :multiple="!!f.multiple"
-                 collapse-tags collapse-tags-tooltip style="width: 100%">
+                 collapse-tags collapse-tags-tooltip class="w-full">
         <el-option v-for="o in f.options" :key="o.value" :value="o.value" :label="o.label" />
       </el-select>
     </div>
@@ -111,7 +111,7 @@ const fields = computed(() => [
    （通过 fields 里的 barCls 挂上去）。放 scoped 的意思是不必再靠 class 前缀自律。
    注：Vue 只给选择器的**最后一段**加 scope 属性，所以 `.sheet .fld > label` 里的
    `.sheet`（宿主写的）照常作为祖先匹配，不需要它同属本组件。 */
-.sheet .fld > label { display: block; font-size: 13px; color: #606266; margin-bottom: 6px; }
+.sheet .fld > label { display: block; font-size: 13px; color: var(--app-text-secondary); margin-bottom: 6px; }
 
 /* 桌面工具条那一行的固定宽度：每个字段各占一档，靠占位名认字段 */
 .w-search { width: 210px; }

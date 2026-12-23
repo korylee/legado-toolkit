@@ -51,6 +51,6 @@ export async function verifyFieldRule({ jobId, step, field, rule } = {}) {
       error: out && out.ok ? "" : String((out && out.error) || "未知原因"),
     };
   } catch (e) {
-    return { count: 0, values: [], error: String((e && e.message) || e) };
+    return { count: 0, values: [], error: e.message };
   }
 }

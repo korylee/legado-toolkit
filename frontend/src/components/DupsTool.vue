@@ -296,17 +296,17 @@ async function undoMergeAll() {
 <style scoped>
 /* 列表只是那个「框」：滚动交给 .tidy-main，免得一层套一层两个滚动条 */
 .list {
-    border: 1px solid #ebeef5;
+    border: 1px solid var(--el-border-color-lighter);
     border-radius: 4px;
 }
 /* 成员行高度随内容变，不加 content-visibility：占位估错反而让滚动条抖
    （名称清洗那份在 NameCleanTool 里）。 */
 .card {
-    border-bottom: 1px solid #f0f2f5;
+    border-bottom: 1px solid var(--el-border-color-extra-light);
     padding: 6px 0 10px;
 }
 .card.on {
-    background: #f7fbff;
+    background: var(--el-fill-color-lighter);
 }
 .card-head {
     display: flex;
@@ -325,10 +325,10 @@ async function undoMergeAll() {
     cursor: pointer;
 }
 .member:hover {
-    background: #fafcff;
+    background: var(--el-fill-color-lighter);
 }
 .member.keep {
-    background: #f0f9eb;
+    background: var(--el-color-success-light-9);
 }
 .member-main {
     flex: 1 1 auto;
@@ -362,7 +362,7 @@ async function undoMergeAll() {
     align-items: center;
     gap: 8px;
     padding: 8px 12px;
-    background: #f0f9eb;
+    background: var(--el-color-success-light-9);
     border-radius: 4px;
 }
 .foot {

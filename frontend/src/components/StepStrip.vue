@@ -77,11 +77,11 @@ const emit = defineEmits(["select"]);
   cursor: pointer;
 }
 .step-tab:hover {
-  background: var(--el-fill-color-light, #f5f7fa);
+  background: var(--el-fill-color-light, var(--el-fill-color-light));
 }
 .step-tab.active {
   border-color: var(--el-color-primary-light-5, #a0cfff);
-  background: var(--el-color-primary-light-9, #ecf5ff);
+  background: var(--el-color-primary-light-9, var(--el-color-primary-light-9));
   color: var(--app-primary);
 }
 .step-tab-label {

@@ -78,21 +78,6 @@ function escapeLiteral(s) {
     return String(s || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function removeRuntimeRule(id) {
-    const removed = runtimeRules.value.find((rule) => rule.id === id);
-    runtimeRules.value = runtimeRules.value.filter((rule) => rule.id !== id);
-    selectedRuleIds.value = selectedRuleIds.value.filter(
-        (ruleId) => ruleId !== id,
-    );
-    if (removed) {
-        reasonLabels.value = { ...reasonLabels.value };
-        delete reasonLabels.value[id];
-    }
-    checked.value = new Set(
-        listRows.value.map((row) => row.url),
-    );
-}
-
 // 下拉里敲一段文字回车 = 建一条「清除这段文字」的会话规则，并立即重算清单。
 // refreshRows 会把新规则送进预演、带回含新规则的 reason_labels；失败回滚。
 async function createRuleByLiteral(literal) {
@@ -419,7 +404,7 @@ async function undoNameChanges() {
 }
 /* 列表只是那个「框」：滚动交给 .tidy-main，免得一层套一层两个滚动条 */
 .list {
-    border: 1px solid #ebeef5;
+    border: 1px solid var(--el-border-color-lighter);
     border-radius: 4px;
 }
 /* 一次可能铺 1600+ 行（每行十几个节点 ≈ 两万节点），滚动时每帧都有新行要
@@ -431,7 +416,7 @@ async function undoNameChanges() {
     align-items: center;
     gap: 8px;
     padding: 6px 10px;
-    border-bottom: 1px solid #f5f7fa;
+    border-bottom: 1px solid var(--el-fill-color-light);
     cursor: pointer;
     content-visibility: auto;
     contain-intrinsic-size: auto 33px;
@@ -440,10 +425,10 @@ async function undoNameChanges() {
     border-bottom: 0;
 }
 .row:hover {
-    background: #fafcff;
+    background: var(--el-fill-color-lighter);
 }
 .row.on {
-    background: #f0f9ff;
+    background: var(--el-color-primary-light-9);
 }
 .names {
     flex: 1 1 auto;
@@ -453,14 +438,14 @@ async function undoNameChanges() {
     gap: 8px;
 }
 .old {
-    color: #909399;
+    color: var(--app-text-muted);
     text-decoration: line-through;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
 .new {
-    color: #303133;
+    color: var(--app-text);
     font-weight: 500;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -475,7 +460,7 @@ async function undoNameChanges() {
     align-items: center;
     gap: 8px;
     padding: 8px 12px;
-    background: #f0f9eb;
+    background: var(--el-color-success-light-9);
     border-radius: 4px;
 }
 .foot {

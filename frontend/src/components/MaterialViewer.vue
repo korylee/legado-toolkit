@@ -95,7 +95,7 @@ async function copyRaw() {
     await navigator.clipboard.writeText(text);
     ElMessage.success("已复制原文");
   } catch (e) {
-    ElMessage.warning("复制失败：" + ((e && e.message) || e));
+    ElMessage.warning("复制失败：" + e.message);
   }
 }
 </script>
@@ -173,8 +173,8 @@ async function copyRaw() {
      让材料框自己出一根滚动条——代码查看器内滚是预期行为，比整页乱滚好读 */
   max-height: min(56vh, 560px);
   overflow: auto;
-  background: #fff;
-  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  background: var(--app-surface);
+  border: 1px solid var(--el-border-color-lighter, var(--el-border-color-lighter));
   border-radius: 4px;
   font: 12px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace;
   color: var(--el-text-color-regular);

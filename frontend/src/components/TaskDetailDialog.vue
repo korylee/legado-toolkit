@@ -32,9 +32,8 @@ import {
 } from "../utils/jobs";
 import { displayJobPhase, jobStatusText } from "../utils/statusCatalog.js";
 import { STEP_LABELS } from "../utils/steps.js";
-import { useJobs } from "../composables/useJobs";
+import { cancelJobWithConfirm, useJobs } from "../composables/useJobs";
 import { healthNeedsAction } from "../utils/tags";
-import { cancelJobWithConfirm } from "../composables/useJobCancel";
 import { stripItems } from "../utils/stepStrip";
 import {
   generateConclusion,
@@ -552,7 +551,7 @@ async function deleteJob() {
   font-size: 12px;
 }.td-rule-table th,
 .td-rule-table td {
-  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border: 1px solid var(--el-border-color-lighter, var(--el-border-color-lighter));
   padding: 3px 6px;
   text-align: left;
   vertical-align: top;

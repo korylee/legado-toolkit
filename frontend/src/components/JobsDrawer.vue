@@ -10,24 +10,30 @@
 // **同一个明细弹窗**（`TaskDetailDialog`）——body 按 kind 分叉在弹窗自己那里，
 // 这里不再养第二个弹窗、也没有第二套分派。
 //
+// 列表里**在跑的任务排在最前**，历史保持 `created_at` 倒序——跑二十分钟的批量
+// 校验不该被刚提交的维护任务压出首屏。列收敛成 状态 / 任务 / 摘要 / 操作：进度、
+// 结论、阶段合进「摘要」一格，按 kind 取内容（判据在 `utils/jobs.jobRowSummary`，
+// 桌面表格与移动卡片共用）。
+//
 // 列表的**结论摘要**（通过 / 未通过 / 相对上次变化）由后端投影给（见
 // `backend/api/jobs.py` 的 `_job_row`）：结果里有 items[:500]，不能进列表响应。
 import { ref, computed, watch, onMounted, onUnmounted } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { deleteJob as deleteJobApi, listJobs } from "../api/jobs";
 import {
-  categoryKinds,
   JOB_CATEGORIES,
-  jobCategoryOf,
   jobCanCancel,
+  jobCategoryOf,
   jobIsInFlight,
   jobIsTerminal,
   jobKindLabel,
+  jobProgressStatus,
+  jobRowSummary,
   jobStatusType,
+  jobWhenText,
 } from "../utils/jobs";
-import { displayJobPhase, jobStatusText } from "../utils/statusCatalog.js";
-import { cancelJobWithConfirm } from "../composables/useJobCancel";
-import { useJobs } from "../composables/useJobs";
+import { jobStatusText } from "../utils/statusCatalog.js";
+import { cancelJobWithConfirm, useJobs } from "../composables/useJobs";
 import { useMobile } from "../composables/useMobile";
 import TaskDetailDialog from "./TaskDetailDialog.vue";
 
@@ -49,8 +55,8 @@ const jobs = ref([]);
 const listLimit = ref(0);
 const isMobile = useMobile();
 const detailRef = ref(null);
-
-const STATUS_TYPES = ["running", "cancel_requested", "pending"];
+//: 「已跑多久 / 今天还是昨天 / 多久以前」都跟着它走：开着抽屉且有在跑任务时随刷新推进
+const now = ref(Date.now());
 
 // ---------------------------------------------------------------- 类目页签
 //
@@ -84,8 +90,20 @@ watch(jobsTab, (v) => {
 //: 过滤，后端只给近期窗口。
 const hasOtherTab = computed(() =>
   jobs.value.some((row) => jobCategoryOf(row.kind) === null));
+//: 每个页签带条数：不用逐个点开才知哪一页有东西
+const tabCounts = computed(() => {
+  const counts = { all: jobs.value.length, other: 0 };
+  for (const c of JOB_CATEGORIES) counts[c.key] = 0;
+  for (const row of jobs.value) {
+    const cat = jobCategoryOf(row.kind);
+    if (cat) counts[cat] += 1;
+    else counts.other += 1;
+  }
+  return counts;
+});
 const tabList = computed(() =>
-  hasOtherTab.value ? [...TABS, { key: "other", label: "其他" }] : TABS);
+  [...TABS, ...(hasOtherTab.value ? [{ key: "other", label: "其他" }] : [])]
+    .map((t) => ({ ...t, count: tabCounts.value[t.key] || 0 })));
 
 //: 在跑的行要有实时进度：列表拿回来的是快照，而进度是提交页的 SSE 在推。
 //: 读同一份共享状态（useJobs）而不是自己再轮询一遍——否则同一件事两处各拉一次。
@@ -95,32 +113,30 @@ function rowOf(row) {
 }
 
 const rows = computed(() => {
-  const all = jobs.value.map(rowOf);
-  if (jobsTab.value === "all") return all;
-  if (jobsTab.value === "other") {
-    return all.filter((r) => jobCategoryOf(r.kind) === null);
+  let all = jobs.value.map(rowOf);
+  const tab = jobsTab.value;
+  if (tab === "other") {
+    all = all.filter((r) => jobCategoryOf(r.kind) === null);
+  } else if (tab !== "all") {
+    all = all.filter((r) => jobCategoryOf(r.kind) === tab);
   }
-  const kinds = categoryKinds(jobsTab.value).split(",").filter(Boolean);
-  return all.filter((r) => kinds.includes(String(r.kind)));
+  // 在跑的置顶，历史保持后端给的 created_at 倒序。
+  // 摘要与副行在这里算一次：模板两个分支（桌面表格 / 移动卡片）都读它
+  const sorted = [...all].sort(
+    (a, b) => Number(jobIsInFlight(b.status)) - Number(jobIsInFlight(a.status)));
+  return sorted.map((r) => ({
+    ...r,
+    summaryCell: jobRowSummary(r),
+    when: jobWhenText(r, now.value),
+  }));
 });
+
 const inFlightCount = computed(
   () => jobs.value.filter((r) => jobIsInFlight(r.status)).length);
 
-function pct(row) {
-  const total = Number(row.total || 0);
-  const progress = Number(row.progress || 0);
-  return total > 0 ? Math.min(100, Math.round((progress / total) * 100)) : 0;
-}
-
-function summaryText(row) {
-  const s = row.summary;
-  if (!s) return "";
-  return `通过 ${s.ok} · 未通过 ${s.fail}`
-    + (s.changed_total ? ` · 变化 ${s.changed_total} 条` : "");
-}
-
 async function load() {
   loading.value = true;
+  now.value = Date.now();
   try {
     // 调试也进这份列表（分类页签把流水账分走）：徽标本来就不排除调试，列表再排除
     // 就是「徽标数得到、抽屉里翻不到」。不按 kind 过滤——类目在客户端筛，其他桶才推得出来
@@ -139,7 +155,7 @@ async function load() {
   }
 }
 
-// 取消：确认框与后果说明走唯一那份（`useJobCancel`）——批量校验是**块级中止**，
+// 取消：确认框与后果说明走唯一那份（`useJobs.cancelJobWithConfirm`）——批量校验是**块级中止**，
 // 说成「立刻停止」会让人以为按钮失灵（文案判据见 utils/jobs 的 jobCancelHint）
 async function cancelJob(row) {
   if (await cancelJobWithConfirm(row.id, row.kind)) await load();
@@ -172,7 +188,10 @@ function syncTicker() {
   const needed = visible.value && active.value.size > 0;
   if (needed && !timer) {
     timer = window.setInterval(() => {
-      if (visible.value && active.value.size) load();
+      if (visible.value && active.value.size) {
+        now.value = Date.now();
+        load();
+      }
     }, 5000);
   } else if (!needed && timer) {
     stopTicker();
@@ -213,14 +232,14 @@ defineExpose({ refresh: load });
       <el-button size="small" :loading="loading" @click="load">刷新</el-button>
     </div>
 
-    <!-- 类目页签：全部 / 校验 / 调试 / AI（未登记的 kind 落「其他」，不藏）。
-         上次看的页签记下来，打开抽屉落回它 -->
+    <!-- 类目页签：全部 / 校验 / 调试 / AI 修复 / 维护（未登记的 kind 落「其他」，不藏）。
+         每个页签带条数；上次看的页签记下来，打开抽屉落回它 -->
     <el-radio-group v-model="jobsTab" size="small" class="jobs-tabs">
       <el-radio-button
         v-for="t in tabList"
         :key="t.key"
         :value="t.key"
-      >{{ t.label }}</el-radio-button>
+      >{{ t.label }}<span class="tab-count">{{ t.count }}</span></el-radio-button>
     </el-radio-group>
 
     <div v-if="isMobile" class="job-cards" v-loading="loading">
@@ -231,22 +250,20 @@ defineExpose({ refresh: load });
           </el-tag>
           <span class="job-card-kind">{{ jobKindLabel(row.kind) }}</span>
           <span class="grow" />
-          <span class="muted">{{ row.created_at }}</span>
+          <span class="muted">{{ row.when }}</span>
         </div>
-        <el-progress v-if="row.total" :percentage="pct(row)" :stroke-width="7"
-                     :status="row.status === 'failed' ? 'exception' : undefined" />
+        <el-progress v-if="row.summaryCell.pct != null" :percentage="row.summaryCell.pct"
+                     :stroke-width="7" :status="jobProgressStatus(row.status)" />
         <div class="job-card-foot">
-          <span class="muted">{{ row.progress }} / {{ row.total || "?" }}</span>
-          <span v-if="summaryText(row)">{{ summaryText(row) }}</span>
-          <span v-else-if="row.error" class="job-error" :title="row.error">{{ row.error }}</span>
-          <span v-else class="muted">{{ displayJobPhase(row) }}</span>
+          <span v-if="row.summaryCell.text" class="job-summary"
+                :class="'is-' + row.summaryCell.tone" :title="row.summaryCell.text">
+            {{ row.summaryCell.text }}
+          </span>
+          <span v-else class="muted">—</span>
         </div>
       </div>
       <el-empty v-if="!loading && !rows.length" description="这段时间没有任务"
                 :image-size="70" />
-      <p v-if="listLimit && rows.length >= listLimit" class="muted jobs-cap">
-        只显示最近 {{ listLimit }} 条，更早的任务不在列表里。
-      </p>
     </div>
 
     <el-table v-else class="jobs-table" :data="rows" v-loading="loading" border size="small"
@@ -258,36 +275,33 @@ defineExpose({ refresh: load });
           </el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="类型" width="130">
-        <template #default="{ row }">{{ jobKindLabel(row.kind) }}</template>
-      </el-table-column>
-      <el-table-column label="进度" min-width="150">
+      <el-table-column label="任务" min-width="160">
         <template #default="{ row }">
-          <el-progress class="row-progress" :percentage="pct(row)" :stroke-width="7"
-                       :status="row.status === 'failed' ? 'exception' : undefined" />
-          <span class="muted">{{ row.progress }} / {{ row.total || "?" }}</span>
+          <div class="job-kind">{{ jobKindLabel(row.kind) }}</div>
+          <div class="muted job-when">{{ row.when }}</div>
         </template>
       </el-table-column>
-      <el-table-column label="结论 / 原因" min-width="200">
+      <el-table-column label="摘要" min-width="240">
         <template #default="{ row }">
-          <span v-if="summaryText(row)">{{ summaryText(row) }}</span>
-          <!-- 失败原因要留在列表上：只说「失败」用户就得逐条点开弹窗才知道为什么 -->
-          <span v-else-if="row.error" class="job-error" :title="row.error">{{ row.error }}</span>
+          <el-progress v-if="row.summaryCell.pct != null" class="row-progress"
+                       :percentage="row.summaryCell.pct" :stroke-width="7"
+                       :status="jobProgressStatus(row.status)" />
+          <!-- 失败原因与校验结论共用这一格：原因优先、留在列表上 -->
+          <span v-if="row.summaryCell.text" class="job-summary"
+                :class="'is-' + row.summaryCell.tone" :title="row.summaryCell.text">
+            {{ row.summaryCell.text }}
+          </span>
           <span v-else class="muted">—</span>
         </template>
       </el-table-column>
-      <el-table-column label="阶段" min-width="120">
-        <template #default="{ row }">{{ displayJobPhase(row) }}</template>
-      </el-table-column>
-      <el-table-column prop="created_at" label="提交时间" width="150" />
-      <el-table-column label="操作" width="140" fixed="right" align="center">
+      <el-table-column label="操作" width="140" align="center">
         <template #default="{ row }">
           <el-button link type="primary" size="small" @click.stop="openDetail(row)">
             明细
           </el-button>
           <!-- 在跑的能就地取消：不必先点开弹窗（取消的后果说明在确认框里按类型给） -->
-          <el-button v-if="jobIsInFlight(row.status) && jobCanCancel(row.kind)" link type="warning" size="small"
-                     @click.stop="cancelJob(row)">
+          <el-button v-if="jobIsInFlight(row.status) && jobCanCancel(row.kind)" link type="warning"
+                     size="small" @click.stop="cancelJob(row)">
             取消
           </el-button>
           <el-button v-if="jobIsTerminal(row.status)" link type="danger" size="small"
@@ -301,7 +315,7 @@ defineExpose({ refresh: load });
       </template>
     </el-table>
 
-    <p v-if="listLimit && rows.length >= listLimit" class="muted jobs-cap">
+    <p v-if="listLimit && jobs.length >= listLimit" class="muted jobs-cap">
       只显示最近 {{ listLimit }} 条，更早的任务不在列表里。
     </p>
 
@@ -323,19 +337,23 @@ defineExpose({ refresh: load });
    原来这里另写一份，padding 与那边漂成 3px 8px / 3px 10px，
    还挂着一个没定义的 active class */
 .jobs-tabs { margin-bottom: 10px; flex: 0 0 auto; }
+.jobs-tabs .tab-count { margin-left: 4px; font-size: 11px; opacity: 0.75; }
 .jobs-table { flex: 1 1 auto; min-height: 0; }
 .jobs-table :deep(.el-table__body tr) { cursor: pointer; }
 .jobs-table :deep(.el-button) { padding: 2px 3px; }
 .jobs-table :deep(.el-tag) { border-radius: 999px; }
+.job-kind { font-size: 13px; font-weight: 600; }
+.job-when { font-size: 12px; }
 .row-progress { margin-bottom: 2px; }
 .row-progress :deep(.el-progress__text) { display: none; }
-.job-error {
-  color: var(--el-color-danger);
+.job-summary {
   display: inline-block; max-width: 100%;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   vertical-align: bottom;
 }
-.jobs-cap { margin: 8px 2px 0; font-size: 12px; }
+.job-summary.is-error { color: var(--el-color-danger); }
+.job-summary.is-bad { color: var(--el-color-danger); }
+.jobs-cap { margin: 8px 2px 0; font-size: 12px; flex: 0 0 auto; }
 
 .job-cards { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
 .job-card {

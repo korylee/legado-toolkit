@@ -90,7 +90,7 @@ async function loadOutline() {
     outlineFor.value = step;
   } catch (e) {
     if (seq !== outlineSeq) return;
-    outlineError.value = String((e && e.message) || e);
+    outlineError.value = e.message;
     outlineText.value = "";
   } finally {
     if (seq === outlineSeq) outlineLoading.value = false;
@@ -227,10 +227,10 @@ const truncatedNote = computed(() => {
   white-space: nowrap;
   cursor: pointer;
 }
-.evp-tab:hover { background: var(--el-fill-color-light, #f5f7fa); }
+.evp-tab:hover { background: var(--el-fill-color-light, var(--el-fill-color-light)); }
 .evp-tab.active {
   border-color: var(--el-color-primary-light-5, #a0cfff);
-  background: var(--el-color-primary-light-9, #ecf5ff);
+  background: var(--el-color-primary-light-9, var(--el-color-primary-light-9));
   color: var(--app-primary, var(--el-color-primary));
 }
 /* 档位说明：单独一行小字，不重复档名 */

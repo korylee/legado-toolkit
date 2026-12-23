@@ -7,9 +7,17 @@
 import { computed, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api } from "../api/client";
+import { previewImport } from "../api/sources";
 import { domainOf } from "../utils/domain";
 import { jvmReadiness, jvmRun } from "../api/jvm.js";
+import {
+  importResultSummary,
+  importStatusLabel,
+  importStatusType,
+} from "../utils/importPreview";
 import { useJobs } from "../composables/useJobs";
+import ImportPreviewStats from "./ImportPreviewStats.vue";
+import ImportStrategyPicker from "./ImportStrategyPicker.vue";
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
@@ -19,14 +27,6 @@ const props = defineProps({
 const emit = defineEmits(["update:modelValue", "imported"]);
 
 const { upsertJob } = useJobs();
-
-const IMPORT_STATUS_LABELS = {
-  new: "新增",
-  duplicate: "重复",
-  conflict: "规则冲突",
-  update: "将覆盖",
-  invalid: "无效",
-};
 
 // ---------------------------------------------------------------- 勾选（导入范围）
 //: index 对应 props.sources 的下标；预览 items 的 `index` 字段也是这个下标，
@@ -69,13 +69,17 @@ const result = ref(null);    // /import 的返回；error 时 { error }
 // ---------------------------------------------------------------- 行内校验
 //: 引擎就绪才显示校验按钮（结论必须由本机引擎产生，没配引擎就没有校验可提交）。
 const jvmReady = ref(false);
+const jvmReadinessError = ref("");
 watch(() => props.modelValue, async (open) => {
   if (!open) return;
+  jvmReadinessError.value = "";
   try {
     const r = await jvmReadiness();
     jvmReady.value = !!(r && r.ok);
-  } catch {
+  } catch (e) {
+    // 读取失败与「引擎没就绪」不是一回事：不能悄悄把校验列藏起来
     jvmReady.value = false;
+    jvmReadinessError.value = "读取引擎就绪状态失败：" + e.message;
   }
 }, { immediate: true });
 //: 正在「导入并校验」的那行 index（按钮自己的 loading，不锁整张表）
@@ -104,18 +108,6 @@ function resetPreview() {
   result.value = null;
 }
 
-function importStatusLabel(status) {
-  return IMPORT_STATUS_LABELS[status] || "未知";
-}
-
-function importStatusType(status) {
-  return status === "new"
-    ? "success"
-    : status === "conflict" || status === "invalid"
-      ? "warning"
-      : "info";
-}
-
 async function loadPreview() {
   if (!props.sources.length) return;
   previewing.value = true;
@@ -124,16 +116,8 @@ async function loadPreview() {
     // **必须传全量**：后端返回的 items[].index 是入落数组的下标，而勾选集合
     // （selected）用的是 props.sources 的下标——传过滤数组的话，
     // 只要取消勾选过一行，两个下标系就错位，行内勾选会勾到别的行。
-    const rules = await api.post("/import/preview", {
-      content: JSON.stringify(props.sources),
-      conflict_strategy: strategy.value,
-    });
-    preview.value = {
-      count: props.sources.length,
-      counts: rules.counts || {},
-      items: rules.items || [],
-      rulesIncomplete: Number(rules.counts?.rules_incomplete || 0),
-    };
+    const rules = await previewImport(JSON.stringify(props.sources), strategy.value);
+    preview.value = { count: props.sources.length, ...rules };
   } catch (error) {
     ElMessage.error("读取导入预览失败：" + error.message);
   } finally {
@@ -153,13 +137,11 @@ async function doImport() {
       conflict_strategy: strategy.value,
     });
     result.value = r;
-    ElMessage.success(
-      `新增 ${r.new_count} / 更新 ${r.updated_count || 0} / 重复 ${r.duplicate_count} / 冲突 ${r.conflict_count}`,
-    );
+    ElMessage.success(importResultSummary(r));
     emit("imported");
   } catch (e) {
     ElMessage.error("导入失败：" + e.message);
-    result.value = { error: String(e.message) };
+    result.value = { error: e.message };
   } finally {
     importing.value = false;
   }
@@ -230,18 +212,13 @@ function close() {
         </el-button>
       </div>
 
-      <el-descriptions :column="3" border size="small">
-        <el-descriptions-item label="书源数">{{ preview.count }}</el-descriptions-item>
-        <el-descriptions-item label="新增">{{ preview.counts.new || 0 }}</el-descriptions-item>
-        <el-descriptions-item label="重复">{{ preview.counts.duplicate || 0 }}</el-descriptions-item>
-        <el-descriptions-item label="规则冲突">{{ preview.counts.conflict || 0 }}</el-descriptions-item>
-        <el-descriptions-item label="将覆盖">{{ preview.counts.update || 0 }}</el-descriptions-item>
-        <el-descriptions-item label="无效">{{ preview.counts.invalid || 0 }}</el-descriptions-item>
-        <el-descriptions-item label="规则不完整">{{ preview.rulesIncomplete }}</el-descriptions-item>
-      </el-descriptions>
+      <el-alert v-if="jvmReadinessError" type="error" :closable="false"
+                :title="jvmReadinessError" />
+
+      <ImportPreviewStats v-if="preview" :preview="preview" />
 
       <el-table
-        v-if="preview.items.length"
+        v-if="preview && preview.items.length"
         :data="preview.items"
         size="small"
         class="repository-preview-table"
@@ -300,13 +277,7 @@ function close() {
         </el-table-column>
       </el-table>
 
-      <div class="conflict-options">
-        <span class="conflict-label">同 URL 不同规则</span>
-        <el-radio-group v-model="strategy">
-          <el-radio value="keep">保留现有的，导入的进待审</el-radio>
-          <el-radio value="overwrite">用导入的覆盖</el-radio>
-        </el-radio-group>
-      </div>
+      <ImportStrategyPicker v-model="strategy" />
 
       <el-descriptions v-if="result && !result.error" :column="4" border size="small">
         <el-descriptions-item label="新增">{{ result.new_count }}</el-descriptions-item>
@@ -342,8 +313,6 @@ function close() {
 .grow { flex: 1 1 auto; }
 .repository-selection-footer { justify-content: flex-end; padding-top: 8px; }
 .repository-preview-table { flex: 1 1 auto; min-height: 0; }
-.conflict-options { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-.conflict-label { color: var(--el-text-color-regular); font-size: 13px; }
 </style>
 
 <style>

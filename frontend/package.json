@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview --host",
-    "test": "node --test src/utils/*.test.js src/composables/*.test.js"
+    "test": "node --test"
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.1",

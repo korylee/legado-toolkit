@@ -3,7 +3,16 @@
 import { ref, computed, watch } from "vue";
 import { ElMessage } from "element-plus";
 import { api } from "../api/client";
+import { previewImport } from "../api/sources";
+import { domainOf } from "../utils/domain";
+import {
+    importResultSummary,
+    importStatusLabel,
+    importStatusType,
+} from "../utils/importPreview";
+import ImportPreviewStats from "./ImportPreviewStats.vue";
 import ImportRepositoryBrowser from "./ImportRepositoryBrowser.vue";
+import ImportStrategyPicker from "./ImportStrategyPicker.vue";
 import RepositorySourcePreviewDrawer from "./RepositorySourcePreviewDrawer.vue";
 
 const props = defineProps({ modelValue: { type: Boolean, default: false } });
@@ -77,53 +86,16 @@ watch(strategy, async () => {
     }
 });
 
-const IMPORT_STATUS_LABELS = {
-    new: "新增",
-    duplicate: "重复",
-    conflict: "规则冲突",
-    update: "将覆盖",
-    invalid: "无效",
-};
-
-function domainOf(url) {
-    const value = String(url || "");
-    try {
-        return new URL(value).host;
-    } catch {
-        return value || "域名未知";
-    }
-}
-
-function importStatusLabel(status) {
-    return IMPORT_STATUS_LABELS[status] || "未知";
-}
-
-function importStatusType(status) {
-    return status === "new"
-        ? "success"
-        : status === "conflict" || status === "invalid"
-          ? "warning"
-          : "info";
-}
-
 async function setPreview(text, source, tab) {
     const requestId = ++previewRequestId;
     const data = JSON.parse(text);
     if (!Array.isArray(data)) throw new Error("不是 JSON 数组");
-    const rules = await api.post("/import/preview", {
-        content: text,
-        conflict_strategy: strategy.value,
-    });
+    const rules = await previewImport(text, strategy.value);
     if (requestId !== previewRequestId) return 0;
     rawText.value = text;
     sourceName.value = source || "";
     previewTab.value = tab;
-    preview.value = {
-        count: data.length,
-        counts: rules.counts || {},
-        items: rules.items || [],
-        rulesIncomplete: Number(rules.counts?.rules_incomplete || 0),
-    };
+    preview.value = { count: data.length, ...rules };
     return data.length;
 }
 
@@ -195,13 +167,11 @@ async function doImport() {
         });
         result.value = r;
         resultTab.value = activeTab.value;
-        ElMessage.success(
-            `新增 ${r.new_count} / 更新 ${r.updated_count || 0} / 重复 ${r.duplicate_count} / 冲突 ${r.conflict_count}`,
-        );
+        ElMessage.success(importResultSummary(r));
         emit("imported");
     } catch (e) {
         ElMessage.error("导入失败: " + e.message);
-        result.value = { error: String(e.message) };
+        result.value = { error: e.message };
         resultTab.value = activeTab.value;
     } finally {
         loading.value = false;
@@ -239,7 +209,7 @@ async function doImport() {
                         <div class="muted">包括阅读 App 导出的书源文件</div>
                     </div>
                 </el-upload>
-                <div class="toolbar" style="margin-top: 12px">
+                <div class="toolbar mt-3">
                     <el-button
                         type="primary"
                         :loading="loading"
@@ -252,7 +222,7 @@ async function doImport() {
             </el-tab-pane>
 
             <el-tab-pane label="链接" name="url">
-                <div class="muted" style="margin-bottom: 8px">
+                <div class="muted mb-2">
                     读取 HTTPS JSON 链接，不会自动导入。
                 </div>
                 <div class="import-input-row">
@@ -273,7 +243,7 @@ async function doImport() {
             </el-tab-pane>
 
             <el-tab-pane label="粘贴" name="paste">
-                <div class="muted" style="margin-bottom: 8px">
+                <div class="muted mb-2">
                     粘贴一个书源对象或书源 JSON 数组。
                 </div>
                 <el-input
@@ -282,7 +252,7 @@ async function doImport() {
                     :rows="9"
                     placeholder='[{"bookSourceName":"示例","bookSourceUrl":"https://…"}]'
                 />
-                <div class="toolbar" style="margin-top: 12px">
+                <div class="toolbar mt-3">
                     <el-button
                         type="primary"
                         :loading="loading"
@@ -298,44 +268,15 @@ async function doImport() {
             </el-tab-pane>
         </el-tabs>
 
-        <div v-if="activeTab !== 'repository'" class="conflict-options">
-            <span class="conflict-label">同 URL 不同规则</span>
-            <div>
-                <el-radio-group v-model="strategy">
-                    <el-radio value="keep">保留现有的，导入的进待审</el-radio>
-                    <el-radio value="overwrite">用导入的覆盖</el-radio>
-                </el-radio-group>
-                <div class="muted conflict-note">
-                    覆盖只换规则，不清掉用户标签；被替换的版本会留存以便回查。
-                </div>
-            </div>
-        </div>
+        <ImportStrategyPicker
+            v-if="activeTab !== 'repository'"
+            v-model="strategy"
+            note
+        />
 
         <div v-if="preview && previewTab === activeTab" class="preview-block">
             <div class="muted import-source">来源：{{ sourceName }}</div>
-            <el-descriptions :column="3" border size="small">
-                <el-descriptions-item label="书源数">{{
-                    preview.count
-                }}</el-descriptions-item>
-                <el-descriptions-item label="新增">{{
-                    preview.counts.new || 0
-                }}</el-descriptions-item>
-                <el-descriptions-item label="重复">{{
-                    preview.counts.duplicate || 0
-                }}</el-descriptions-item>
-                <el-descriptions-item label="规则冲突">{{
-                    preview.counts.conflict || 0
-                }}</el-descriptions-item>
-                <el-descriptions-item label="将覆盖">{{
-                    preview.counts.update || 0
-                }}</el-descriptions-item>
-                <el-descriptions-item label="无效">{{
-                    preview.counts.invalid || 0
-                }}</el-descriptions-item>
-                <el-descriptions-item label="规则不完整">{{
-                    preview.rulesIncomplete
-                }}</el-descriptions-item>
-            </el-descriptions>
+            <ImportPreviewStats :preview="preview" />
             <el-table
                 v-if="preview.items.length"
                 :data="preview.items"
@@ -386,8 +327,7 @@ async function doImport() {
 
         <div
             v-if="preview && previewTab === activeTab"
-            class="toolbar"
-            style="margin-top: 12px"
+            class="toolbar mt-3"
         >
             <el-button
                 type="success"
@@ -404,7 +344,7 @@ async function doImport() {
             :column="4"
             border
             size="small"
-            style="margin-top: 12px"
+            class="mt-3"
         >
             <el-descriptions-item label="新增">{{
                 result.new_count
@@ -452,20 +392,7 @@ async function doImport() {
 }
 
 .conflict-options {
-    display: grid;
-    grid-template-columns: 104px minmax(0, 1fr);
-    gap: 8px;
     margin: 8px 0 4px;
-}
-
-.conflict-label {
-    padding-top: 5px;
-    color: var(--el-text-color-regular);
-    font-size: 13px;
-}
-
-.conflict-note {
-    margin-top: 4px;
 }
 
 .import-input-row {

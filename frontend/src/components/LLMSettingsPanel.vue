@@ -144,7 +144,7 @@ async function remove(row) {
               :title="(lastTest.model || '') + (lastTest.ok ? ' 连接成功' : ' 连接失败')"
               :description="lastTest.ok ? (lastTest.latency_ms + 'ms · ' + lastTest.reply) : lastTest.error" />
 
-    <el-table :data="profiles" v-loading="loading" border size="small" style="margin-top: 12px">
+    <el-table :data="profiles" v-loading="loading" border size="small" class="mt-3">
       <el-table-column label="模型" min-width="180">
         <template #default="{ row }">
           <b>{{ row.model }}</b>
@@ -187,7 +187,7 @@ async function remove(row) {
                width="520px" append-to-body>
       <el-form label-width="96px" size="small">
         <el-form-item label="协议">
-          <el-select v-model="form.protocol" style="width: 100%">
+          <el-select v-model="form.protocol" class="w-full">
             <el-option v-for="p in PROTOCOLS" :key="p.value" :value="p.value"
                        :label="p.label" />
           </el-select>

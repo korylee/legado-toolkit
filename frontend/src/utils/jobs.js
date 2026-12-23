@@ -3,6 +3,9 @@
 // 失败原因（原来这里有个 `jobFailReason(resultJson)` 从 result_json 里抠 `error`）
 // 已由后端下发：轻量行与观测帧都带 `error`（口径见 `backend/api/jobs._error_text`），
 // 前端不再解析那份上百 KB 的结果体。
+import { displayJobPhase } from "./statusCatalog.js";
+import { STEP_LABELS } from "./steps.js";
+import { pad2 } from "./time.js";
 
 
 //: 任务的执行方式（结果里的 `execution_mode`，取值定义在 backend/jobs/jvm_exec.py）。
@@ -41,7 +44,9 @@ const KIND_LABELS = {
 export const JOB_CATEGORIES = [
   { key: "check", label: "校验", kinds: ["jvm_run", "check"] },
   { key: "debug", label: "调试", kinds: ["jvm_debug"] },
-  { key: "ai", label: "AI", kinds: ["stage_assistant", "generate_source"] },
+  // 自动修复是 AI 提议 + 引擎验收，与补全同属一类
+  { key: "ai", label: "AI / 修复", kinds: ["stage_assistant", "generate_source", "repair"] },
+  { key: "ops", label: "维护", kinds: ["add", "ping"] },
 ];
 
 /** 某个 kind 属于哪个类目；没登记的返回 null（界面据此落「其他」，不藏起来）。 */
@@ -51,12 +56,6 @@ export function jobCategoryOf(kind) {
     if (c.kinds.includes(k)) return c.key;
   }
   return null;
-}
-
-/** 类目 → 后端 kinds 过滤参数（CSV；null = 不过滤）。 */
-export function categoryKinds(key) {
-  const c = JOB_CATEGORIES.find((x) => x.key === key);
-  return c ? c.kinds.join(",") : "";
 }
 
 
@@ -149,6 +148,65 @@ export function jobCancelHint(kind) {
     ? "正在跑的这一块会跑完（Gradle 子进程不能中途打断），之后的块不再启动；已产出的结果保留。"
     : "取消后任务不会继续推进，已产生的结果会保留。";
 }
+
+/** 列表「摘要」列的唯一判据（任务中心桌面表格与移动卡片共用）。
+ *
+ *  错误优先；有校验结论就给通过/未通过/变化；在跑的任务给阶段与计数
+ *  （生成按段报）。`pct` 只在有 total 时给——没有总数的任务不画一根假的 0% 进度条。
+ *  `tone`：error / bad（有未通过）；其余用默认字色。
+ */
+export function jobRowSummary(row) {
+  const r = row || {};
+  if (r.error) return { text: String(r.error), tone: "error", pct: null };
+  if (r.summary) {
+    const s = r.summary;
+    const text = `通过 ${s.ok} · 未通过 ${s.fail}`
+      + (s.changed_total ? ` · 变化 ${s.changed_total} 条` : "");
+    return { text, tone: Number(s.fail) > 0 ? "bad" : "ok", pct: null };
+  }
+  if (!jobIsInFlight(r.status)) return { text: "", tone: "muted", pct: null };
+  const total = Number(r.total || 0);
+  const progress = Number(r.progress || 0);
+  const pct = total > 0
+    ? Math.min(100, Math.round((progress / total) * 100)) : null;
+  // 生成任务的 phase 就是段名（search / toc…），走 STEP_LABELS 取中文
+  const phase = STEP_LABELS[String(r.phase || "")] || displayJobPhase(r);
+  if (r.kind === "generate_source" && total > 0) {
+    return {
+      text: `第 ${progress + 1} / ${total} 段` + (phase ? ` · ${phase}` : ""),
+      tone: "muted", pct,
+    };
+  }
+  const stageRaw = String(r.subject_stage || "");
+  const stage = STEP_LABELS[stageRaw] || stageRaw;
+  const parts = [
+    stage ? `段：${stage}` : "", phase,
+    total > 0 ? `${progress} / ${total}` : "",
+  ].filter(Boolean);
+  return { text: parts.join(" · ") || "等待开始", tone: "muted", pct };
+}
+
+/** 列表任务列的副行：在跑显示已用时长（`jobSpentText`），结束显示提交时刻。 */
+export function jobWhenText(row, now = Date.now()) {
+  const r = row || {};
+  if (jobIsInFlight(r.status)) {
+    const spent = jobSpentText(r.created_at, now);
+    if (spent) return `已跑 ${spent}`;
+  }
+  return jobShortStamp(r.created_at, now);
+}
+
+/** 提交时刻的短写法：同一年省略年份。 */
+function jobShortStamp(stamp, now = Date.now()) {
+  const at = stampMs(stamp);
+  if (!at) return "";
+  const d = new Date(at);
+  const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  if (d.getFullYear() === new Date(now).getFullYear())
+    return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hm}`;
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
 
 export function jobKindLabel(kind) {
   return KIND_LABELS[kind] || kind || "任务";

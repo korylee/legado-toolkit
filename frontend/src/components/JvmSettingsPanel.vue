@@ -37,8 +37,8 @@
         <el-button size="small" link :loading="daemonStatusLoading" @click="loadDaemonStatus">
           刷新状态
         </el-button>
-        <el-button v-if="daemonStatus?.stop_allowed" size="small" type="warning"
-                   :loading="daemonStopping" @click="stopIdleDaemon">
+        <el-button v-if="daemonStatus?.stop_allowed" size="small" type="warning" :loading="daemonStopping"
+          @click="stopIdleDaemon">
           停止空闲引擎
         </el-button>
       </div>
@@ -47,15 +47,13 @@
     <el-form label-position="top" size="small" @submit.prevent>
       <el-form-item label="App 源码目录">
         <div class="path-row">
-          <el-input v-model="conf.app_repo" placeholder="legado-with-MD3 仓库根目录"
-                    clearable :disabled="saving" />
+          <el-input v-model="conf.app_repo" placeholder="legado-with-MD3 仓库根目录" clearable :disabled="saving" />
           <el-button :disabled="saving || picking" :loading="picking" @click="pickAppRepo">选择</el-button>
         </div>
       </el-form-item>
       <el-form-item label="Android SDK">
         <div class="path-row">
-          <el-input v-model="conf.android_sdk_dir" placeholder="留空则自动发现"
-                    clearable :disabled="saving" />
+          <el-input v-model="conf.android_sdk_dir" placeholder="留空则自动发现" clearable :disabled="saving" />
           <el-button :disabled="saving || pickingSdk" :loading="pickingSdk" @click="pickAndroidSdk">选择</el-button>
         </div>
       </el-form-item>
@@ -70,22 +68,23 @@
             <el-radio-button value="auto">自动</el-radio-button>
             <el-radio-button value="off">关闭</el-radio-button>
           </el-radio-group>
-          <span v-if="proxyState.kind" class="proxy-state" :class="proxyState.kind"
-                :title="proxyState.tip">
+          <span v-if="proxyState.kind" class="proxy-state" :class="proxyState.kind" :title="proxyState.tip">
             <i class="dot" :class="proxyState.kind === 'ok' ? 'ok' : 'err'"></i>
             {{ proxyState.text }}
           </span>
           <el-input v-model="conf.proxy" placeholder="http://host:port，留空表示直连"
-                    :disabled="saving || conf.proxy_mode === 'off'" />
-          <el-button size="small" :loading="testing"
-                     :disabled="saving || conf.proxy_mode === 'off' || !conf.proxy"
-                     @click="testProxy">测试</el-button>
+            :disabled="saving || conf.proxy_mode === 'off'" />
+          <el-button size="small" :loading="testing" :disabled="saving || conf.proxy_mode === 'off' || !conf.proxy"
+            @click="testProxy">测试</el-button>
         </div>
       </el-form-item>
     </el-form>
 
+    <el-alert v-if="settingsLoadError" type="error" :closable="false" :title="settingsLoadError" class="mb-2" />
+
     <div class="env-actions">
-      <el-button type="primary" size="small" :loading="saving || checking" @click="saveAndCheck">
+      <el-button type="primary" size="small" :loading="saving || checking" :disabled="!!settingsLoadError"
+        @click="saveAndCheck">
         {{ saving || checking ? "检查中…" : "保存并检查" }}
       </el-button>
       <span v-if="saving" class="muted">保存中…</span>
@@ -96,31 +95,42 @@
         {{ firstFailure.name ? firstFailure.name + "：" : "" }}{{ firstFailure.hint || "环境检查未通过" }}
       </div>
       <el-button v-if="isPathFailure" size="small" link type="primary"
-                 @click="firstFailure.name.includes('SDK') ? pickAndroidSdk() : pickAppRepo()">
+        @click="firstFailure.name.includes('SDK') ? pickAndroidSdk() : pickAppRepo()">
         选择目录
       </el-button>
     </div>
 
     <el-button v-if="readiness" class="diagnosis-link" size="small" link type="info"
-               @click="diagnosisOpen = !diagnosisOpen">
+      @click="diagnosisOpen = !diagnosisOpen">
       {{ diagnosisOpen ? "收起诊断详情" : "查看诊断详情" }}
     </el-button>
     <div v-if="diagnosisOpen && readiness" class="diagnosis-detail">
       <div class="diagnosis-grid">
         <div><span class="muted">运行方式</span><span>{{ launchModeText }}</span></div>
-        <div><span class="muted">Java</span><span>{{ readiness.runtime?.java?.version || "—" }} · {{ readiness.runtime?.java?.home || "未解析" }}</span></div>
-        <div><span class="muted">Gradle daemon JVM</span><span>{{ readiness.runtime?.daemon_java?.version || "—" }} · {{ readiness.runtime?.daemon_java?.home || "未解析" }}</span></div>
-        <div><span class="muted">项目 toolchain</span><span>{{ readiness.runtime?.toolchain_java?.version || "—" }} · {{ readiness.runtime?.toolchain_java?.home || "未解析" }}</span></div>
-        <div><span class="muted">Android SDK</span><span>{{ readiness.runtime?.compile_sdk || "—" }} · {{ readiness.runtime?.android_sdk || "未解析" }}（{{ readiness.runtime?.android_sdk_source || "来源未知" }}）</span></div>
+        <div><span class="muted">Java</span><span>{{ readiness.runtime?.java?.version || "—" }} · {{
+          readiness.runtime?.java?.home || "未解析" }}</span></div>
+        <div><span class="muted">Gradle daemon JVM</span><span>{{ readiness.runtime?.daemon_java?.version || "—" }} · {{
+          readiness.runtime?.daemon_java?.home || "未解析" }}</span></div>
+        <div><span class="muted">项目 toolchain</span><span>{{ readiness.runtime?.toolchain_java?.version || "—" }} · {{
+          readiness.runtime?.toolchain_java?.home || "未解析" }}</span></div>
+        <div><span class="muted">Android SDK</span><span>{{ readiness.runtime?.compile_sdk || "—" }} · {{
+          readiness.runtime?.android_sdk || "未解析" }}（{{ readiness.runtime?.android_sdk_source || "来源未知" }}）</span>
+        </div>
         <div><span class="muted">Gradle 用户目录</span><span>{{ readiness.runtime?.gradle_user_home || "未解析" }}</span></div>
-        <div><span class="muted">Wrapper 缓存</span><span>{{ readiness.runtime?.wrapper_distribution_cache || "未就绪" }}</span></div>
+        <div><span class="muted">Wrapper 缓存</span><span>{{ readiness.runtime?.wrapper_distribution_cache || "未就绪"
+            }}</span>
+        </div>
       </div>
       <el-table :data="readiness.checks" row-key="id" size="small" class="diagnosis-table">
         <el-table-column label="检查项" prop="name" width="160" />
         <el-table-column label="状态" width="70">
-          <template #default="{ row }"><el-tag :type="row.ok ? 'success' : 'danger'" size="small">{{ row.ok ? "通过" : "失败" }}</el-tag></template>
+          <template #default="{ row }"><el-tag :type="row.ok ? 'success' : 'danger'" size="small">{{ row.ok ? "通过" :
+            "失败" }}</el-tag></template>
         </el-table-column>
-        <el-table-column label="说明"><template #default="{ row }"><div>{{ row.found || row.hint }}</div><div v-if="row.detail" class="muted">{{ row.detail }}</div></template></el-table-column>
+        <el-table-column label="说明"><template #default="{ row }">
+            <div>{{ row.found || row.hint }}</div>
+            <div v-if="row.detail" class="muted">{{ row.detail }}</div>
+          </template></el-table-column>
       </el-table>
     </div>
   </div>
@@ -141,6 +151,7 @@ const checking = ref(false);
 const picking = ref(false);
 const pickingSdk = ref(false);
 const saving = ref(false);
+const settingsLoadError = ref("");
 const diagnosisOpen = ref(false);
 const daemonStatus = ref(null);
 const daemonStatusLoading = ref(false);
@@ -160,7 +171,7 @@ const launchModeText = computed(() => {
   const mode = readiness.value?.runtime?.launch_mode;
   return mode === "daemon_or_gradle" ? "优先 daemon，失败时走 Gradle" : (mode || "—");
 });
-const firstFailure = computed(() => ((readiness.value || {}).checks || []).find((c) => !c.ok) || {});
+const firstFailure = computed(() => ((readiness.value)?.checks)?.find((c) => !c.ok) || {});
 const isPathFailure = computed(() => /源码|SDK/i.test(firstFailure.value.name || ""));
 
 onMounted(async () => {
@@ -170,7 +181,11 @@ onMounted(async () => {
     conf.android_sdk_dir = (s.values.jvm || {}).android_sdk_dir || "";
     conf.proxy = (s.values.network || {}).proxy || "";
     conf.proxy_mode = (s.values.network || {}).proxy_mode || "auto";
-  } catch (e) { /* 设置接口挂起时仍允许用户填写配置 */ }
+    settingsLoadError.value = "";
+  } catch (e) {
+    // 读不到就不能让表单按空值保存——那会把已有配置写成空串
+    settingsLoadError.value = "读取设置失败：" + e.message;
+  }
   await runReadiness();
   await loadDaemonStatus();
 });
@@ -179,8 +194,10 @@ async function loadDaemonStatus() {
   daemonStatusLoading.value = true;
   try { daemonStatus.value = await jvmDaemonStatus(); }
   catch (e) {
-    daemonStatus.value = { state: "unknown", stop_allowed: false,
-      stop_reason: "读取 daemon 状态失败：" + String(e?.message || e) };
+    daemonStatus.value = {
+      state: "unknown", stop_allowed: false,
+      stop_reason: "读取 daemon 状态失败：" + e.message
+    };
   } finally { daemonStatusLoading.value = false; }
 }
 async function stopIdleDaemon() {
@@ -189,7 +206,7 @@ async function stopIdleDaemon() {
     const result = await stopJvmDaemon();
     ElMessage.success(result.reason || "Validate daemon 已停止");
   } catch (e) {
-    ElMessage.warning(String(e?.message || e));
+    ElMessage.warning(e.message);
   } finally {
     daemonStopping.value = false;
     await loadDaemonStatus();
@@ -217,8 +234,10 @@ async function runReadiness() {
 async function save() {
   saving.value = true;
   try {
-    const s = await patchSettings({ jvm: { app_repo: conf.app_repo, android_sdk_dir: conf.android_sdk_dir },
-      network: { proxy: conf.proxy, proxy_mode: conf.proxy_mode } });
+    const s = await patchSettings({
+      jvm: { app_repo: conf.app_repo, android_sdk_dir: conf.android_sdk_dir },
+      network: { proxy: conf.proxy, proxy_mode: conf.proxy_mode }
+    });
     conf.app_repo = (s.values.jvm || {}).app_repo || "";
     conf.android_sdk_dir = (s.values.jvm || {}).android_sdk_dir || "";
     conf.proxy = (s.values.network || {}).proxy || "";
@@ -241,8 +260,10 @@ async function testProxy() {
       ? { kind: "ok", text: `可用 · ${r.elapsed_ms} ms`, tip: where }
       : { kind: "bad", text: "不可用", tip: `${where}\n${r.detail || ""}`.trim() };
   } catch (e) {
-    proxyState.value = { kind: "bad", text: "不可用",
-                         tip: `${where}\n${String((e && e.message) || e)}` };
+    proxyState.value = {
+      kind: "bad", text: "不可用",
+      tip: `${where}\n${e.message}`
+    };
   } finally { testing.value = false; }
 }
 
@@ -250,34 +271,178 @@ async function saveAndCheck() { await save(); }
 </script>
 
 <style scoped>
-.jvm-panel { padding-bottom: 8px; }
+.jvm-panel {
+  padding-bottom: 8px;
+}
+
 /* 代理一行：策略 / 状态 / 地址 / 测试。地址吃掉剩余宽度，其余按内容宽 */
-.proxy-row { display: flex; align-items: center; gap: 8px; width: 100%; flex-wrap: wrap; }
-.proxy-row .el-input { flex: 1 1 220px; min-width: 0; }
+.proxy-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  flex-wrap: wrap;
+}
+
+.proxy-row .el-input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
 /* 状态段只在测过之后出现，且**只有状态词**（明细在 tooltip）——行内永远不长，也就不会撑变形 */
 .proxy-state {
-  display: inline-flex; align-items: center; gap: 5px;
-  font-size: 12px; line-height: 1.4; white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
 }
-.proxy-state.ok { color: var(--el-color-success); }
-.proxy-state.bad { color: var(--el-color-danger); }
-.env-compact { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px; margin-bottom: 14px; border: 1px solid var(--el-border-color-lighter); border-left: 3px solid var(--el-color-info); border-radius: 6px; background: var(--el-fill-color-lighter); }
-.env-compact.is-ok { border-left-color: var(--el-color-success); }
-.env-compact.is-error { border-left-color: var(--el-color-danger); }
-.env-status { margin-top: 3px; font-size: 12px; }
-.daemon-compact { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; margin-bottom: 14px; border: 1px solid var(--el-border-color-lighter); border-radius: 6px; background: var(--el-fill-color-lighter); }
-.daemon-compact.is-busy { border-left: 3px solid var(--el-color-warning); }
-.daemon-copy { min-width: 0; }
-.daemon-owner { margin-top: 3px; font-size: 12px; overflow-wrap: anywhere; }
-.daemon-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 6px; }
-.path-row { display: flex; gap: 8px; width: 100%; }
-.path-row .el-input { min-width: 0; }
-.env-actions { display: flex; align-items: center; gap: 8px; margin: 4px 0 12px; }
-.env-problem { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; margin: 6px 0; color: var(--el-color-danger); border: 1px solid var(--el-color-danger-light-7); border-radius: 4px; background: var(--el-color-danger-light-9); font-size: 13px; }
-.diagnosis-link { padding: 0; }
-.diagnosis-detail { margin-top: 8px; padding: 8px; border-top: 1px solid var(--el-border-color-lighter); }
-.diagnosis-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; font-size: 12px; }
-.diagnosis-grid > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; word-break: break-word; }
-.diagnosis-table { margin-top: 10px; }
-@media (max-width: 600px) { .diagnosis-grid { grid-template-columns: 1fr; } .env-problem { align-items: flex-start; flex-direction: column; } .daemon-compact { align-items: flex-start; flex-direction: column; } .daemon-actions { align-self: flex-end; } }
+
+.proxy-state.ok {
+  color: var(--el-color-success);
+}
+
+.proxy-state.bad {
+  color: var(--el-color-danger);
+}
+
+.env-compact {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px;
+  margin-bottom: 14px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-left: 3px solid var(--el-color-info);
+  border-radius: 6px;
+  background: var(--el-fill-color-lighter);
+}
+
+.env-compact.is-ok {
+  border-left-color: var(--el-color-success);
+}
+
+.env-compact.is-error {
+  border-left-color: var(--el-color-danger);
+}
+
+.env-status {
+  margin-top: 3px;
+  font-size: 12px;
+}
+
+.daemon-compact {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+  background: var(--el-fill-color-lighter);
+}
+
+.daemon-compact.is-busy {
+  border-left: 3px solid var(--el-color-warning);
+}
+
+.daemon-copy {
+  min-width: 0;
+}
+
+.daemon-owner {
+  margin-top: 3px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.daemon-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+}
+
+.path-row {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+}
+
+.path-row .el-input {
+  min-width: 0;
+}
+
+.env-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 12px;
+}
+
+.env-problem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  margin: 6px 0;
+  color: var(--el-color-danger);
+  border: 1px solid var(--el-color-danger-light-7);
+  border-radius: 4px;
+  background: var(--el-color-danger-light-9);
+  font-size: 13px;
+}
+
+.diagnosis-link {
+  padding: 0;
+}
+
+.diagnosis-detail {
+  margin-top: 8px;
+  padding: 8px;
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+
+.diagnosis-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+  font-size: 12px;
+}
+
+.diagnosis-grid>div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.diagnosis-table {
+  margin-top: 10px;
+}
+
+@media (max-width: 600px) {
+  .diagnosis-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .env-problem {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .daemon-compact {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .daemon-actions {
+    align-self: flex-end;
+  }
+}
 </style>

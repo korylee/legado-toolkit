@@ -83,7 +83,7 @@ async function doDelete(row) {
     load();
     emit("changed");
   } catch (e) {
-    if (e !== "cancel" && e !== "close") ElMessage.error(e.message || String(e));
+    if (e !== "cancel" && e !== "close") ElMessage.error(e.message);
   }
 }
 
